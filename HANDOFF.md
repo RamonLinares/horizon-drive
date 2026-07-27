@@ -1,0 +1,299 @@
+# Horizon Drive — handoff
+
+Everything a fresh session needs to pick this up. Read this first, then
+`AGENT_BRIEF.md` (the rules every subsystem agent is given) and
+`src/core/types.ts` (the frozen contract).
+
+---
+
+## 1. What this is
+
+A browser driving game in Three.js — an 8-car race on a 10 km procedural circuit —
+built to chase the visual quality of a modern AAA racer. **No binary assets ship
+with it.** Every texture, mesh, sound and shader is generated procedurally at
+boot. Roughly 58,000 lines of TypeScript across 24 modules.
+
+Not a git repository. There is no version control — be careful, and consider
+`git init` before large changes.
+
+### Run it
+
+```bash
+npm install
+npm run dev          # vite on http://127.0.0.1:5199
+npm run typecheck    # tsc --noEmit  — MUST be clean before you finish anything
+```
+
+Do not use Bash to start a dev server if you have a preview tool; `.claude/launch.json`
+defines a `horizon-drive` config on port 5199.
+
+### Controls
+
+WASD / arrows, Space handbrake, C camera, R restart, B look back, Esc or O for
+settings (assist level). Gamepad and touch supported. Assist defaults to
+**Casual** and persists in `localStorage`.
+
+---
+
+## 2. Architecture, and the one rule that makes it work
+
+`src/core/types.ts` is a **frozen contract**: every interface, enum and math
+helper. Subsystems talk only through it. `src/main.ts` is the composition root
+and owns the loop. Everything else owns exactly one area and never edits another
+file. That single constraint is what allowed ~14 agents to work the same tree in
+parallel without collisions, and it should be preserved.
+
+```
+src/core/types.ts        the contract: interfaces, enums, HANDEDNESS block, math helpers
+src/core/Engine.ts       fixed-step loop, event bus, quality detection, perf governor
+src/core/Textures.ts     procedural texture library (shared by six subsystems)
+src/core/Input.ts        keyboard / gamepad / touch, assist-aware steering filter
+src/main.ts              composition root, boot sequence, render interpolation
+src/render/Renderer.ts   WebGLRenderer setup, tone mapping, resolution budget
+src/render/Environment.ts sun, sky, time of day, weather, IBL, material patching
+src/render/Sky.ts        physically-based sky, clouds, stars, aerial perspective
+src/render/CascadedShadows.ts  CSM with its own PCSS
+src/render/PostFX.ts     the post chain (n8ao, TAA, bloom, motion blur, DoF, grade, SMAA)
+src/world/Terrain.ts     heightfield, LOD, corridor flattening
+src/world/terrainMaterial.ts  splat material
+src/world/RoadNetwork.ts the circuit, spline, ribbon geometry, UV set
+src/world/roadMaterial.ts tarmac / kerb / verge shaders
+src/world/Scatter.ts     instanced vegetation, grass rings, wind, LOD
+src/world/Props.ts       buildings, guardrails, signage, gantry + barrier colliders
+src/vehicle/VehiclePhysics.ts  tyre model, drivetrain, collisions, assists
+src/vehicle/VehicleModel.ts    the hero car + exported buildCarBody() for rivals
+src/vehicle/VehicleFX.ts       smoke, dust, skid decals, rain, sparks, contact shadows
+src/vehicle/CameraRig.ts       chase / cockpit / hood / bumper / cinematic / orbit
+src/gameplay/Race.ts     phases, laps, checkpoints, standings
+src/gameplay/Traffic.ts  7 AI rivals + published CarBody collision footprints
+src/ui/HUD.ts, hudStyles.ts    HUD, settings panel
+src/audio/Audio.ts       fully synthesised WebAudio
+```
+
+### Frame order (set by main.ts — don't fight it)
+
+Fixed 120 Hz: `input.update` → `physics.step`.
+Per frame: `env` → `terrain` → `road` → `scatter` → `props` → `vehicleModel.sync`
+→ `traffic` → `race` → `vehicleFX` → `cameraRig` → `audio` → `hud` → `postFX.render`.
+
+### Two seams worth knowing
+
+- **Props publishes barrier segments**; physics consumes them for guardrail
+  collision. Documented at the top of `Props.ts`.
+- **Traffic publishes `CarBody[]`** (oriented footprints with heading, extents,
+  velocity, mass); physics consumes them for car-to-car collision. Optional in
+  the interface — consumers must degrade safely. Defined in `types.ts`.
+
+Both follow the same pattern: *the owner of the objects publishes cheap collision
+proxies; the physics owns the response.* Use it again if you need a third.
+
+---
+
+## 3. HANDEDNESS — read this before touching any lateral direction
+
+three.js is **right-handed with Y up**. An early version of the contract claimed
+"forward is +Z, right is +X". Those cannot both be true:
+
+```
+right = normalize(cross(forward, up)) = cross((0,0,1),(0,1,0)) = (-1,0,0) = -X
+```
+
+With forward `+Z`, the visual right is **−X**. Every subsystem inherited the
+wrong statement and it took a coordinated pass across seven files to correct.
+The rule now, and the only source of truth:
+
+```
+forward = +Z (local),  up = +Y,  right = cross(forward, up)   // = -X
+```
+
+`RoadSample.right` and `projectPoint().lateral` are the true visual right.
+`RoadNetwork`'s signed curvature and banking flipped sign with them (magnitudes
+unchanged). A **positive** `InputState.steer` yaws the car toward that right.
+
+Anything inherently handed — signage, the driver's seat, which side traffic
+passes, which side a guardrail protects — must derive from that expression, never
+from a bare `+X`. **Verify empirically; do not re-derive from memory.**
+`tools/probe7.mjs` projects the car's basis into screen space; `tools/probe8.mjs`
+drives real key events and measures displacement along the camera-right axis.
+
+---
+
+## 4. The tooling — this is the most valuable thing in the repo
+
+The Browser pane throttles `requestAnimationFrame` to ~1 fps when hidden, which
+makes it useless for judging a 60 fps game. Everything is therefore measured
+through **headless GPU-backed Chromium** via Playwright. All of these run against
+the dev server on port 5199.
+
+| tool | what it does |
+|---|---|
+| `capture.mjs` | **The main harness.** Boots the game, drives a spline-following autopilot, writes 10 scripted beauty shots + `report.json` (fps, programs, draws, tris, console errors). `--out shots/passNN --shots all`, `--trace` for per-frame autopilot telemetry. |
+| `probe.mjs` / `probe2.mjs` | acceleration run; at-rest suspension settle |
+| `probe3.mjs` | per-subsystem frame cost + autopilot trace |
+| `probe4.mjs` | **render ablation, reported in MILLISECONDS** (see §6) |
+| `probe5.mjs` | shadow-system state dump |
+| `probe6/7/8.mjs` | steering direction: state, camera basis, real key events |
+| `probe9.mjs` | start-grid diagnostic (camera pose, rival distances) |
+| `probe10.mjs` | 1:1 texture crops + camera altitude sweep around the circuit |
+| `probe11.mjs` | **stray-geometry validator** — spikes, slivers, degenerates, NaN, with world locations |
+| `probe12/13.mjs` | FX ablation; mask alpha-profile measurement |
+| `probe14/15/22.mjs` | camera pose vs speed; boom oscillation; boom vs acceleration (writes `shots/camera-trace.json`) |
+| `probe16/17.mjs` | shadow artefact isolation; scene-root ablation at a tight crop |
+| `probe19.mjs` | **clean shader-program census** (no toggling — see §6) |
+| `probe20/21.mjs` | tone-mapping/light-count stability; **cache-key diffing** |
+| `probe23/24/25.mjs` | pop-in detector; bounding-volume audit; world- vs screen-locked test |
+
+### The one that generalises
+
+`probe21.mjs` diffs the two program cache keys of a doubled material. three files
+programs in a per-material `Map` keyed by the cache-key **string**, so the
+difference is directly readable rather than inferable. That single technique
+found a bug three people had reasoned about incorrectly. **When you can read the
+answer, don't infer it.**
+
+---
+
+## 5. Current state
+
+```
+44 fps @1080p (Apple M4, warmed)    314 draw calls    1.03M triangles
+100 shader programs                 0 tsc errors      0 shader compile errors
+```
+
+From 9 fps / 746 draws / 3.6M tris / 434 programs when performance work began.
+
+### Visual review loop
+
+Six independent art directors review the ten captured frames each pass through
+distinct lenses (light, materials, the car, world, FX, presentation), each forced
+to answer blind: *would a viewer pick these frames or real Forza frames?*
+
+| pass | average | forced choice |
+|---|---|---|
+| 01 | 2.83 / 10 | 0/6 chose ours |
+| 02 | 3.42 / 10 | 0/6 |
+| 03 | 3.25 / 10 (regression) | 0/6 |
+
+Passes 04–08 were user-bug driven, not scored. **A fresh scoring pass is overdue**
+— the build has changed enormously since pass 03 (rivals rebuilt, shadows,
+tone curve, contact AO, pop-in, road material). Run:
+
+```bash
+node tools/capture.mjs --out shots/pass09 --shots all
+```
+
+then a 6-lens critique keyed to `shots/pass09/`. The critique and fix-pass
+workflow scripts are under
+`~/.claude/projects/.../workflows/scripts/` — reusable via `Workflow({scriptPath})`.
+
+**Standing honest assessment:** the gap to a native AAA title is authored art
+content — a hand-modelled car, a designed world, hand-placed set dressing — which
+is where a studio spends hundreds of person-years. Iteration narrows this; it does
+not close it. Expect "a genuinely good-looking browser racer", not parity.
+
+---
+
+## 6. Hard-won lessons — read these, they were expensive
+
+1. **Report ablations in MILLISECONDS, never fps.** Frame rate is reciprocal.
+   "+8 fps" at a 9 fps baseline is 52 ms — half the frame — while at 50 fps it is
+   2.7 ms. I read the largest win in a table as the smallest and told seven agents
+   the frame was not fill-bound when it was. `probe4.mjs` now prints ms and warns
+   that sequential ablations are contended.
+2. **A harness that does not reproduce the live build is worth nothing.** The
+   camera's offline harness stepped at a fixed 1/60 and reported 1.9% bad frames;
+   the live build measured 39%. Always reproduce the symptom before fixing it.
+3. **Verify the test, not just the fix.** Three of my ablations were false
+   negatives: one disabled a shadow map that `CascadedShadows` samples directly
+   (a no-op), one matched nothing because the target mesh has an empty `name`, one
+   changed the time of day instead of disabling AO. They led me to blame the wrong
+   subsystem with confidence.
+4. **Statistical tests must match how the value is consumed.** My acceptance test
+   for the noise hash (Pearson correlation along four axes) *passed on the broken
+   hash*. The generators consume the hash's **level sets**, not its values, so the
+   correct test was spectral peak/mean against the white-noise expectation.
+5. **Don't fix a symptom by pushing a constant until the complaint inverts.**
+   Pass 02 fixed "paint too pink" into "paint floods chalk white" and "no motion
+   blur" into "648° shutter smearing everything". Check the opposite case.
+6. **`tsc` does not compile GLSL.** Reserved words (`patch`, `sample`, `input`,
+   `output`, `filter`, `half`) and backticks inside template-literal shader
+   strings have broken this build repeatedly. Uniforms two subsystems might both
+   declare need `#ifndef` guards (see `HD_UNIFORM_SUN_DIR` in `Sky.ts`).
+7. **"Not mine, here is the evidence, here is who owns it" is a good outcome.**
+   Three owners blamed three different subsystems for one artefact before someone
+   rasterised the car's silhouette into the screenshot and proved no geometry
+   landed there. Encourage agents to rule themselves out with measurement.
+
+---
+
+## 7. Root causes found (so the same ground isn't re-covered)
+
+- **Suspension launching the car 2.35 m.** `sampleGround()` reconstructed tarmac as
+  a horizontal plane at centreline height while returning the true gradient-tilted
+  normal. Airborne frames at rest 84/100 → 3/100.
+- **19 fps.** `N8AOPostPass` ships `autoDetectTransparency = true`; once latched it
+  issues two extra full `renderer.render()` calls per frame, each re-running the
+  shadow pass.
+- **"Full-screen dither noise."** Film grain specified as a *scene-linear*
+  amplitude weighted toward darks: ±0.017 linear at a value of 0.005 became a
+  ±30/255 swing after the display transform.
+- **434 shader programs.** `renderer.compile()` shades as if drawing to the canvas
+  (`srgb`) while every real frame renders into the composer's linear HDR target
+  (`srgb-linear`). That token is in the cache key, so every material compiled
+  twice. Fixed by warming through the post chain — see the comment in `main.ts`.
+- **Camera yo-yo.** Physics runs on a fixed 120 Hz accumulator while the frame runs
+  on the wall clock, so `physics.position` is a **staircase in wall time**;
+  everything reading it inherited a per-frame sawtooth of up to `v/120` metres.
+  `Loop` had always computed the interpolation alpha and `main.ts` ignored it.
+  Now wired up.
+- **Diagonal crosshatch on every surface.** `hash2` combined coordinates linearly
+  with one weak avalanche — multiplicative (Weyl) hashing: uniform and linearly
+  uncorrelated but geometrically striped. Replaced with MurmurHash3 + `Math.imul`.
+- **Trees vanishing 21 m ahead.** A band-selection floor of `-1` where `dNear` goes
+  to −44, so near tiles belonged to no band and were never emitted.
+- **Translucent slabs beside the wheels.** Contact-AO tap pairs straddling the car's
+  silhouette passed a guard set at 3× the sample radius. Fixed by taking the second
+  difference in `1/w`, which is exactly affine in NDC on any plane.
+- **Transverse road bands.** `MACRO_TILE = 3.5 m` put the library's macro noise on
+  an exact lattice in **roughness** (not albedo — roughness moves luminance harder
+  under hard light). Identified by a 3.5 m fundamental + exact 1.75 m harmonic,
+  which is a tiled-texture signature value noise cannot produce.
+- **`castShadow` is not inherited through a `Group`** — 19 km of hedge and fence was
+  being cast into every cascade for a whole lap.
+
+---
+
+## 8. Known open items
+
+- **Exhaust FX emit from the tail lights, not the tips.** `updateExhaust` hard-codes
+  `(±0.34, 0.28, −2.02)`; the car's road plane is at local `y = −0.450`, so `+0.28`
+  is 0.73 m up — lamp height. Should source the anchor from the model. *A fix was
+  in flight at handoff; verify before redoing it.*
+- **Car-to-car collision is one-way.** Physics can only move the player, so hitting a
+  rival does not knock them off line. `Traffic` offered a public
+  `applyImpact(racerIndex, jx, jz)` for two-way; not yet wired.
+- **`rustMetal` shifted** when the noise hash changed. `fieldNormalize` scales by
+  min/max, so a field's distribution moves when its source changes, and rust's three
+  hard thresholds sit mid-shift. Fixing it properly means changing `fieldNormalize`,
+  which moves every surface.
+- **~100k triangles of guardrail soil collars** share a batch with roof slabs (42
+  triangles per post). Invisible at any real viewing distance.
+- **Terrain "corduroy"** on embankment slopes is still visible in captures.
+- **Still short of 60 fps.** The frame is GPU fill-bound (23.8 ms GPU vs 1.5 ms CPU,
+  ~72% scaling with pixel count). The resolution budget is the main lever.
+- **No scoring pass since 03.** See §5.
+
+---
+
+## 9. Companion documents
+
+- `AGENT_BRIEF.md` — the rules handed to every subsystem agent: file ownership,
+  no new deps, no binary assets, allocation-free hot paths, GLSL traps, what "AAA"
+  means here. Give this to any new agent.
+- `SCORECARD.md` — the review-loop scores, engineering health over time, root
+  causes, and a candid log of mistakes made and what corrected them.
+- `USER_BUGS.md` — every bug the user found while play-testing, with the measured
+  evidence and root-cause analysis. Ten entries, and the most valuable document
+  here: four of them were faults the automated critic panels are structurally
+  incapable of finding, because the panels judge **still frames** and those bugs
+  only exist in motion or interaction.

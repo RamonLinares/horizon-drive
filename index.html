@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+    <title>Horizon Drive</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { margin: 0; padding: 0; box-sizing: border-box; }
+      html, body { width: 100%; height: 100%; overflow: hidden; background: #05070c; }
+      body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      #app { position: fixed; inset: 0; }
+      #app canvas { display: block; width: 100%; height: 100%; }
+      #ui { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
+      #boot {
+        position: fixed; inset: 0; z-index: 100; display: grid; place-items: center;
+        background: radial-gradient(ellipse at 50% 40%, #101a2b 0%, #05070c 70%);
+        color: #dce6f5; transition: opacity .6s ease; font-weight: 300; letter-spacing: .28em;
+      }
+      #boot .t { font-size: clamp(20px, 5vw, 44px); text-transform: uppercase; }
+      #boot .b { margin-top: 22px; width: min(320px, 60vw); height: 2px; background: #ffffff1a; overflow: hidden; }
+      #boot .b i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg,#4fa3ff,#a8d8ff); transition: width .25s ease; }
+      #boot .s { margin-top: 14px; font-size: 11px; letter-spacing: .18em; color: #7d8ea8; }
+      #boot.done { opacity: 0; pointer-events: none; }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <div id="ui"></div>
+    <div id="boot">
+      <div style="display:grid;place-items:center">
+        <div class="t">Horizon Drive</div>
+        <div class="b"><i id="boot-bar"></i></div>
+        <div class="s" id="boot-status">initialising</div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
