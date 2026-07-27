@@ -13,15 +13,32 @@ built to chase the visual quality of a modern AAA racer. **No binary assets ship
 with it.** Every texture, mesh, sound and shader is generated procedurally at
 boot. Roughly 58,000 lines of TypeScript across 24 modules.
 
-Not a git repository. There is no version control — be careful, and consider
-`git init` before large changes.
+### Repository
+
+Private on GitHub: **https://github.com/RamonLinares/horizon-drive** (branch `main`).
+
+```bash
+git clone https://github.com/RamonLinares/horizon-drive.git
+cd horizon-drive
+npm install
+npx playwright install chromium     # required by everything in tools/
+```
+
+The whole project to date is a single initial commit — there is no incremental
+history to bisect against, so if you are about to make a sweeping change, branch
+first.
+
+**What is NOT in the repo** (see `.gitignore`): `node_modules/`, `dist/`, and
+`shots/` — roughly 130 MB of capture-harness PNGs, regenerable at any time with
+`node tools/capture.mjs`. The frames the docs actually reference, plus the critic
+findings and capture reports, are committed under `docs/evidence/` instead.
 
 ### Run it
 
 ```bash
-npm install
 npm run dev          # vite on http://127.0.0.1:5199
 npm run typecheck    # tsc --noEmit  — MUST be clean before you finish anything
+npm run build        # typecheck + vite build
 ```
 
 Do not use Bash to start a dev server if you have a preview tool; `.claude/launch.json`
@@ -285,7 +302,34 @@ not close it. Expect "a genuinely good-looking browser racer", not parity.
 
 ---
 
-## 9. Companion documents
+## 9. Evidence committed alongside the code
+
+`shots/` is gitignored, so `docs/evidence/` holds the frames the rest of this
+document refers to, plus the machine-readable review record:
+
+| file | what it shows |
+|---|---|
+| `00-baseline-stub.png` | pass 0 — the scaffold: a black box on a green plane at 279 km/h |
+| `01-pass01-hero.png` | pass 01, scored 2.83/10 by the panel |
+| `02-pass05-hero-camera-fixed.png` | after the chase-camera rework |
+| `03-pass08-noon-road-fixed.png` | current, after the road-material fix |
+| `04-…-halo-before.png` / `05-…-halo-after.png` | the contact-AO silhouette halo beside the rear wheels |
+| `06-start-grid-after.png` | the start grid, after the camera was unburied from prop geometry |
+| `07-noise-hash-crosshatch.png` | 1:1 crop of the diagonal lattice the weak noise hash produced |
+| `passNN-findings.json` | the six critics' structured findings, routed by owning subsystem |
+| `passNN-report.json` | capture-harness reports: fps, programs, draws, triangles, console errors |
+| `camera-trace.json` | 438 frames of live boom/fov/screenH/accel/gear — the trace that disproved an offline harness |
+
+Regenerate the full set at any time:
+
+```bash
+npm run dev &                                   # or the preview tool
+node tools/capture.mjs --out shots/passNN --shots all
+```
+
+---
+
+## 10. Companion documents
 
 - `AGENT_BRIEF.md` — the rules handed to every subsystem agent: file ownership,
   no new deps, no binary assets, allocation-free hot paths, GLSL traps, what "AAA"
