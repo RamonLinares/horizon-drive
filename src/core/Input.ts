@@ -294,6 +294,26 @@ export class Input implements IInput {
    * know whether the key is still down, so it reads this instead.
    */
   hornHeld = false;
+  /**
+   * The speed-sensitive steering TRAVEL in force this tick, 0..1 — the fraction
+   * of full lock the driver can currently reach. `state.steer` has already been
+   * multiplied by it on every path (keyboard, pad and touch alike), so this is
+   * the divisor that turns a published command back into "how much of what is
+   * available is being asked for".
+   *
+   * It exists because `VehiclePhysics` needs exactly that ratio: Novice's
+   * commanded-yaw layer authors its authority table against FULL lock, and full
+   * lock is not 1.0 at speed — a held key delivers 0.52 at 200 km/h. The
+   * alternative was a second copy of this curve inside the physics file, which
+   * would have gone quietly stale the first time a `STEER_PROFILE` moved.
+   * Published here instead, read structurally off `ctx.input` exactly as `HUD`
+   * reads `physics.assistLevel` — `InputState` is the frozen contract and is
+   * not the place for it.
+   *
+   * `tools/probe73.mjs --tests=N` prints what a held key actually delivers at
+   * each test speed, which is the end-to-end check on this number.
+   */
+  steerTravel = 1;
   /** Virtual control geometry for the HUD. Never read by the sim. */
   readonly touch: TouchView = {
     enabled: false, steerActive: false, steer: 0,
@@ -672,6 +692,8 @@ export class Input implements IInput {
     // POSITIVE = the driver's right = cross(forward, up). See the header.
     const fast = smoothstep(prof.speedLo, prof.speedHi, this.speed);
     const travel = lerp(1, prof.maxHigh, fast);
+    // Published for the physics side; see the field's own note.
+    this.steerTravel = travel;
     let steerOut: number;
 
     if (usingPad || this.touchSteer !== 0) {
