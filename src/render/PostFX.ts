@@ -561,6 +561,20 @@ const CAO_STRENGTH = 0.8;
 const CAO_MAX_DARK = 0.5;
 const CAO_MAX_DEPTH = 220;
 /**
+ * How much of the grazing-angle correction each threshold takes, 0..1.
+ *
+ * The two thresholds are not the same kind of quantity. `resp` reacts to
+ * curvature measured ALONG the surface, so it genuinely needs the along-surface
+ * reach rEff/sin(theta) — that is the fix for the transverse rungs on the
+ * distant road (USER_BUGS.md #13). `gate` is a RANGE test on how far the
+ * occluder sits along the VIEW RAY, so its natural unit is the lateral radius;
+ * widening it by the same ~25x at grazing angles lets the background beside a
+ * silhouette register as an occluder, which paints a dark halo around every car.
+ * Shipping 1.0/1.0 did exactly that and the user caught it immediately.
+ */
+const CAO_GRAZE_GATE = 0;
+const CAO_GRAZE_RESP = 1;
+/**
  * Cap on the sample disc as a fraction of frame HEIGHT, applied to the radius in
  * PIXELS so the disc is circular on screen by construction.
  *
@@ -979,6 +993,7 @@ class CameraMotionBlurEffect extends Effect {
  */
 const CONTACT_AO_FRAG = /* glsl */ `
 uniform vec4 caoTune;   // (strength, worldRadius, maxDark, maxDepth)
+uniform vec2 caoGraze;  // how much of the grazing correction each threshold takes: (range gate, curvature response)
 uniform vec2 caoFocal;  // (fx, fy) NDC per metre at one metre; only .y is used
 
 /**
@@ -1049,8 +1064,41 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, const in float depth,
   // at rEff lateral, so this gates on its distance. smoothstep, never step --
   // step() makes the boundary a hard edge by construction, and that is what put
   // dead-straight vertical rectangle edges beside the rear wheels.
-  vec3 gate = 1.0 - smoothstep(rEff * ${CAO_RANGE_LO.toFixed(4)}, rEff * ${CAO_RANGE_HI.toFixed(4)}, curve * 0.5);
-  vec3 resp = smoothstep(rEff * ${CAO_OCC_LO.toFixed(4)}, rEff * ${CAO_OCC_HI.toFixed(4)}, curve - lopsided);
+  // ── grazing-angle correction: the unit error that painted rungs on the road ──
+  // Every threshold below is expressed in units of the radius the taps span.
+  // rEff is that radius LATERALLY — across the view ray. On a surface at
+  // grazing angle theta the same taps reach rEff / sin(theta) ALONG the
+  // surface, which on tarmac at 100-160 m is about 25x. So the thresholds were
+  // effectively 25x too tight there, and a 0.75 degree fold — the road ribbon's
+  // own longitudinal tessellation, 8.2 m at ultra, a 1.3 cm sagitta and entirely
+  // correct geometry — saturated the response and clipped at CAO_MAX_DARK. That
+  // is the transverse dark rungs the user reported marching up the distant road,
+  // and the same stipple on the hillsides either side.
+  //
+  // g is the first difference per axis, i.e. elevation over one tap offset;
+  // for three unit axes at 120 degrees dot(g, g) = 1.5 * |grad|^2, so tilt is
+  // cot(theta) and rSurf is rEff / sin(theta). On a fronto-parallel surface
+  // tilt is 0 and rSurf == rEff exactly, so this is bit-identical to the
+  // previous behaviour there — including every row of the validation table
+  // above, since curve is 0 on a plane at any tilt regardless of thresholds.
+  //
+  // Verified in both directions, which is the rule here: the far-field band
+  // amplitude collapses (15.42 -> 0.12 at 124 m, and every distance from 17 m
+  // to 162 m lands under 0.3), while the term this effect exists for gets
+  // STRONGER, not weaker — the hero contact wedge deepens 2.06 -> 3.11 codes.
+  // Watch for the opposite case: scaling rSurf into the RANGE gate re-opens the
+  // guard that killed the silhouette halo beside the rear wheels. lopsided,
+  // the primary anti-silhouette term, is deliberately left on rEff. If a
+  // hard-edged rectangle ever reappears on the tarmac beside a rear tyre at the
+  // shot-09 framing, the rollback is to apply rSurf to resp only — that still
+  // removes the artifact, but it costs most of the contact wedge (2.06 -> 0.35).
+  vec3 g = (hp - hn) * 0.5;
+  float tilt = sqrt(dot(g, g) / 1.5) / max(rEff, 1.0e-6);
+  float rSurf = rEff * sqrt(1.0 + tilt * tilt);
+  float rGate = mix(rEff, rSurf, caoGraze.x);
+  float rResp = mix(rEff, rSurf, caoGraze.y);
+  vec3 gate = 1.0 - smoothstep(rGate * ${CAO_RANGE_LO.toFixed(4)}, rGate * ${CAO_RANGE_HI.toFixed(4)}, curve * 0.5);
+  vec3 resp = smoothstep(rResp * ${CAO_OCC_LO.toFixed(4)}, rResp * ${CAO_OCC_HI.toFixed(4)}, curve - lopsided);
   float occ = dot(gate * resp, vec3(1.0));
 
   float ao = 1.0 - min(caoTune.z, occ * 0.333333 * caoTune.x);
@@ -1061,6 +1109,7 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, const in float depth,
 class ContactOcclusionEffect extends Effect {
   private readonly uTune: THREE.Uniform<THREE.Vector4>;
   private readonly uFocal: THREE.Uniform<THREE.Vector2>;
+  private readonly uGraze: THREE.Uniform<THREE.Vector2>;
 
   constructor() {
     super('ContactOcclusionEffect', CONTACT_AO_FRAG, {
@@ -1077,10 +1126,12 @@ class ContactOcclusionEffect extends Effect {
           ),
         ],
         ['caoFocal', new THREE.Uniform(new THREE.Vector2(1, 1))],
+        ['caoGraze', new THREE.Uniform(new THREE.Vector2(CAO_GRAZE_GATE, CAO_GRAZE_RESP))],
       ]),
     });
     this.uTune = this.uniforms.get('caoTune') as THREE.Uniform<THREE.Vector4>;
     this.uFocal = this.uniforms.get('caoFocal') as THREE.Uniform<THREE.Vector2>;
+    this.uGraze = this.uniforms.get('caoGraze') as THREE.Uniform<THREE.Vector2>;
   }
 
   setFocal(x: number, y: number): void {
@@ -1089,6 +1140,11 @@ class ContactOcclusionEffect extends Effect {
 
   setStrength(v: number): void {
     this.uTune.value.x = v;
+  }
+
+  /** A/B handle for the grazing split: (range gate, curvature response). */
+  setGraze(gate: number, resp: number): void {
+    this.uGraze.value.set(gate, resp);
   }
 }
 

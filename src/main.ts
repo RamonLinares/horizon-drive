@@ -271,6 +271,14 @@ async function main() {
 
   requestAnimationFrame(() => bootEl.classList.add('done'));
   (window as any).__game = ctx;
+  // The post chain is deliberately not part of GameContext, but nothing in
+  // tools/ could reach it, so every ablation on record could only toggle
+  // `q.ssao`, `shadowMap.enabled` or `node.visible` — none of which touch an
+  // Effect inside the composer. That is how "not shadows, not AO" was concluded
+  // while a full-strength ContactOcclusionEffect was painting bands on the road
+  // (USER_BUGS.md #13). Publishing the handle costs nothing and makes the whole
+  // chain ablatable from a probe.
+  (window as any).__post = post;
 }
 
 main().catch((err) => {

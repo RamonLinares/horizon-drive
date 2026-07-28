@@ -500,3 +500,60 @@ on steep ground, not a bug with a switch. `probe48` gives the number to tune
 against (the 15–45 m vs 60–120 m ratio across the slope gate) and `probe38`
 gives the 1:1 view. Whatever is tried, verify with both — several plausible
 mechanisms here measured as innocent.
+
+---
+
+## 13. FIXED — dark stripes marching across the distant road and the ground beside it. Root cause: a unit error in ContactOcclusionEffect.
+
+**Symptom (user, two screenshots):** dark bands on the road ahead and on the
+terrain either side, worst where the road recedes and climbs. "It changes as we
+move." Correctly identified by the user as the same *class* as #12 — not a
+shadow.
+
+**Root cause: `CONTACT_AO_FRAG` in `src/render/PostFX.ts`.** Every threshold in
+the contact-AO response is expressed in units of `rEff`, the radius the depth
+taps span — but that is the radius measured LATERALLY, across the view ray. On a
+surface at grazing angle θ the same taps reach `rEff / sin θ` *along* the
+surface, which on tarmac at 100–160 m is about 25×. The thresholds were
+therefore ~25× too tight out there, so a 0.75° fold saturated the response and
+clipped at `CAO_MAX_DARK`.
+
+The fold it was reacting to is the road ribbon's own longitudinal tessellation —
+8.2 m at ultra (`stepFor` at the vertical-curvature cap), a 1.3 cm sagitta, and
+entirely correct geometry. Hence a dark rung at every ribbon station, world-
+locked, marching as the car moves. The fix scales the two thresholds by
+`rSurf = rEff / sin θ`, recovered from the taps' own first differences. On a
+fronto-parallel surface `tilt = 0` and `rSurf == rEff`, so near-field behaviour
+is bit-identical.
+
+**Measured.** Band amplitude at the reproducing framing collapses at every
+distance from 17 m to 162 m (peak 15.42 → 0.12 at 124 m); the artifact metric in
+`tools/probe60.mjs` drops 1.792 → 0.528. The term the effect exists for gets
+*stronger*, not weaker: the hero contact wedge deepens 2.06 → 3.11 codes. 42 fps,
+306 draws, 0 shader errors. Watch for the opposite case — scaling `rSurf` into
+the *range* gate re-opens the guard that killed the silhouette halo beside the
+rear wheels; `lopsided`, the primary anti-silhouette term, is deliberately left
+on `rEff`. Rollback if a hard-edged rectangle ever appears beside a rear tyre:
+apply `rSurf` to `resp` only (still removes the artifact, but costs most of the
+contact wedge, 2.06 → 0.35).
+
+**Why it took so long, and the tooling change that follows from it.**
+`main.ts` created the post chain as a local `const post` and never published it,
+so **no probe could reach any Effect inside the composer**. Every ablation on
+record could only toggle `q.ssao`, `renderer.shadowMap.enabled` or
+`node.visible` — none of which touch `ContactOcclusionEffect`. That is how "not
+shadows, not AO" was concluded while a full-strength contact-AO term was
+painting the bands. `main.ts` now publishes `window.__post`.
+
+Ruled out along the way, each by measurement, all still true: the road's
+shading/texturing (a constant-colour road still bands), edge aliasing (survives
+4× supersampling), every other subsystem, terrain punch-through, z-fighting, and
+n8ao (faded to nothing beyond 25 m — unchanged).
+
+**One invalid experiment to not repeat.** Raising `camera.near` appeared to cut
+the artifact 39–49% and looked like proof of depth precision. It is an artefact
+of the harness: `postprocessing`'s `EffectPass` copies camera settings on
+*assignment* only, never per frame, so changing `camera.near` at runtime leaves
+the effect's `cameraNear` uniform stale and every depth the shader decodes is
+wrong. The sweep measured miscalibration, not precision. Do not "fix" this by
+moving the near plane.
