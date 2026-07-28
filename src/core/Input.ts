@@ -66,7 +66,7 @@ import { clamp, damp, lerp, smoothstep } from './types';
 // ───────────────────────────────────────────────────────────── tuning
 
 /** Mirrors the physics owner's `setAssistLevel()` argument. */
-type AssistLevel = 'casual' | 'sport' | 'simulation';
+type AssistLevel = 'novice' | 'casual' | 'sport' | 'simulation';
 
 /**
  * One steering-filter profile. Every field is per-assist-level because on a
@@ -129,6 +129,31 @@ interface SteerProfile {
  *   45     simulation  1.00    0.08 s   0.12
  */
 const STEER_PROFILES: { readonly [K in AssistLevel]: SteerProfile } = {
+  /**
+   * NOVICE. The important number here is `maxHigh`.
+   *
+   * Casual leaves only 0.30 of steering travel at speed, and that filter sits on
+   * TOP of the physics understeer limit — so a beginner reporting "it will not
+   * turn at high speed" is being refused by two independent systems at once.
+   * This gives back most of the travel (0.52) while keeping the slow ramp, the
+   * fast release and the dead band that are what make digital keys drivable at
+   * all. Handing back lock is only safe because the physics side of this level
+   * carries the grip and the stability moment to use it — see ASSIST_PRESETS
+   * .novice in VehiclePhysics.ts. Do not raise `maxHigh` here without them.
+   */
+  novice: {
+    // Ramp and one-pole both raised hard: at 2.6/15 the rack needed ~1.55 s to
+    // wind on at speed and the car felt like it ignored the key ("it takes a
+    // while until the car actually turns"). Casual gets away with a slow filter
+    // because it is the only thing standing between a digital key and a spin;
+    // Novice has grip, a rear grip bias, a soft tyre limit, TC and the stability
+    // moment doing that job, so the filter can stop being a second brake on
+    // response — it is the CAR that is forgiving, not the rack. Release stays
+    // fast and the dead band stays, which is what keeps keys from twitching it.
+    rateLow: 5.4, rateHigh: 2.5, speedLo: 4, speedHi: 52,
+    releaseMul: 6.5, reverseMul: 3.2, maxHigh: 0.52, smooth: 26, smoothOut: 34,
+    deadBand: 0.03, centre: 7,
+  },
   casual: {
     rateLow: 2.45, rateHigh: 0.95, speedLo: 4, speedHi: 46,
     // The multipliers are relative to a ramp rate that is already ~40% below
@@ -626,7 +651,9 @@ export class Input implements IInput {
     this.speed = tel ? tel.speedAbs : 0;
     // String compare, no allocation, and unknown values keep the last good one.
     const lvl = phys?.assistLevel;
-    if (lvl === 'casual' || lvl === 'sport' || lvl === 'simulation') this.assist = lvl;
+    if (lvl === 'novice' || lvl === 'casual' || lvl === 'sport' || lvl === 'simulation') {
+      this.assist = lvl;
+    }
     const prof = STEER_PROFILES[this.assist];
 
     this.pollPad(d);

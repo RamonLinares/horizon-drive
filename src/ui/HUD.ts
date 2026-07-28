@@ -139,22 +139,29 @@ const STR = {
  * read back out of `assistLevel`, so the HUD can never claim an assist state the
  * car is not actually in.
  */
-type AssistLevel = 'casual' | 'sport' | 'simulation';
+type AssistLevel = 'novice' | 'casual' | 'sport' | 'simulation';
 
-const ASSIST_IDS: readonly AssistLevel[] = ['casual', 'sport', 'simulation'];
-const ASSIST_NAME: readonly string[] = ['Casual', 'Sport', 'Simulation'];
+const ASSIST_IDS: readonly AssistLevel[] = ['novice', 'casual', 'sport', 'simulation'];
+const ASSIST_NAME: readonly string[] = ['Novice', 'Casual', 'Sport', 'Simulation'];
 /** ONE short line each. A preset the player cannot predict is not a choice. */
 const ASSIST_DESC: readonly string[] = [
+  'Extra grip, cannot spin — best if you are new',
   'Hard to spin — recommended on keyboard',
   'Mild traction control — drifts you can catch',
   'Assists off — 600 hp through the rear wheels',
 ];
-/** A first-time player on a keyboard is the common case. See USER_BUGS.md §5. */
-const ASSIST_DEFAULT: AssistLevel = 'casual';
+/**
+ * A first-time player on a keyboard is the common case (USER_BUGS.md #5), and
+ * Casual was still too much car for one: it understeers at speed by design and
+ * still finds power oversteer on a hard exit. Novice is the default for that
+ * reason. Anyone who has already chosen a level keeps it — the stored value in
+ * `ASSIST_KEY` wins over this.
+ */
+const ASSIST_DEFAULT: AssistLevel = 'novice';
 const ASSIST_KEY = 'horizondrive.assist';
 
 function isAssistLevel(v: unknown): v is AssistLevel {
-  return v === 'casual' || v === 'sport' || v === 'simulation';
+  return v === 'novice' || v === 'casual' || v === 'sport' || v === 'simulation';
 }
 
 /** Optional assist API published by VehiclePhysics beyond `IVehiclePhysics`. */
@@ -449,6 +456,16 @@ export class HUD implements IHUD {
   private assistApi = false;
   private assist: AssistLevel = ASSIST_DEFAULT;
   private setOpen = false;
+  /**
+   * True when the settings panel is the reason the sim is paused.
+   *
+   * `ctx.paused` is main.ts's field and the visibilitychange handler also writes
+   * it, so the panel must not simply clear it on close: alt-tabbing away with
+   * the panel open and coming back would otherwise resume a hidden tab. We only
+   * release a pause we took ourselves, and only if the document is actually
+   * visible.
+   */
+  private pausedByPanel = false;
 
   // ── countdown / finish
   private readonly countN: HTMLElement;
@@ -1055,10 +1072,16 @@ export class HUD implements IHUD {
     // Re-probe here as well as at boot: the panel is the only place the control
     // is shown, so this is the right moment to find out whether it can be.
     this.refreshAssist(false);
-    // HONEST STATE. The HUD cannot pause the simulation — `ctx.paused` belongs to
-    // main.ts and the only writer is the visibilitychange handler — so this
-    // REPORTS what is happening instead of implying a pause that is not there.
-    this.setNote.set(this.ctx.paused ? 'game paused' : 'game keeps running');
+    // Opening the menu pauses the race. Reading the settings while the car is
+    // still driving itself into a barrier is not a choice anyone wants, and the
+    // panel is modal in every other respect already. `ctx.paused` belongs to
+    // main.ts and visibilitychange also writes it, so we record that the pause
+    // is OURS and release only that one — see `pausedByPanel`.
+    if (!this.ctx.paused) {
+      this.ctx.paused = true;
+      this.pausedByPanel = true;
+    }
+    this.setNote.set('game paused');
     this.setWrap.className = 'hd-set on';
     // Focus the CARD, not a button: a focused button would swallow Enter/Space,
     // and Space is the handbrake.
@@ -1072,6 +1095,12 @@ export class HUD implements IHUD {
   private closeSettings(): void {
     if (!this.setOpen) return;
     this.setOpen = false;
+    // Release only a pause this panel took, and never resume a tab that is
+    // hidden — that pause belongs to the visibilitychange handler.
+    if (this.pausedByPanel) {
+      this.pausedByPanel = false;
+      if (!document.hidden) this.ctx.paused = false;
+    }
     this.setWrap.className = 'hd-set';
     // Hand the keyboard back to the game rather than leaving focus parked on a
     // HUD control that would then absorb Enter/Space.

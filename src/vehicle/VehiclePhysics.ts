@@ -41,14 +41,19 @@
  * ───────────────────────────────────────────────────────────────────────────
  *  DRIVING ASSISTS — public API for the HUD
  * ───────────────────────────────────────────────────────────────────────────
- *     physics.setAssistLevel('casual' | 'sport' | 'simulation')
+ *     physics.setAssistLevel('novice' | 'casual' | 'sport' | 'simulation')
  *     physics.assistLevel        // readonly, the level currently in force
  *
  * Neither is part of `IVehiclePhysics` (that interface is frozen), so reach them
- * through a structural type — `HUD.ts` already does. The default is 'casual',
+ * through a structural type — `HUD.ts` already does. The default is 'novice',
  * because a first-time player on a keyboard is the common case and the
  * underlying model is a 600 hp rear-drive Pacejka sim.
  *
+ *   novice      Casual's electronics turned up, plus the two things that make
+ *               the CAR forgiving rather than the controls: more grip on both
+ *               axles, and more of it at the REAR than the front, so the end
+ *               that lets go first is the one that pushes rather than the one
+ *               that spins. Nothing steers this car but the driver.
  *   casual      strong TC/ESC/ABS, a hard understeer limit that caps the steer
  *               demand at what the front tyres can actually use, reduced power
  *               oversteer, a slower filtered rack with snap-back to centre on
@@ -58,10 +63,18 @@
  *               Drifts are possible and catchable.
  *   simulation  every assist off.
  *
- * Switching is live and allocation-free: it only swaps which preset record the
- * step reads. The tyre model, drivetrain, suspension and inertia are untouched
- * by all three — the presets scale the ASSISTS, the steering rate limit and the
- * speed-sensitive steering cap, nothing else.
+ * Switching is live and allocation-free: it swaps which preset record the step
+ * reads, and rebakes one four-element array of per-axle grip. Casual, Sport and
+ * Simulation are the SAME CAR with different electronics — the tyre model,
+ * drivetrain, suspension and inertia are identical across all three. Novice is
+ * the one level that also changes the tyres, and it is the level whose whole
+ * purpose is to be a more forgiving car.
+ *
+ * Any change here must leave the other three BIT-IDENTICAL, and that is
+ * testable rather than hopeful: `tools/probe68.mjs` reproduces exactly across
+ * separate sessions, so running it on both builds and diffing the output is the
+ * check. It caught nothing on this pass because the new fields are zero on
+ * those levels and `g·(1 + 0)` is exactly `g`.
  *
  * ───────────────────────────────────────────────────────────────────────────
  *  THE STANDING START — what this file expects from `race`
@@ -534,12 +547,14 @@ const SELF_ALIGN_REF = 260;
 
 // ───────────────────────────────────────────────────────── assists
 //
-// Three named presets, switched live through `setAssistLevel`. Every number here
-// scales an assist, the steering rate limit or the speed-sensitive steering cap;
-// none of them touches the tyre model, the drivetrain or the suspension, so all
-// three levels are the same car with different electronics.
+// Four named presets, switched live through `setAssistLevel`. Almost every
+// number here scales an assist, the steering rate limit or the speed-sensitive
+// steering cap, and none of those touches the tyre model, the drivetrain or the
+// suspension — Casual, Sport and Simulation really are the same car with
+// different electronics. The two exceptions are `gripBoost` and `gripBiasR`,
+// which do reach the tyres; both are inert (1 and 0) on all three of those.
 
-export type AssistLevel = 'casual' | 'sport' | 'simulation';
+export type AssistLevel = 'novice' | 'casual' | 'sport' | 'simulation';
 
 interface AssistPreset {
   /** Master switches. */
@@ -585,13 +600,148 @@ interface AssistPreset {
   readonly understeerLimit: number;
   /** Drive torque removed at full power-on slide, 0..1. */
   readonly powerTrim: number;
-  /** Floor under the effective grip multiplier (0 = no floor). */
+  /**
+   * Floor under the effective grip multiplier (0 = no floor), in BASE-TARMAC
+   * units — 0.9 means "the worst ground on the map grips like 0.9 of dry road",
+   * and it stays that whatever `gripBoost` is. `applyPresetTyres` divides it by
+   * the boost so the comparison in the tyre loop, which happens upstream of the
+   * boost, means what this says. Only ever raises off-tarmac grip: asphalt and
+   * kerbs sample at or above 1, so the floor never binds there on any level.
+   */
   readonly gripFloor: number;
+  /**
+   * Multiplier on tyre grip, and on the understeer limit's own force budget so
+   * the two stay consistent. 1 on every level that models a real car.
+   *
+   * This is the only honest way to reduce the "it will not turn at speed"
+   * complaint. The understeer limit caps the steer demand at
+   * delta = mu*g*limit*(L + K*v^2)/v^2, which falls as 1/v^2 — that is correct
+   * vehicle dynamics, and raising `understeerLimit` past 1 does not buy a
+   * tighter line, it just saturates the front axle and gives REAL understeer.
+   * Raising grip raises the achievable lateral acceleration itself, so the limit
+   * opens and the car actually follows the extra lock.
+   */
+  readonly gripBoost: number;
+  /**
+   * REAR grip bias: the rear axle's tyre grip is `gripBoost·(1 + gripBiasR)`
+   * while the front stays at `gripBoost`. 0 on every level that models a real
+   * car, so those levels are bit-for-bit unchanged (`x·(1 + 0)` is exactly `x`).
+   *
+   * This is the lever that decides WHICH END LETS GO FIRST, which is a different
+   * question from how much grip there is, and it is the classic answer to a car
+   * that oversteers: give the rear axle more to give. It works on both failure
+   * modes a beginner meets — the rear saturating longitudinally under power, and
+   * the rear unloading on a lift — because both are the rear running out of
+   * friction while the front still has some.
+   *
+   * Deliberately ONE-SIDED. Taking grip off the front instead would tighten
+   * `understeerLimit`'s own force budget (`aMax` is a front-axle number) and hand
+   * back the very lock the level exists to provide, so the front keeps exactly
+   * the grip it had and only the rear moves.
+   *
+   * Measured on the skidpad (probe68), sweeping it alone at gripBoost 1.24:
+   *
+   *     gripBiasR   power-on peak drift °   panic-flick °   40 m/s radius m
+   *       0.10             4.10                 4.43            105.7
+   *       0.18             3.53                 4.24            107.3
+   *       0.26             3.21                 4.12            108.4
+   *       0.34             3.50                 4.04            109.1
+   *
+   * It stops paying at about 0.26 and turns back on itself by 0.34 — past that
+   * the car is simply understeering, which is the failure at the other end. The
+   * price is the radius column: every point of rear bias is a point of steady-
+   * state understeer, and the level buys it back with `gripBoost`.
+   */
+  readonly gripBiasR: number;
 }
 
 const ASSIST_PRESETS: Readonly<Record<AssistLevel, AssistPreset>> = {
   /**
-   * DEFAULT. A first-time player on a keyboard has digital steering and no
+   * DEFAULT, and the level a first-time player actually meets. Casual was still
+   * losing people on two specific complaints, and they pull in opposite
+   * directions, which is why this is a preset and not a tweak to Casual:
+   *
+   *   "it understeers at high speed"  — the understeer limit collapses the
+   *     usable steer angle as 1/v^2. Correct for a real car, miserable for a
+   *     beginner. Answered with grip (gripBoost, so the limit's own force
+   *     budget rises with it) and a higher speed-sensitive lock (steerCap 0.92
+   *     against Casual's 0.75), NOT by letting the driver ask past the front
+   *     axle — that would give real understeer and a worse car.
+   *
+   *   "it oversteers when I accelerate too hard" — power oversteer. Answered at
+   *     the source: TC intervenes at 4.5% driven slip instead of 6%, with half
+   *     again the gain and a deeper cut, powerTrim takes 85% of drive torque at
+   *     a full power-on slide, and the stability yaw moment is ~55% stronger.
+   *
+   * driftRelease is 0.05: the electronics keep essentially all their authority
+   * however hard the car is provoked. That is the point of this level — a player
+   * who cannot yet catch a slide should not be able to start one.
+   *
+   * ── PASS 06: make the CAR forgiving, not the steering ─────────────────────
+   * A lane-keeping assist was removed on the player's instruction ("no
+   * artificial steering intervention that fights the player"), and the brief
+   * that replaced it was: the car itself should resist both failure modes.
+   * `gripBoost` 1.18 → 1.26 and `gripBiasR` 0 → 0.22 are that answer. All
+   * numbers from `tools/probe68.mjs` — a flat skidpad, fixed 120 Hz stepping,
+   * game loop paused, every trial repeated with the level order reversed and
+   * the car deliberately wrecked in between, and every repeat returning the
+   * identical value:
+   *
+   *                                        before   after    casual
+   *   steady 40 m/s full lock, lateral g    1.373   1.410     1.154
+   *     …and the radius it turns, metres    107.3   106.0     129.6
+   *   power-on mid-corner, peak drift °      5.80    3.39     17.05
+   *     …the part the throttle step added    3.96    2.31     15.72
+   *   speed 15→45 m/s at steer 0.7, drift °  2.57    2.10     18.43
+   *   panic flick at 35 m/s, drift in/out °  4.69/   4.22/     4.01/
+   *                                          4.32    3.87      3.35
+   *   lift-off + 45% brake, peak drift °    12.18   13.13     11.61
+   *   response: key to 0.3 g / to 90% lock  0.183/  0.183/    0.300/
+   *     (through Input's real filter), s     0.225   0.225     0.350
+   *
+   * So it turns TIGHTER than it did (the high-speed understeer fix is improved,
+   * not spent), power oversteer is down 42%, and the two ways a beginner
+   * provokes a slide with the steering — carrying speed in, and flicking it —
+   * are down 18% and 10%. Response is bit-identical: `gripBiasR` cannot touch
+   * it, because it changes what the REAR tyres can do and the rack is upstream
+   * of all of it.
+   *
+   * WHAT IT COST, and it is the honest half of the trade: a lift-and-brake
+   * mid-corner rotates 8% further (12.18° → 13.13°), because the car is now
+   * cornering at 1.397 g instead of 1.355 g when the driver lifts and there is
+   * simply more to give up. It is still not a spin — peak yaw 0.62 rad/s, and
+   * the angle is already falling by the end of the step — and per unit of
+   * cornering load it rotates 10% LESS than Casual does. Neither ESC lever
+   * touches it: escYawGain 6000→9000 moved the peak from 12.86° to 12.98°, and
+   * escGain 11000→15000 to 12.93°, i.e. nothing. Steady-state body slip also
+   * drops from 2.59° to 1.97° at 20 m/s, which is what a rear grip bias IS; it
+   * is the closest thing here to the "numb" risk and it was kept to ~24%.
+   *
+   * NOTE — a lever that was measured and rejected. Softening the lateral tyre's
+   * Magic-Formula shape factor C_Y on this level (a wider, flatter peak, so the
+   * limit arrives as a push rather than a snap) is the obvious third move and it
+   * is WRONG for this car. C_Y 1.42 → 1.26 changed power-on peak drift from
+   * 4.42° to 4.52° and lift-off from 11.74° to 12.00° — the wrong way — while
+   * costing 1.3% of lateral g. The reason is that nothing on this level ever
+   * REACHES the post-peak region: the understeer limit caps the demand at the
+   * front axle's peak, and measured at full lock the front runs at 6.6–8.6° of
+   * slip against a 10.7° peak — 9.4° even on a low-grip surface with the demand
+   * budgeted for dry tarmac. All a softer C does is thin the 4–9° mid-range the
+   * axles actually live in, which takes grip off the rear. Do not re-add it
+   * without first showing an axle past its peak.
+   */
+  novice: {
+    tc: true, abs: true, esc: true,
+    tcSlip: 0.045, tcSlipDrift: 0.10, tcGain: 6.0, tcMaxCut: 0.95,
+    escGain: 11000, escMaxTorque: 2000, escDeadband: 0.04,
+    escYawGain: 6000, escYawMax: 4800,
+    driftRelease: 0.05,
+    steerRate: 0.98, centreRate: 2.8, steerCap: 0.92,
+    understeerLimit: 1.0, powerTrim: 0.85, gripFloor: 0.9, gripBoost: 1.26,
+    gripBiasR: 0.22,
+  },
+  /**
+   * The old default. A first-time player on a keyboard has digital steering and no
    * analogue throttle; this is the level that has to be playable with that.
    * It must be very hard to spin, and it is: the understeer limit caps the steer
    * demand at 3.9° of road wheel at 30 m/s (against 18° of available lock), the
@@ -605,7 +755,8 @@ const ASSIST_PRESETS: Readonly<Record<AssistLevel, AssistPreset>> = {
     escYawGain: 5200, escYawMax: 4200,
     driftRelease: 0.15,
     steerRate: 0.62, centreRate: 2.4, steerCap: 0.75,
-    understeerLimit: 0.95, powerTrim: 0.62, gripFloor: 0.75,
+    understeerLimit: 0.95, powerTrim: 0.62, gripFloor: 0.75, gripBoost: 1,
+    gripBiasR: 0,
   },
   /** The handling this file has always had, mild TC/ESC — drifts catchable. */
   sport: {
@@ -614,7 +765,8 @@ const ASSIST_PRESETS: Readonly<Record<AssistLevel, AssistPreset>> = {
     escGain: 5200, escMaxTorque: 900, escDeadband: 0.14,
     escYawGain: 0, escYawMax: 0,
     driftRelease: 1, steerRate: 1, centreRate: 1, steerCap: 1,
-    understeerLimit: 0, powerTrim: 0, gripFloor: 0,
+    understeerLimit: 0, powerTrim: 0, gripFloor: 0, gripBoost: 1,
+    gripBiasR: 0,
   },
   /** Assists off. 600 hp, rear wheels, and the driver's own reflexes. */
   simulation: {
@@ -623,7 +775,8 @@ const ASSIST_PRESETS: Readonly<Record<AssistLevel, AssistPreset>> = {
     escGain: 0, escMaxTorque: 0, escDeadband: 0.14,
     escYawGain: 0, escYawMax: 0,
     driftRelease: 1, steerRate: 1.12, centreRate: 1, steerCap: 1,
-    understeerLimit: 0, powerTrim: 0, gripFloor: 0,
+    understeerLimit: 0, powerTrim: 0, gripFloor: 0, gripBoost: 1,
+    gripBiasR: 0,
   },
 };
 
@@ -1390,6 +1543,18 @@ export class VehiclePhysics implements IVehiclePhysics {
   // derived MF shape factors
   private readonly Ex: number;
   private readonly Ey: number;
+  /**
+   * Per-wheel grip multiplier from the preset — `gripBoost` at the front,
+   * `gripBoost·(1 + gripBiasR)` at the rear. Baked by `applyPresetTyres` so the
+   * per-frame tyre loop is one array read.
+   */
+  private readonly axleGrip = new Float64Array(4);
+  /**
+   * `A.gripFloor` divided by `A.gripBoost`, i.e. the floor expressed in the RAW
+   * surface units it is actually compared against in the tyre loop. Baked here
+   * for the same reason `axleGrip` is. See the note at the comparison itself.
+   */
+  private floorRaw = 0;
 
   constructor(private ctx: GameContext) {
     for (let i = 0; i < 4; i++) {
@@ -1425,6 +1590,8 @@ export class VehiclePhysics implements IVehiclePhysics {
     // both K and D scale with Fz, so E can be baked once.
     this.Ex = solveMagicE(C_X, (K_KAPPA * KAPPA_PEAK) / (C_X * MU_X));
     this.Ey = solveMagicE(C_Y, (K_ALPHA * ALPHA_PEAK) / (C_Y * MU_Y));
+    // …and the per-level axle grip. `this.A` is already the boot preset.
+    this.applyPresetTyres();
   }
 
   // ═════════════════════════════════════════════════════════ assists (API)
@@ -1450,6 +1617,33 @@ export class VehiclePhysics implements IVehiclePhysics {
     if (!preset) return;
     this._assistLevel = level;
     this.A = preset;
+    this.applyPresetTyres();
+  }
+
+  /**
+   * Bake the per-axle grip multiplier, so the per-frame tyre loop reads one
+   * array element instead of recomputing this four times a step.
+   *
+   * Called from the constructor and from every `setAssistLevel`, which is the
+   * only time its input can change. Allocates nothing — `axleGrip` is a
+   * preallocated Float64Array — and on any level with `gripBiasR` at 0 it
+   * reproduces the previous expression exactly, because `g·(1 + 0)` is `g`.
+   */
+  private applyPresetTyres(): void {
+    const A = this.A;
+    const rear = A.gripBoost * (1 + A.gripBiasR);
+    this.axleGrip[0] = A.gripBoost;
+    this.axleGrip[1] = A.gripBoost;
+    this.axleGrip[2] = rear;
+    this.axleGrip[3] = rear;
+    // The grip floor is compared against RAW surface grip, upstream of the boost,
+    // so it has to be divided by the boost or it gets multiplied by it. On every
+    // level with no boost this is `gripFloor / 1`, which is exactly `gripFloor`.
+    // Note it keeps the rear bias: the rear's floor is `floorRaw · axleGrip[2]`,
+    // i.e. proportionally higher, so the balance that makes this level refuse to
+    // oversteer survives a wheel dropping off the tarmac — which is precisely
+    // where a beginner needs it and where a single shared floor would lose it.
+    this.floorRaw = A.gripBoost > 0 ? A.gripFloor / A.gripBoost : A.gripFloor;
   }
 
   // ═════════════════════════════════════════════════════════════ step
@@ -2180,6 +2374,16 @@ export class VehiclePhysics implements IVehiclePhysics {
     const lockCeil = maxSteer * (1 + COUNTER_LOCK * this.driftIntent) * 1.1;
     target = clamp(target, -lockCeil, lockCeil);
 
+    // NOTE (pass 06): a lane-keeping assist lived here on Novice and has been
+    // REMOVED at the player's request — "no artificial steering intervention
+    // that fights the player". Nothing steers this car but the driver. The two
+    // failures it was covering for are answered by the CAR instead: `gripBoost`
+    // and `gripBiasR` in ASSIST_PRESETS.novice. It was not doing the job anyway
+    // — measured on the real circuit with a deliberately clumsy driver
+    // (tools/probe69.mjs), taking it out moved the mean lateral offset from
+    // 0.134 to 0.131 carriageway half-widths and the worst slip angle from 8.3°
+    // to 7.7°, i.e. the car holds its line very slightly BETTER without it.
+
     // ── understeer limit (assists) ───────────────────────────────────────
     // Steady-state bicycle model: a = v²·δ/(L + K·v²), so the steer angle that
     // asks for exactly `limit × the tyres' peak lateral` is
@@ -2190,7 +2394,11 @@ export class VehiclePhysics implements IVehiclePhysics {
     // round: measured, full lock and full throttle at 37.7 m/s reaches 8.5° of
     // slip angle and stays there, against 68.8° (Sport) and 88.7° (Simulation).
     if (A.understeerLimit > 0) {
-      const aMax = MU_Y * G * A.understeerLimit;
+      // gripBoost is in here too, or the limit would withhold the very lock the
+      // extra grip just made usable and the level would still feel like it refuses to turn.
+      // It is deliberately the FRONT number: this is a front-axle budget, and
+      // `gripBiasR` only ever adds to the rear (see the field's own note).
+      const aMax = MU_Y * G * A.understeerLimit * A.gripBoost;
       // Multiplied by the same countersteer boost the lock ceiling gets: the
       // limit exists to stop the driver ASKING for a slide, and it must not then
       // withhold the lock needed to catch one. At full driftIntent it opens to
@@ -2633,6 +2841,19 @@ export class VehiclePhysics implements IVehiclePhysics {
     // undrivable", and it was invisible because both halves looked plausible.
     const yawY = this.angularVelocity.y;
     const refRaw = (speedAbs * this.steerAngle) / (WHEELBASE + UNDERSTEER_GRADIENT * speedAbs * speedAbs);
+    // NOTE: this ceiling is a CONSTANT and does not know about `gripBoost`, so on
+    // a boosted level the car can out-corner the reference it is judged against —
+    // the same shape of mistake `aMax` in the understeer limit was fixed for. It
+    // was measured rather than assumed, because the failure would be ESC braking
+    // the outer front of a car that is merely cornering hard. It does not bite:
+    // at 1.26 boost the ceiling sits at 1.397 g and the deadband adds 0.04 rad/s
+    // on top, which at 20 m/s is another 0.082 g, while the level's own measured
+    // maximum is 1.384 g there. probe70 G reports the `oversteer` branch never
+    // firing on Novice in steady cornering at 14, 20 or 30 m/s. The retune in
+    // fact REDUCED total ESC yaw intervention, because a car that follows the
+    // reference needs less help: peak moment 1730 → 1197 N·m at 14 m/s, 157 → 53
+    // at 20, and 100% of steps → 0% at 30. Revisit if `gripBoost` ever passes
+    // ~1.35, where the ceiling and the deadband stop covering it.
     const gripCap = (MU_Y * G * 1.05) / speedAbs;
     const ref = clamp(refRaw, -gripCap, gripCap);
     const err = yawY - ref;
@@ -2809,9 +3030,30 @@ export class VehiclePhysics implements IVehiclePhysics {
       // and is applied BEFORE the wetness term rather than after it, so tarmac is
       // untouched on every level and rain still costs its full 30% in all three
       // presets — only the punishment for putting a wheel off changes.
+      // `floorRaw` is `gripFloor` expressed in RAW surface units — see the field
+      // and `applyPresetTyres`. It is not `gripFloor` itself because the floor is
+      // taken here, before `axleGrip` multiplies in, and a floor that is then
+      // boosted is not a floor: on Novice it made the worst surface in the world
+      // grip at 0.9·1.26 = 1.134 in front and 0.9·1.537 = 1.383 behind, so the
+      // level cornered HARDER on grass (1.312 g, probe70 K) than Casual manages
+      // on dry tarmac (1.142 g), and running wide cost 6% of grip where Casual
+      // pays 15% and Sport 67%. Dividing the floor by the boost restores what it
+      // was always supposed to mean — a survivable worst case, not a fast one.
+      //
+      // Measured (probe70 K, 30 m/s, steer 0.8): Novice on grass 1.312 g → 1.139
+      // g, so running wide now costs 19% against Casual's 15% and Sport's 67%,
+      // while still leaving Novice the grippiest car off the road by a distance
+      // (Casual 0.976 g, Sport 0.407 g). The front floor is now exactly the 0.9
+      // of base tarmac the preset asks for. Nothing else in either bench moved:
+      // probe68's whole four-level table is byte-identical before and after,
+      // because the floor only binds below gripFloor/gripBoost = 0.714 of
+      // surface grip and asphalt and kerbs never sample there.
       let surfGrip = this.grip[i];
-      if (this.A.gripFloor > surfGrip) surfGrip = this.A.gripFloor;
-      const gripMul = surfGrip * (1 - 0.3 * wet * (tarmac ? 1 : 0.55));
+      if (this.floorRaw > surfGrip) surfGrip = this.floorRaw;
+      // `axleGrip` is the preset's `gripBoost` at the front and its rear-biased
+      // twin at the rear — see `gripBiasR`. Identical to the old scalar on every
+      // level that does not use the bias.
+      const gripMul = surfGrip * (1 - 0.3 * wet * (tarmac ? 1 : 0.55)) * this.axleGrip[i];
       const dfz = (Fz - TYRE_FZ0) / TYRE_FZ0;
       const loadFac = clamp(1 - LOAD_SENS * dfz, 0.55, 1.25);
       const muX = MU_X * gripMul * loadFac;
