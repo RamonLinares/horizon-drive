@@ -1262,15 +1262,20 @@ function buildGalvMaps(n: number, aniso: number): {
   const orm = new ImageData(n, n);
   const ad = alb.data, od = orm.data;
   for (let i = 0, p = 0; i < np; i++, p += 4) {
-    const ox = smoothstep(0.42, 0.74, oxF[i]);                // white-rust patches
+    const ox = smoothstep(0.38, 0.72, oxF[i]);                // white-rust patches
     const sp = (cellF[i] - 0.5) * 0.34 + scrF[i] * 0.5 - edgeF[i] * 0.10;
-    // bright zinc → dull oxide, sRGB
-    const r = (0.815 + sp * 0.16) * (1 - ox) + (0.545 + sp * 0.08) * ox;
-    const g = (0.832 + sp * 0.16) * (1 - ox) + (0.552 + sp * 0.08) * ox;
-    const b = (0.850 + sp * 0.16) * (1 - ox) + (0.538 + sp * 0.08) * ox;
+    // Weathered zinc → dull oxide, sRGB. Pass-09 measured the old base
+    // (0.815–0.85) rendering the whole barrier as a blown cream smear brighter
+    // than the concrete viaduct behind it: albedo that bright plus metalness 1
+    // leaves nowhere for a sky reflection to go but white. Real service-age
+    // galvanising is a MID-GREY — the brightness of a rail in sun must come
+    // from the anisotropic specular streak, not from the diffuse floor.
+    const r = (0.565 + sp * 0.15) * (1 - ox) + (0.415 + sp * 0.07) * ox;
+    const g = (0.578 + sp * 0.15) * (1 - ox) + (0.420 + sp * 0.07) * ox;
+    const b = (0.594 + sp * 0.15) * (1 - ox) + (0.408 + sp * 0.07) * ox;
     ad[p] = r * 255; ad[p + 1] = g * 255; ad[p + 2] = b * 255; ad[p + 3] = 255;
     od[p] = 255;                                              // AO (unused slot)
-    od[p + 1] = (0.34 + edgeF[i] * 0.10 + ox * 0.42 + scrF[i] * 0.12) * 255;
+    od[p + 1] = (0.40 + edgeF[i] * 0.10 + ox * 0.42 + scrF[i] * 0.12) * 255;
     // Oxide is dielectric. This also keeps a diffuse floor over ~a third of the
     // surface, so the barrier can never go black if the IBL is weak.
     od[p + 2] = (1.0 - ox * 0.62) * 255;
@@ -3260,7 +3265,10 @@ export class Props {
       const b = new RawBuilder(e.uvScale);
       b.identity();
       b.grime(0, 0.42, 0.5);
-      const body = _c1.setRGB(1.02, 1.02, 0.99);
+      // Tint compensates for the mid-grey zinc base map: a verge guide post is
+      // white PLASTIC, not galvanised steel — it must stay bright now the
+      // barrier material has been pulled down to true galvanising values.
+      const body = _c1.setRGB(1.55, 1.55, 1.48);
       const band = _c2.setRGB(0.11, 0.11, 0.12);
       // driven 0.45 m into the verge, 1.05 m exposed
       b.box(0, 0.30, 0, 0.115, 1.50, 0.062, body);
@@ -3506,7 +3514,9 @@ export class Props {
       // the oxide roughness, so the vertex colour is pure per-run variation:
       // ~1.0 clean, drifting to iron oxide where the coating has failed.
       galv.setRGB(1.0, 1.0, 1.0).lerp(_c2.setRGB(0.66, 0.40, 0.26), r * 0.75);
-      const v = 0.93 + 0.11 * Math.sin(i * 1.7) * (1 - r * 0.5);
+      // Capped at 1.0: with the old 0.93 + 0.11 the crest of a sunlit panel ran
+      // albedo × 1.04 × the 1.10 profile shade and clipped flat white.
+      const v = 0.92 + 0.08 * Math.sin(i * 1.7) * (1 - r * 0.5);
       return out.copy(galv).multiplyScalar(v);
     };
 
@@ -3517,7 +3527,9 @@ export class Props {
       const sh = new Float32Array(np);
       for (let j = 0; j < np; j++) {
         const y = prof[j * 2 + 1];
-        sh[j] = 0.58 + 0.52 * smoothstep(-RAIL_HALF, RAIL_HALF * 0.55, y);
+        // 0.66..0.96, never past 1: the corrugation still reads (crest vs flange
+        // is a 45 % step) but the crest can no longer push the albedo over white.
+        sh[j] = 0.66 + 0.30 * smoothstep(-RAIL_HALF, RAIL_HALF * 0.55, y);
       }
       return sh;
     };
@@ -5137,13 +5149,27 @@ export class Props {
     const stone = new THREE.Color(0.60, 0.575, 0.545);
     const conc = new THREE.Color(0.72, 0.71, 0.68);
 
-    // deck slab (local +Z runs along the deck)
-    bs.box(0, deckTop - deckT / 2, 0, deckW, deckT, halfLen * 2, conc);
-    // parapets with coping
-    for (const sgn of [-1, 1] as const) {
-      bs.box(sgn * (deckW / 2 - 0.22), deckTop + 0.52, 0, 0.44, 1.04, halfLen * 2, conc);
-      bs.box(sgn * (deckW / 2 - 0.22), deckTop + 1.10, 0, 0.62, 0.14, halfLen * 2,
-        _c2.setRGB(0.78, 0.77, 0.74));
+    // Deck + parapets emitted in ~13 m bays with a per-bay tint drift. One
+    // 156 m box gave the concrete texture's diagonal features a full-length
+    // runway and pass-09 read the deck as one visible tiling stripe; per-bay
+    // vertex-colour variation breaks the repeat the way real staged concrete
+    // pours weather differently. Interior end faces are masked off.
+    {
+      const nSeg = Math.max(6, Math.round(halfLen / 6.5));
+      const segL = (halfLen * 2) / nSeg;
+      const cope = new THREE.Color(0.78, 0.77, 0.74);
+      for (let k = 0; k < nSeg; k++) {
+        const zc = -halfLen + (k + 0.5) * segL;
+        const tv = 0.93 + 0.10 * (Math.sin(k * 12.9898) * 0.5 + 0.5);
+        _c1.copy(conc).multiplyScalar(tv);
+        const mask = 0x3f & ~(k > 0 ? 32 : 0) & ~(k < nSeg - 1 ? 16 : 0);
+        bs.box(0, deckTop - deckT / 2, zc, deckW, deckT, segL, _c1, mask);
+        for (const sgn of [-1, 1] as const) {
+          bs.box(sgn * (deckW / 2 - 0.22), deckTop + 0.52, zc, 0.44, 1.04, segL, _c1, mask);
+          bs.box(sgn * (deckW / 2 - 0.22), deckTop + 1.10, zc, 0.62, 0.14, segL,
+            _c2.copy(cope).multiplyScalar(tv), mask);
+        }
+      }
     }
 
     // spans: the centre span clears the road, the rest are shorter arches
@@ -5216,11 +5242,25 @@ export class Props {
       const h = deckTop - deckT - gnd;
       if (h < 2) continue;
       bst.setMatrix(M);
-      // battered shaft (splayed base) + string course
+      // battered shaft (splayed base) + string course. Grime keys off the local
+      // ground so the bottom ~1.5 m of masonry carries the splash-and-soil
+      // darkening a pier standing in dirt actually has — the missing contact
+      // term that left pass-09's piers reading as pasted onto the plain.
+      bst.grime(gnd, 1.5, 0.42);
       bst.cyl(0, gnd - 0.6, z, 0, gnd + h, z, 2.3, 1.5, 4, stone, false, false);
+      bst.grime(null);
       bst.box(0, gnd + h - 0.35, z, 4.0, 0.7, pierW + 0.9, _c2.setRGB(0.66, 0.64, 0.61));
-      // footing
+      // stepped footing: plinth proud of the shaft, wider slab below grade
+      bst.box(0, gnd + 0.28, z, 3.6, 0.75, pierW + 0.8, _c2.copy(stone).multiplyScalar(0.9));
       bst.box(0, gnd - 0.35, z, 5.0, 0.8, pierW + 1.6, stone);
+      // displaced-soil mound banked against the footing, buried at its rim, so
+      // the pier meets the ground through earth rather than a hard line
+      {
+        const bsoil = this.merger.get('roof');
+        bsoil.setMatrix(M);
+        bsoil.lathe([3.9, -0.55, 3.1, 0.22, 2.05, 0.52], 8,
+          _c1.setRGB(0.335, 0.285, 0.215), 0, gnd, z);
+      }
       // Collider: the piers flanking the centre span stand a few metres from the
       // carriageway and are 2.3 m of masonry. Only the reachable ones — a pier
       // 60 m up the embankment is not something a car gets to.
@@ -5513,6 +5553,54 @@ export class Props {
     guardClose();
   }
 
+  /**
+   * Dirt/gravel yard apron under a building — the pass-09 "farmhouse hovers on
+   * a soft shadow blob in furrow noise" fix. A worked building sits on worked
+   * ground: a terrain-conforming fan of compacted yard, darkest against the
+   * walls (reads as contact occlusion), feathering out to an IRREGULAR edge
+   * whose outer ring is buried ~0.25 m below grade, so the pad meets the field
+   * along the terrain's own intersection curve instead of a decal boundary.
+   * ~36 triangles, merged into the existing gravel batch: no new draw calls.
+   */
+  private addYardPad(x: number, z: number, r: number, rng: RNG) {
+    const b = this.merger.get('roof');   // gravel surface at a 0.8 m tile
+    b.identity();
+    b.grime(null);
+    b.group();
+    const spokes = 12;
+    const rOut = r * 1.25 + rng.range(1.6, 3.2);
+    // Lifted 0.18/0.13 above the sampled heightfield: pads are mostly read at
+    // 300 m+, where the geomorphing terrain mesh is coarse and can sit above
+    // the analytic height between our samples; the buried rim still pins the
+    // edge under real ground so the lift never reads as a platform.
+    const cy = this.terrainAt(x, z) + 0.18;
+    // compacted-earth tints: gain 1.6 on the gravel map puts these at worn-yard
+    // reflectance, well below the surrounding field so the mass reads grounded
+    const cIn = _c1.setRGB(0.27, 0.235, 0.185);
+    const cMid = _c2.setRGB(0.40, 0.355, 0.285);
+    const cEdge = _c3.setRGB(0.50, 0.455, 0.375);
+    const centre = b.vert(x, cy, z, 0, 1, 0, x, z, cIn);
+    const ring: number[] = [];
+    for (let k = 0; k < spokes; k++) {
+      const a = (k / spokes) * TAU;
+      const jag = 1 + 0.22 * Math.sin(a * 3 + rng.range(0, 1)) + rng.range(-0.08, 0.08);
+      const rm = rOut * 0.55;
+      const mx = x + Math.cos(a) * rm, mz = z + Math.sin(a) * rm;
+      const ox = x + Math.cos(a) * rOut * jag, oz = z + Math.sin(a) * rOut * jag;
+      ring.push(
+        b.vert(mx, this.terrainAt(mx, mz) + 0.13, mz, 0, 1, 0, mx, mz, cMid),
+        b.vert(ox, this.terrainAt(ox, oz) - 0.30, oz, 0, 1, 0, ox, oz, cEdge),
+      );
+    }
+    for (let k = 0; k < spokes; k++) {
+      const i0 = ring[k * 2], o0 = ring[k * 2 + 1];
+      const i1 = ring[((k + 1) % spokes) * 2], o1 = ring[((k + 1) % spokes) * 2 + 1];
+      // winding chosen so the face normal is +Y (front side up)
+      b.tri(centre, i1, i0);
+      b.quadIdx(i0, i1, o1, o0);
+    }
+  }
+
   /** Archetype dispatch. Returns the footprint radius so callers can space them. */
   private addBuilding(kind: number, x: number, z: number, yaw: number, rng: RNG): number {
     const wallKeys: MatKey[] = ['brick', 'render', 'wood', 'stone'];
@@ -5524,7 +5612,9 @@ export class Props {
     ];
     const wallCols: Record<string, THREE.Color[]> = {
       brick: [new THREE.Color(0.62, 0.40, 0.33), new THREE.Color(0.52, 0.31, 0.26), new THREE.Color(0.70, 0.52, 0.42)],
-      render: [new THREE.Color(0.90, 0.88, 0.83), new THREE.Color(0.84, 0.80, 0.70), new THREE.Color(0.72, 0.74, 0.70)],
+      // Brightest render pulled 0.90 → 0.80: at ×1.8 material gain the old value
+      // clipped every distant rendered wall to an untextured white prism.
+      render: [new THREE.Color(0.80, 0.78, 0.73), new THREE.Color(0.76, 0.72, 0.63), new THREE.Color(0.70, 0.72, 0.68)],
       wood: [new THREE.Color(0.44, 0.30, 0.20), new THREE.Color(0.30, 0.22, 0.17), new THREE.Color(0.56, 0.44, 0.31)],
       stone: [new THREE.Color(0.66, 0.63, 0.58), new THREE.Color(0.56, 0.54, 0.50)],
     };
@@ -5661,7 +5751,9 @@ export class Props {
         const b = this.merger.get('galv');
         b.setMatrix(M);
         b.grime(y, 1.4, 0.34);
-        const col = new THREE.Color(0.98, 0.98, 0.95);
+        // > 1 to compensate for the darker zinc base map — a grain silo's fresh
+        // corrugated sheet is the one galvanised finish that really is bright.
+        const col = new THREE.Color(1.42, 1.42, 1.36);
         for (const sgn of [-1, 1] as const) {
           const cx = sgn * (r + 0.35);
           b.cyl(cx, -0.5, 0, cx, hgt, 0, r, r, 14, col, false, false);
@@ -5698,6 +5790,8 @@ export class Props {
         break;
       }
     }
+    // Every building sits on a worked yard, not on raw field noise.
+    this.addYardPad(x, z, footprint, rng);
     return footprint;
   }
 

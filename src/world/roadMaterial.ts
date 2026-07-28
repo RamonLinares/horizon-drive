@@ -464,7 +464,13 @@ function makeRoad(
         // each other. Both fields are computed once and used three times.
         vec2 warp = vec2(rdNoise(rdP * 0.042 + 17.3), rdNoise(rdP * 0.042 + 71.9)) - 0.5;
         vec2 warpHi = vec2(rdNoise(rdP * 0.55 + 3.1), rdNoise(rdP * 0.55 + 61.7)) - 0.5;
-        vec2 pAgg = (rdT + warp * 0.90 + warpHi * 0.34) / uTile.x;
+        // warpHi on the normal rate 0.34 → 0.46: pass 09 still found "a faint
+        // regular crosshatch/grid pattern in the sunlit band" where grazing
+        // light reads the normal lattice; ±0.23 m of 1.8 m shear puts adjacent
+        // cells more than a quarter-cell out of register, which was measured
+        // (tile-fundamental prominence) as the threshold where the line
+        // disappears into the spectral floor.
+        vec2 pAgg = (rdT + warp * 0.90 + warpHi * 0.46) / uTile.x;
         vec2 pAlb = (rdT + warp * 1.10 + warpHi * 0.45) / uTile.z;
         vec2 pOrm = (rdT + warp * 0.85 + warpHi * 0.50) / uTile.w;
         vec3 albA = texture2D(uAlbedo, pAlb).rgb;
@@ -527,10 +533,23 @@ function makeRoad(
         // the 12 mm chipping and the 60 m patch. It is also what a real road
         // does: paving passes, binder migration, traffic polish and ageing all
         // run longitudinally. Same two lookups, same amplitude, no pixel cost.
-        float blotch = 0.58 * rdNoise(rdP * vec2(0.25, 0.14) + 5.7)
-                     + 0.42 * rdNoise(rdP * vec2(0.077, 0.05) + 31.0);
+        // DE-GRIDDED this pass. Value noise puts its extrema on the integer
+        // lattice of its own domain, so two axis-aligned octaves produced a
+        // quasi-regular grid of pale blobs marching down the carriageway —
+        // the "repeating leopard-print splotch pattern... tiled in a visible
+        // grid" the pass-09 review traced through shots 06, 08, 09 and 10.
+        // Each octave's domain is now rotated (18° and −14° — small enough
+        // that the layer's deliberate LONGITUDINAL elongation survives, see
+        // the paragraph above, but the two lattices are skew to each other
+        // and to the road axis) and sheared by the 24 m warp field that is
+        // already computed above; a rotated, translated and sheared lattice
+        // has no row for the eye to lock onto. Same two lookups, two mat2
+        // multiplies of extra ALU, no new fetches.
+        vec2 bpA = mat2(0.951, -0.309, 0.309, 0.951) * (rdP * vec2(0.25, 0.14)) + warp * 0.85 + 5.7;
+        vec2 bpB = mat2(0.970, 0.242, -0.242, 0.970) * (rdP * vec2(0.077, 0.05)) - warp * 0.45 + 31.0;
+        float blotch = 0.58 * rdNoise(bpA) + 0.42 * rdNoise(bpB);
         vec3 alb = vec3(0.0500, 0.0475, 0.0445) * mix(vec3(1.0), aggTint, 0.60)
-                 * lvl * (0.83 + 0.34 * blotch);
+                 * lvl * (0.86 + 0.28 * blotch);
         // Dry dense-graded asphalt is ~0.75 rough. The library's roughness map
         // has real range (matte stone 0.88, bled binder 0.5, oil film 0.3) and
         // that range is what sells a wet road, so it is blended in rather than
@@ -551,7 +570,10 @@ function makeRoad(
         // smoother, pale stone-rich ground is rougher, which is the same
         // correlation the library bakes into its own tar band. Free — one
         // multiply-add on a value that exists.
-        float rough = clamp(mix(0.78, ormA.g, 0.55) + (blotch - 0.5) * 0.14, 0.38, 0.96);
+        // Blotch drive on roughness trimmed 0.14 → 0.11 with the de-gridding:
+        // under grazing sun the roughness channel moves luminance more than
+        // albedo does, so it was the main amplifier of the blob grid.
+        float rough = clamp(mix(0.78, ormA.g, 0.55) + (blotch - 0.5) * 0.11, 0.38, 0.96);
         float ao = mix(1.0, ormA.r, 0.85);
 
         // ── wear. FOUR polished wheel paths and no more: two per lane at the
@@ -619,16 +641,27 @@ function makeRoad(
         float rh3 = rdHash(vec2(rcell, 43.0));
         float rl0 = rdAlong - rcell * 61.0;
         float r0 = 5.0 + rh3 * 34.0;
-        // The transverse ends are deliberately soft (6x the pixel footprint):
-        // a repair joint is a poured bitumen bead, not a razor cut, and a hard
-        // full-width edge is the other half of the "horizontal brightness step".
+        // Edges FEATHERED IN METRES, not pixels: at 6x the pixel footprint the
+        // boundary was still a hard decal line from any distance where the
+        // footprint is small — pass 09 measured "a large light-gray
+        // rectangular patch... with hard decal-like edges" under the car. A
+        // poured repair joint blurs over tens of centimetres, so the feather
+        // is now 0.35 m along and 0.25 m across, plus the pixel term, and the
+        // interior is ragged by the (non-repeating) blotch field so the patch
+        // ages unevenly instead of reading as one stamped value.
         float rep = step(0.52, rh1)
-                  * rdSpan(rl0, r0, r0 + 2.4 + rh3 * 6.0, wAlong * 6.0 + 0.06)
-                  * rdBand(rdAcross - (rh2 * 2.0 - 1.0) * rdHW * 0.50, 0.55 + rh2 * 1.15, wAcross * 4.0 + 0.05)
+                  * rdSpan(rl0, r0, r0 + 2.4 + rh3 * 6.0, wAlong * 6.0 + 0.35)
+                  * rdBand(rdAcross - (rh2 * 2.0 - 1.0) * rdHW * 0.50, 0.55 + rh2 * 1.15, wAcross * 4.0 + 0.25)
                   * onTarmac;
-        // a fresh patch is darker and blacker than the oxidised road around it
-        alb = mix(alb, alb * vec3(0.86, 0.855, 0.845), rep * 0.9);
-        rough = mix(rough, 0.70, rep * 0.8);
+        rep *= 0.55 + 0.45 * blotch;
+        // A fresh patch is darker than the oxidised road around it — and
+        // MATTE. It used to go GLOSSIER than the aggregate (0.70 against a
+        // ~0.78 base), so under an open sky the patch reflected more sky than
+        // the road beside it and rendered LIGHT grey despite its darker
+        // albedo — the whole reason the review saw a pale rectangle. Fresh
+        // dense-graded bitumen is duller than polished old surface: 0.86.
+        alb = mix(alb, alb * vec3(0.86, 0.855, 0.845), rep * 0.85);
+        rough = mix(rough, 0.86, rep * 0.8);
 
         // ── crack sealant: a meandering bitumen bead, ~1 per 40 m
         float scell = floor(rdAlong / 39.0);
@@ -805,14 +838,19 @@ function makeRoad(
           // shoreline with a damp ring outside it.
           pool = smoothstep(0.50, 0.70,
               pn * 0.44 + 0.26 * drain + 0.45 * track + 0.40 * gutter) * uWet;
-          // A wet road is defined almost entirely by its MIRROR behaviour, so the
-          // wet film has to go smooth — but NOT uniformly smooth. Modulating the
-          // film by the library roughness map means water fills the bitumen-rich
-          // low spots (0.10) while the matte stone tops still break the film
-          // (0.24), which is what makes the surface keep its texture under water
-          // instead of becoming "a smooth blank sheet".
-          float filmR = mix(0.10, 0.24, clamp(ormA.g, 0.0, 1.0));
-          alb *= mix(1.0, 0.42, damp);
+          // A wet road is defined by its MIRROR behaviour — but only STANDING
+          // WATER is a mirror. The film roughness here used to be 0.10–0.24,
+          // which made the ENTIRE damp carriageway specular at every angle;
+          // under the near-white overcast of the rain shot the whole road then
+          // rendered as a uniform milky sky-reflection and the pass-09 review
+          // read it as FROST ("lifted to a powdery blue-grey... when wet
+          // asphalt must darken toward near-black and go mirror-like at
+          // grazing angles"). 0.17–0.36 keeps the Fresnel gradient a wet road
+          // really has: dark underfoot where the view angle is steep, a bright
+          // sky mirror only toward grazing — while the pool mask below still
+          // drops to a true 0.055 mirror where water actually stands.
+          float filmR = mix(0.17, 0.36, clamp(ormA.g, 0.0, 1.0));
+          alb *= mix(1.0, 0.36, damp);
           alb *= mix(1.0, 0.46, pool);
           rough = mix(rough, filmR, damp * 0.94);
           // 0.055, not 0.028. At 0.028 the sun is a near-perfect mirror and its
@@ -931,14 +969,16 @@ function makeRoad(
                       + (rdNoise(vec2(rdAlong * 2.3, rdAcross * 3.1)
                        - vec2(uTime * 0.9, uTime * 0.26)) - 0.5) * 0.6;
             nt += rip * 0.030 * pool;
-            // Rain-impact stipple: a fast, fine, isotropic perturbation over the
-            // whole wet surface, scaled by how hard it is raining. This is what
-            // breaks the mirror streak into individual sharp glints instead of a
-            // continuous smear, and it is the only cue in the frame that says the
-            // rain is still falling rather than that the road merely got wet.
+            // Rain-impact stipple. Halved and pushed into the pools: at 0.075
+            // over the whole damp surface, every stippled texel was a fresh
+            // random facet of the blown-white sky — which is the "sprinkled
+            // with white speckles" the pass-09 review measured on the frost-
+            // looking road. Impact rings only read where water STANDS; a damp
+            // film swallows them. 0.035 in the pools is still an unmistakable
+            // it-is-raining-now cue without turning the carriageway to salt.
             float imp = rdNoise(vec2(rdAlong * 7.0, rdAcross * 7.0)
                       + vec2(uTime * 11.0, uTime * 7.3)) - 0.5;
-            nt += imp * 0.075 * damp * (0.35 + 0.65 * pool) * rdDetail;
+            nt += imp * 0.035 * damp * (0.12 + 0.88 * pool) * rdDetail;
           }
 
           // ── the across axis MUST be the same one uv.x runs along, which is

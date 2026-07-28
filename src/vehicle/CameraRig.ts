@@ -1404,6 +1404,44 @@ const AMBIENT_ROT = 0.028;
 const MODE_SHAKE = [0.74, 0.88, 0.72, 1.0, 0.3, 0];
 /** How much each surface rattles the camera, indexed by SurfaceType. */
 const SURFACE_SHAKE = [0.06, 0.55, 0.45, 0.72, 0.38, 0.28, 0.6];
+/**
+ * ── In-car structure-borne vibration (Cockpit + Hood only) — pass 10 ────────
+ *
+ * Pass-09 fx critique of shot 02: "At 84 km/h the cockpit frame conveys zero
+ * motion: no vibration… A still from this camera is indistinguishable from a
+ * parked car." Measured, it was: the ambient rattle above is QUADRATIC in
+ * speed, so at 84 km/h (speedT 0.265) the cockpit received 0.048° of rotation
+ * and 1.5 mm of translation — a third of the ~0.15° pass 02 asked for, and the
+ * ramp only delivers that figure at 139 km/h.
+ *
+ * A cabin does not move like a chase boom. What an onboard camera shows is
+ * structure-borne buzz — engine and road vibration through the chassis — which
+ * grows near-linearly with speed and is present the moment the car rolls. So
+ * the two bolted-to-the-chassis mounts get a dedicated term:
+ *
+ *     vib = speedT^0.7 · (VIB_SPEED + roughness · VIB_ROUGH)
+ *
+ * on a 7–16 Hz two-tone mix per axis. The frequency band is the point: the
+ * ambient mix above tops out at 6.6 Hz, which reads as sway; 7–16 Hz still sits
+ * under the 60 fps Nyquist, lands successive frames on unrelated phases, and
+ * feeds PostFX's rotational motion blur the frame-to-frame micro-delta that a
+ * real onboard's smear is made of — so the vibration survives into a STILL, not
+ * just into playback. The speed exponent 0.7 front-loads the mid range (the
+ * band the game lives in) instead of saving the effect for 300 km/h.
+ *
+ * Amplitudes, cockpit on tarmac (mode scale 0.72, roughness 0.06):
+ *    84 km/h  +0.089° rotation (0.14° with ambient), 2.2 mm mostly-vertical
+ *   139 km/h  +0.127°           (0.23° total)
+ *   parked    EXACTLY zero (speedT = 0) — the standing frame stays glassy,
+ *             which is the pass-02 opposite case ("parked frame measured
+ *             blurrier than the fast one") checked by construction.
+ * Chase/Cinematic/Orbit are untouched: a boom in free air does not buzz, and
+ * Orbit must keep handing PostFX a dead-still photo frame.
+ */
+const VIB_SPEED = 0.5;
+const VIB_ROUGH = 0.8;
+const VIB_POS = 0.014;
+const VIB_ROT = 0.01;
 
 // mode blending
 const BLEND_TIME = 0.30;
@@ -3361,9 +3399,17 @@ export class CameraRig implements ICameraRig {
     const ambient =
       (this.roughness * AMBIENT_ROUGH + this.speedT * this.speedT * AMBIENT_SPEED) *
       (0.25 + 0.75 * this.speedT);
+    // In-car structure-borne buzz — see the VIB_* block by MODE_SHAKE. Only the
+    // mounts bolted to the chassis get it; a boom in free air does not buzz.
+    const inCar = this.mode === CameraMode.Cockpit || this.mode === CameraMode.Hood;
+    const vib = inCar
+      ? Math.pow(this.speedT, 0.7) * (VIB_SPEED + this.roughness * VIB_ROUGH)
+      : 0;
     const posAmp = (this.shakeAmp * SHAKE_POS + ambient * AMBIENT_POS) * scale;
     const rotAmp = (this.shakeAmp * SHAKE_ROT + ambient * AMBIENT_ROT) * scale;
-    if (posAmp < 1e-5 && rotAmp < 1e-6) return;
+    const vibPos = vib * VIB_POS * scale;
+    const vibRot = vib * VIB_ROT * scale;
+    if (posAmp < 1e-5 && rotAmp < 1e-6 && vibRot < 1e-6) return;
 
     const t = this.shakeT;
     const sx = Math.sin(t * 41.3) * 0.62 + Math.sin(t * 17.9 + 1.3) * 0.38;
@@ -3373,9 +3419,26 @@ export class CameraRig implements ICameraRig {
     const rx = Math.sin(t * 19.3 + 5.0) * 0.6 + Math.sin(t * 8.3 + 1.9) * 0.4;
     const rz = Math.sin(t * 15.1 + 2.6) * 0.7 + Math.sin(t * 6.1 + 4.7) * 0.3;
 
-    _v1.set(sx * posAmp, sy * posAmp * 0.9, sz * posAmp * 0.55).applyQuaternion(cam.quaternion);
+    // The buzz band: 7–16 Hz two-tone per axis, incommensurate with the ambient
+    // mix and with each other so no beat pattern reads as a sine. Translation is
+    // dominated by the vertical (seat/chassis heave); rotation by pitch and roll
+    // (yaw buzz is what a loose tripod does, not a bolted mount).
+    let vpx = 0;
+    let vpy = 0;
+    let vrx = 0;
+    let vrz = 0;
+    if (vibRot > 0) {
+      vpx = (Math.sin(t * 101.3) * 0.6 + Math.sin(t * 61.7 + 2.2) * 0.4) * vibPos * 0.45;
+      vpy = (Math.sin(t * 89.9 + 1.7) * 0.6 + Math.sin(t * 53.9 + 0.8) * 0.4) * vibPos;
+      vrx = (Math.sin(t * 83.7 + 3.9) * 0.6 + Math.sin(t * 47.3 + 1.2) * 0.4) * vibRot;
+      vrz = (Math.sin(t * 71.9 + 0.6) * 0.7 + Math.sin(t * 43.1 + 2.9) * 0.3) * vibRot * 0.8;
+    }
+
+    _v1
+      .set(sx * posAmp + vpx, sy * posAmp * 0.9 + vpy, sz * posAmp * 0.55)
+      .applyQuaternion(cam.quaternion);
     cam.position.add(_v1);
-    _euler.set(rx * rotAmp * 0.8, ry * rotAmp, rz * rotAmp * 1.2, 'YXZ');
+    _euler.set(rx * rotAmp * 0.8 + vrx, ry * rotAmp, rz * rotAmp * 1.2 + vrz, 'YXZ');
     _q1.setFromEuler(_euler);
     cam.quaternion.multiply(_q1);
   }

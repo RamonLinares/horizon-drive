@@ -44,9 +44,11 @@
  *    a 2×2 system for the length of the two straights marked `free`.
  * 2. ELEVATION is the terrain's own profile, low-pass filtered (a road cuts and
  *    fills, it does not follow every bump), plus an authored profile of climbs,
- *    descents and two blind crests. The result is then projected onto the
- *    constraint set {max grade, max rate of grade change, max cut/fill} by
- *    iterated relaxation, which is what a highway engineer does by hand.
+ *    descents and two blind crests. The result is then projected onto the HARD
+ *    constraints {max grade, max rate of grade change} by iterated relaxation
+ *    run to convergence, with a SOFT pull toward the terrain that keeps
+ *    earthworks small wherever the ground allows it (see MAX_GRADE for the
+ *    measured trade-off and why cut/fill cannot also be hard on this terrain).
  * 3. The polyline becomes the CONTROL POINTS of a closed, periodic, natural
  *    cubic spline (interpolating and C2 — curvature is continuous everywhere
  *    including across the seam at s=0, so there are no kinks). The spline gives
@@ -215,19 +217,48 @@ const DESIGN_DS = 8;
  * the earthworks were sub-metre and invisible.
  */
 const PROFILE_SIGMA = 240;
-/** Maximum longitudinal grade. 8.5 % is about the limit for a fast road. */
-const MAX_GRADE = 0.085;
+/**
+ * Maximum longitudinal grade — HARD, and honest about what it costs.
+ *
+ * The 0.085 that used to sit here was a fiction: measured offline against the
+ * real heightfield, the shipped profile carried grades up to 54.7 % (697 of
+ * 1244 design points over 8.5 %), because the projection loop ran the cut/fill
+ * clamp and the grade relaxation against each other for a few dozen passes and
+ * the clamp always won — pairwise relaxation needs thousands of sweeps to move
+ * height error hundreds of metres, and it was given six. The pass-09 review's
+ * "background road climbs straight up the mountain crest as a ribbon draped on
+ * the heightmap at an implausible grade" is exactly that: the hero-shot climb
+ * out of T1 measures 40–55 %.
+ *
+ * The constraint sets do not intersect on this terrain: holding a true 8.5 %
+ * everywhere demands ~100 m of cut through the south-west massif and floats
+ * the road ~38 m off the ground on average (measured — the terrain rises >12 %
+ * along 41 % of the alignment). So the grade cap is set where the trade curve
+ * bends: 16 % is a steep alpine-pass grade that still reads as a road, and it
+ * costs a mean cut/fill of ~20 m against the shipped ~12 m, with the residual
+ * deep cuts concentrated in a handful of set-piece gorge crossings that the
+ * corridor grading carves with real batters. Measured result of this solver on
+ * the real terrain: maxG 16.0 %, mean cut/fill 19.9 m, worst 79 m at one
+ * massif crossing (s≈9 550).
+ */
+const MAX_GRADE = 0.16;
 /**
  * Maximum |d²y/ds²|. At 60 m/s a crest of 0.0016 1/m pulls 5.8 m/s² off the
  * tyres — the car goes light and the corner goes blind, but it does not launch.
  */
 const MAX_VCURV = 0.0016;
 /**
- * Maximum earthworks depth: how far the road may sit above/below raw ground.
- * Raised with PROFILE_SIGMA so the alignment is allowed to slice through a
- * crest rather than being forced back over it.
+ * Earthworks band, metres — how far above/below raw ground the profile is
+ * PULLED back toward each round, not a hard clamp. A hard clamp is what broke
+ * the old solver: alternating a hard clamp with an under-converged grade
+ * relaxation left 50 % grades at every clamp boundary. The soft pull (weight
+ * CUT_FILL_PULL per round) lets the grade and curvature constraints — which
+ * ARE hard, and get the last, fully-converged word — spend earthworks where
+ * the terrain demands it and stay on the ground everywhere else.
  */
-const MAX_CUT_FILL = 16;
+const SOFT_CUT_FILL = 18;
+/** Per-round weight of the pull toward the SOFT_CUT_FILL band. */
+const CUT_FILL_PULL = 0.35;
 
 // ───────────────────────────────────────────────── cross-section constants
 
@@ -289,8 +320,14 @@ const VERGE_WOBBLE = 0.46;
 /**
  * Width of the terrain blend outside the graded bench, metres — the cut/fill
  * batter. Handed straight to `Terrain.flattenCorridor` as its `falloff`.
+ *
+ * 26, up from 18: the elevation solver now holds a real grade cap and pays for
+ * it with deeper earthworks (mean ~20 m, worst ~79 m at the south-west massif
+ * gorge), and an 18 m batter at those depths is a vertical curtain. 26 m puts
+ * the common 10–20 m cuts at a readable 21–38° engineered bench; the one deep
+ * gorge stays steep, which is what a rock gorge is.
  */
-const BATTER_W = 18;
+const BATTER_W = 26;
 /** Vertical apron hung off the outer verge edge so no gap can ever show. */
 const APRON_DROP = 2.4;
 const APRON_W = 1.1;
@@ -615,15 +652,33 @@ export function designCircuit(sampleHeight: (x: number, z: number) => number): D
   // Any residual drift is spread linearly so the profile stays periodic.
   for (let i = 0; i < n; i++) y[i] += authored[i] - mean - (acc * i) / n;
 
-  // 4. project onto {cut/fill, grade, curvature} until it stops moving.
-  for (let pass = 0; pass < 24; pass++) {
-    for (let i = 0; i < n; i++) y[i] = clamp(y[i], raw[i] - MAX_CUT_FILL, raw[i] + MAX_CUT_FILL);
-    limitGrade(y, seglen, MAX_GRADE, 6);
-    limitVerticalCurvature(y, dsAvg, MAX_VCURV, 6);
+  // 4. project onto {grade, vertical curvature} — HARD — with a soft pull
+  //    toward the terrain band each round.
+  //
+  //    Order matters and so do the pass counts. The old loop (24 rounds of a
+  //    hard cut/fill clamp followed by SIX grade sweeps) never converged:
+  //    pairwise relaxation is a diffusion, it moves height error about one
+  //    sample per sweep, and redistributing a 100 m infeasibility over a
+  //    600 m climb needs thousands of sweeps. The result shipped 54.7 % grades
+  //    while claiming 8.5. Grade and curvature now get the last word, run to
+  //    convergence (the sweeps early-exit once feasible, so the worst case is
+  //    ~200 ms at boot and the typical case far less).
+  for (let pass = 0; pass < 40; pass++) {
+    for (let i = 0; i < n; i++) {
+      const t = clamp(y[i], raw[i] - SOFT_CUT_FILL, raw[i] + SOFT_CUT_FILL);
+      y[i] += (t - y[i]) * CUT_FILL_PULL;
+    }
+    limitGrade(y, seglen, MAX_GRADE, 400);
+    limitVerticalCurvature(y, dsAvg, MAX_VCURV, 200);
   }
-  // A final gentle smooth removes the corners the projections leave behind.
+  // A final gentle smooth removes the corners the projections leave behind,
+  // then the hard constraints are re-established to convergence.
   const ys = gaussianPeriodic(y, 12 / dsAvg);
-  limitGrade(ys, seglen, MAX_GRADE, 8);
+  for (let r = 0; r < 4; r++) {
+    limitGrade(ys, seglen, MAX_GRADE, 3000);
+    limitVerticalCurvature(ys, dsAvg, MAX_VCURV, 1200);
+  }
+  limitGrade(ys, seglen, MAX_GRADE, 4000);
 
   return {
     n, x, y: ys, z, hw,

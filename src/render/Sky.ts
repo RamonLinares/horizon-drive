@@ -399,13 +399,13 @@ float cloudGrouping(vec2 p) {
 }
 
 /** 2-tap optical depth towards the sun, stepping up through the slab. */
-float cloudSunDepth(vec2 p, float hf, float grouping) {
+float cloudSunDepth(vec2 p, float hf, float grouping, int oct) {
   float od = 0.0;
   for (int i = 0; i < 2; i++) {
     float s = uCloudSunStep * (float(i) + 1.0);
     vec2 pp = p + uSunDir.xz * s;
     float hh = clamp(hf + uSunDir.y * s / uCloudThickness, 0.0, 1.0);
-    od += cloudDensity(pp, hh, grouping, 3) * uCloudSunStep;
+    od += cloudDensity(pp, hh, grouping, oct) * uCloudSunStep;
   }
   return od * 1.5;
 }
@@ -450,6 +450,20 @@ vec3 cloudsCumulus(vec3 rd, out float outT, out float dist) {
   if (tMid <= 0.0 || tMid > uCloudMaxDist) return vec3(0.0);
   float grouping = cloudGrouping(uCamPos.xz + rd.xz * tMid);
 
+  // Distance-graded detail. Beyond ~15 km of slant range one offscreen texel
+  // subtends hundreds of metres of deck, so the top fbm octaves are far below
+  // Nyquist there: they cannot resolve into shapes, only into hard per-texel
+  // steps — the raw material of the "cloud edges step in axis-aligned blocks"
+  // finding — while costing the most ALU in the march. Fading them with slant
+  // distance band-limits the far deck (smooth edges for the bicubic composite
+  // to reconstruct) and the saved octaves pay for that composite's extra
+  // fetches. The sun-depth taps ride two octaves below the view density
+  // (identical near the camera, where it was already 3).
+  int octC = CLOUD_OCTAVES;
+  if (tMid > 30000.0) octC = max(CLOUD_OCTAVES - 2, 3);
+  else if (tMid > 14000.0) octC = max(CLOUD_OCTAVES - 1, 3);
+  int octSun = max(octC - 2, 2);
+
   vec3 scat = vec3(0.0);
   float T = 1.0;
   for (int i = 0; i < CLOUD_SHELLS; i++) {
@@ -460,12 +474,18 @@ vec3 cloudsCumulus(vec3 rd, out float outT, out float dist) {
     // Each shell is hit at a different xz, so the deck parallaxes against
     // itself as the camera moves — the cheapest convincing volume there is.
     vec2 p = uCamPos.xz + rd.xz * t;
-    float d = cloudDensity(p, hf, grouping, CLOUD_OCTAVES);
+    float d = cloudDensity(p, hf, grouping, octC);
     if (d <= 0.004) continue;
     dist = max(dist, t);
 
-    float a = (1.0 - exp(-d * dh * uCloudDensity)) * horizonFade;
-    float sunOd = cloudSunDepth(p, hf, grouping) * uCloudExtinction;
+    // Alpha capped per shell: at rain densities a single shell used to
+    // saturate (a ~ 0.999), so the whole deck's radiance came from one shell
+    // and its edge went 0 -> opaque across one texel of the offscreen target —
+    // a binary map no reconstruction filter can smooth. 0.86 forces at least
+    // two shells into every opaque column, which widens every edge and costs
+    // one extra shell only where the early-out used to fire first.
+    float a = min(1.0 - exp(-d * dh * uCloudDensity), 0.86) * horizonFade;
+    float sunOd = cloudSunDepth(p, hf, grouping, octSun) * uCloudExtinction;
     float beer = exp(-sunOd);
     // Powder: thin sunward edges scatter light out sideways and read *darker*,
     // which is what gives real cumulus their dark rims and bright cores.
@@ -761,13 +781,36 @@ void main() {
   vec3 vv = rd * uSkyRot;                       // world -> view
   vec2 nd = vec2(vv.x / uSkyProj.x, vv.y / uSkyProj.y) / max(-vv.z, 1e-4);
   vec2 uv = clamp(nd * 0.5 + 0.5, uSkyTexel * 0.5, vec2(1.0) - uSkyTexel * 0.5);
-  // Smoothstep the bilinear fraction: a C1 reconstruction that hides the
-  // diamond-shaped tent artefacts a 4x magnification would otherwise show on the
-  // sky's long gradients, for eight ALU ops.
+  // Bicubic B-spline reconstruction as four bilinear fetches. The previous
+  // trick — smoothstepping the bilinear fraction — was C1 but flattened the
+  // *interior* of every texel, and on the cloud deck's steep alpha edges that
+  // quantised the sky into axis-aligned texel plateaus: the "cloud edges step
+  // in rectangular pixel blocks" finding, worst in rain where the deck's
+  // radiance gradient is steepest. The B-spline spreads every output pixel
+  // over a 4x4 footprint with all-positive weights (monotone, so no HDR
+  // ringing around the aureole): block-free at 4-6x magnification, and its
+  // slight softness is exactly what a cloud deck wants — the sharp terms (sun
+  // disc, stars) are added after this at full resolution. Costs 3 extra
+  // fetches of a ~480x270 half-float texture on sky-only pixels; the
+  // far-field cloud octave fade in cloudsCumulus reclaims more than that from
+  // the offscreen march.
   vec2 tc = uv / uSkyTexel - 0.5;
   vec2 fr = fract(tc);
-  vec2 sm = fr * fr * (3.0 - 2.0 * fr);
-  vec4 s = texture2D(uSkyTex, (floor(tc) + sm + 0.5) * uSkyTexel);
+  vec2 ic = floor(tc);
+  vec2 f2 = fr * fr;
+  vec2 f3 = f2 * fr;
+  vec2 bw0 = (1.0 / 6.0) * (-f3 + 3.0 * f2 - 3.0 * fr + 1.0);
+  vec2 bw1 = (1.0 / 6.0) * (3.0 * f3 - 6.0 * f2 + 4.0);
+  vec2 bw2 = (1.0 / 6.0) * (-3.0 * f3 + 3.0 * f2 + 3.0 * fr + 1.0);
+  vec2 bw3 = (1.0 / 6.0) * f3;
+  vec2 g0 = bw0 + bw1;                          // per-axis sums, never zero
+  vec2 g1 = bw2 + bw3;
+  vec2 tuv0 = (ic - 0.5 + bw1 / g0) * uSkyTexel;
+  vec2 tuv1 = (ic + 1.5 + bw3 / g1) * uSkyTexel;
+  vec4 s = g0.y * (g0.x * texture2D(uSkyTex, vec2(tuv0.x, tuv0.y))
+                 + g1.x * texture2D(uSkyTex, vec2(tuv1.x, tuv0.y)))
+         + g1.y * (g0.x * texture2D(uSkyTex, vec2(tuv0.x, tuv1.y))
+                 + g1.x * texture2D(uSkyTex, vec2(tuv1.x, tuv1.y)));
 
   vec3 col = s.rgb + skySharp(rd, s.a);
 
@@ -817,6 +860,13 @@ uniform float uAerialStrength;
 uniform float uAerialNear;
 uniform float uRayleighShift;
 uniform float uRayleighGain;
+// Guarded like uSunDir above, and for the same reason: a subsystem with its own
+// injected lighting GLSL could plausibly declare the shared knee too.
+#ifndef HD_UNIFORM_SKY_KNEE
+#define HD_UNIFORM_SKY_KNEE
+uniform float uSkyKnee;
+uniform float uSkyKneeRange;
+#endif
 varying vec3 vAerialVPos;
 
 /**
@@ -923,9 +973,22 @@ vec3 aerialApply(vec3 inColor, vec3 vp) {
   float sl = dot(sky, vec3(0.2126, 0.7152, 0.0722));
   vec3 insR = mix(sky, vec3(sl) * AERIAL_RAY_TINT, uRayleighShift);
 
-  return inColor * Tr * Tm
-       + insR * (vec3(1.0) - Tr) * Tm
-       + insM * (vec3(1.0) - Tm);
+  vec3 aerialIns = insR * (vec3(1.0) - Tr) * Tm + insM * (vec3(1.0) - Tm);
+  // The same luminance shoulder the sky dome applies to its own radiance
+  // (skyHeavy's uSkyKnee block). Without it the in-scatter added along a long
+  // sunward fog path is unbounded: the dawn vista clipped 27.6% of its sun
+  // region to one flat 255 patch because every misted pixel in that cone
+  // landed stops past white — the "flat clipped region with no disc or bloom
+  // gradient" finding. All three channels are compressed by one factor, so
+  // hue holds, the aureole keeps its falloff into the shoulder, and because
+  // the dome uses the identical curve, hazed terrain still fades into exactly
+  // the sky colour behind it.
+  float aerialPk = max(aerialIns.r, max(aerialIns.g, aerialIns.b));
+  if (aerialPk > uSkyKnee) {
+    float aerialOver = aerialPk - uSkyKnee;
+    aerialIns *= (uSkyKnee + aerialOver / (1.0 + aerialOver / uSkyKneeRange)) / aerialPk;
+  }
+  return inColor * Tr * Tm + aerialIns;
 }
 `;
 

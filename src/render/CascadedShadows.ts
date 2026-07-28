@@ -376,6 +376,28 @@ export class CascadedShadows {
       csmSoftness: { value: 1.35 },
       csmIntensity: { value: 0 },
       /**
+       * Fraction of the *indirect* stack (hemisphere/ambient, IBL diffuse and —
+       * at 60% weight — IBL specular) that a fully cast-shadowed pixel loses.
+       *
+       * WHY THIS EXISTS — the pass-09 measurement. probe27 proved the cast-shadow
+       * term is real (car + guardrail masks with several % coverage at a 20 deg
+       * sun), yet every low-sun frame measures "no shadow": at a 7 deg sun the
+       * direct term on a *horizontal* receiver is sunI * sin(7 deg) ≈ 0.25
+       * against ~0.2 of sky ambient, so deleting 100% of the direct changes the
+       * road by well under half a stop — physically correct and visually
+       * nothing. Real ground shadows at golden hour read because the shadowed
+       * strip also loses most of its *sky* view to the caster standing in it
+       * (and because film/game tone curves exaggerate it). This term models that
+       * sky occlusion: inside a cast shadow the ambient drops too, which is what
+       * turns "a few RGB values" into a legible dark streak with the sky-blue
+       * hue that shadow cores actually have.
+       *
+       * Driven per-frame by Environment (sun altitude / weather); 0 disables.
+       * Specular is only dimmed at 0.6 weight so shaded paint keeps a readable
+       * sky reflection instead of going matte black.
+       */
+      csmAmbientOcc: { value: 0 },
+      /**
        * Constant depth bias in metres — depth quantisation and rasterisation
        * error only. Everything that used to be piled on top of this is now the
        * receiver-plane gradient's job.
@@ -476,6 +498,20 @@ export class CascadedShadows {
     this.uniforms.csmIntensity.value = this.mapsReady ? v : 0;
   }
 
+  /**
+   * How much ambient/indirect light a cast shadow removes (see the uniform's
+   * doc block). Owned by Environment, which scales it with sun altitude and
+   * weather so it self-extinguishes exactly when the direct sun does — that
+   * guard matters, because when the sun drops below the casting threshold the
+   * maps stop updating and a non-zero value here would project *stale* shadows
+   * into the ambient. `csmIntensity` (which gates the whole sampler at 0 until
+   * the maps exist) multiplies the shadow term itself, so mapsReady is already
+   * covered: shadowFrag is identically 1 while csmIntensity is 0.
+   */
+  setAmbientOcclusion(v: number) {
+    this.uniforms.csmAmbientOcc.value = clamp(v, 0, 0.85);
+  }
+
   /** Sun colour/intensity ride on cascade 0 only; the rest stay black. */
   setSun(color: THREE.Color, intensity: number) {
     this.lights[0].color.copy(color);
@@ -522,7 +558,15 @@ export class CascadedShadows {
       Object.assign(shader.uniforms, uniforms);
       shader.fragmentShader = shader.fragmentShader
         .replace('#include <shadowmap_pars_fragment>', '#include <shadowmap_pars_fragment>\n' + pars)
-        .replace('#include <lights_fragment_begin>', chunk);
+        .replace('#include <lights_fragment_begin>', chunk)
+        // Third hook: dim the indirect stack inside cast shadows (the
+        // csmAmbientOcc doc block is the why). Runs after lights_fragment_maps
+        // has filled irradiance / iblIrradiance / radiance and immediately
+        // before RE_Indirect* consumes them. If another subsystem's
+        // onBeforeCompile (chained above as `prev`) already consumed the
+        // lights_fragment_end include, this replace is a no-op and that
+        // material simply keeps direct-only shadowing — degrade, never break.
+        .replace('#include <lights_fragment_end>', CSM_AMBIENT_CHUNK);
     };
     anyMat.customProgramCacheKey = () =>
       (prevKey ? prevKey.call(material) : '') + '|csm' + this.cascades;
@@ -1163,6 +1207,31 @@ export class CascadedShadows {
 
 // ─────────────────────────────────────────────────────── shader construction
 
+/**
+ * Replaces `#include <lights_fragment_end>`: scales the indirect terms by the
+ * recorded cast-shadow fraction before RE_Indirect* consumes them. All the
+ * variables touched are declared in lights_fragment_begin's tail (which the
+ * lights patch preserves verbatim) under the same RE_Indirect* guards used
+ * here, so this compiles for every lit material type. Specular keeps 40% of
+ * its environment term inside full shadow — a shaded clearcoat still mirrors
+ * the sky in reality; only its energy drops.
+ */
+const CSM_AMBIENT_CHUNK = /* glsl */ `
+#if defined( CSM_ENABLED ) && defined( RE_IndirectDiffuse )
+{
+	float csmAmb = 1.0 - csmAmbientOcc * ( 1.0 - csmShadowFrag );
+	irradiance *= csmAmb;
+	iblIrradiance *= csmAmb;
+	#if defined( RE_IndirectSpecular )
+	float csmAmbSpec = 1.0 - 0.6 * csmAmbientOcc * ( 1.0 - csmShadowFrag );
+	radiance *= csmAmbSpec;
+	clearcoatRadiance *= csmAmbSpec;
+	#endif
+}
+#endif
+#include <lights_fragment_end>
+`;
+
 function buildFragmentPars(n: number): string {
   let sel = '';
   for (let i = 0; i < n; i++) {
@@ -1198,6 +1267,7 @@ uniform sampler2D csmNoise;
 uniform vec2 csmNoiseSize;
 uniform float csmSoftness;
 uniform float csmIntensity;
+uniform float csmAmbientOcc;
 uniform float csmBiasWorld;
 uniform float csmSlopeBias;
 uniform float csmSlopeCap;
@@ -1211,6 +1281,15 @@ uniform float csmMaxPen;
 uniform float csmSunTan;
 
 const vec2 CSM_DISK[16] = ${POISSON_16};
+
+/**
+ * The cast-shadow term of THIS fragment's key light, recorded by the patched
+ * directional loop (index 0 only) and read again where the indirect terms are
+ * assembled, so the ambient can be dimmed inside cast shadows (csmAmbientOcc).
+ * A plain global: written before lights_fragment_end runs, 1.0 when the
+ * material does not receive shadows or the sampler is gated off.
+ */
+float csmShadowFrag = 1.0;
 
 vec2 csmRotate(vec2 o, vec2 r) {
   return vec2(o.x * r.x - o.y * r.y, o.x * r.y + o.y * r.x);
@@ -1416,7 +1495,8 @@ function buildLightsPatch(n: number): string | null {
     `#if defined( CSM_ENABLED ) && ( UNROLLED_LOOP_INDEX == 0 )
 		{
 			float csmShadowTerm = csmGetShadow( geometryNormal, geometryPosition );
-			directLight.color *= ( directLight.visible && receiveShadow ) ? csmShadowTerm : 1.0;
+			csmShadowFrag = ( directLight.visible && receiveShadow ) ? csmShadowTerm : 1.0;
+			directLight.color *= csmShadowFrag;
 		}
 #elif !defined( CSM_ENABLED ) || ( UNROLLED_LOOP_INDEX >= ${n} )
 		${shadowLine[0]}

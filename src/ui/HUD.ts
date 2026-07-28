@@ -506,6 +506,15 @@ export class HUD implements IHUD {
   private readonly secEntry = new Float32Array(SECTORS);
   private readonly secHasEntry = new Uint8Array(SECTORS);
   private secIndex = 0;
+  /**
+   * Lap progress on the previous frame, for discontinuity detection. −1 marks
+   * "no prior frame this lap" (fresh lap / restart), which suppresses the check
+   * for exactly one frame. Progress is NOT assumed continuous: the capture
+   * harness teleports the car between shots, the grid can spawn the car just
+   * BEHIND the start line, and free roam crosses the line without the race
+   * system ever resetting its lap clock. See updateTiming.
+   */
+  private prevProg = -1;
   private lastDelta = 0;
   private hasDelta = false;
   /**
@@ -802,18 +811,23 @@ export class HUD implements IHUD {
     this.buildTouch(root);
 
     // ═══ SETTINGS ══════════════════════════════════════════════════════
-    // TWO elements, ONE feature. The pill is permanent, sits in the one edge of
-    // the frame no cluster owns, and is BOTH the way in and the standing
-    // statement of which assist level is active — a player who cannot drive the
-    // car will not guess a keybinding, and a keybinding they did guess would
-    // still not tell them what the car is currently set to.
+    // TWO elements, ONE feature. The pill is permanent and is BOTH the way in
+    // and the standing statement of which assist level is active — a player who
+    // cannot drive the car will not guess a keybinding, and a keybinding they
+    // did guess would still not tell them what the car is currently set to.
+    //
+    // It is DOCKED INTO THE TOP-RIGHT CORNER CLUSTER, under the classification.
+    // It used to float alone at top-centre, which put a permanent debug-looking
+    // pill in the headroom of every hero and vista composition — a presentation
+    // audit called it out in all ten pass09 frames. Top-centre now belongs to
+    // nothing, so cinematic shots keep their sky.
     //
     // The panel itself is built LAST so it composites above the finish card and
     // the touch layer; it is a child of the root rather than of `.hd-safe` so it
     // centres on the viewport, exactly like the countdown and the finish card.
     this.assistExt = ctx.physics as unknown as PhysicsAssistExt;
 
-    const tc = mk('div', 'hd-tc', safe);
+    const tc = mk('div', 'hd-tc', tr);
     const pill = mk('button', 'hd-panel hd-setbtn', tc);
     pill.type = 'button';
     pill.setAttribute('aria-haspopup', 'dialog');
@@ -2107,23 +2121,73 @@ export class HUD implements IHUD {
       this.curRef[bucket] = lt;
     }
 
-    // Sector boundaries. Sectors that were jumped over (teleport, or a
-    // projection that leaps forward) are marked as having no data instead of
-    // silently inheriting the whole lap time. Crossing INTO a sector is what
-    // makes it measurable, so this no longer depends on `lapMeasured`.
+    // Sector boundaries. Crossing INTO a sector is what makes a sector
+    // measurable, so none of this depends on `lapMeasured` — and progress is
+    // NOT assumed continuous. The old model only ever moved `secIndex`
+    // forward, and pass09 proved that deadlocks: a spawn or teleport into the
+    // FINAL sector (the grid sits just behind the start line, and the capture
+    // harness teleports the car for every shot) parks `secIndex` at
+    // SECTORS−1 with no entry, `sec > secIndex` can then never fire again,
+    // and all three cells hold a pending dash for the rest of the session —
+    // which is exactly the "S1/S2/S3 still show em-dashes 3:36 into lap 1"
+    // a presentation critic measured across every pass09 frame.
+    //
+    // Three discontinuities are therefore handled explicitly. Thresholds: a
+    // real car covers < 0.1% of a 10 km lap in one frame even through a 1 s
+    // hitch, so |Δprog| > 4% is a teleport, and Δprog < −90% is the start
+    // line wrapping (0.99 → 0.01) on a lap clock the race system did not
+    // reset — sector durations are differences of entry times, so the model
+    // simply reopens on the running clock.
     const sec = Math.min(SECTORS - 1, (prog * SECTORS) | 0);
-    if (sec > this.secIndex && timed) {
-      for (let i = this.secIndex; i < sec; i++) {
-        if (this.secHasEntry[i]) this.commitSector(i, lt);
-        else {
+    const jump = this.prevProg >= 0 ? prog - this.prevProg : 0;
+    this.prevProg = prog;
+    if (timed) {
+      if (jump < -0.9) {
+        // Crossed the start line without a lap-clock reset (free roam, or a
+        // race that counts the lap from the grid). Close out the sector we
+        // finished, then arm sector 1 on the running clock.
+        if (this.secHasEntry[this.secIndex]) this.commitSector(this.secIndex, lt);
+        for (let i = 0; i < SECTORS; i++) {
           this.secTime[i] = 0;
+          this.secEntry[i] = 0;
+          this.secHasEntry[i] = 0;
           this.secVal[i].set(SEC_EMPTY);
-          this.secCls[i].set('skip');
+          this.secCls[i].set('pend');
         }
+        this.secEntry[0] = lt;
+        this.secHasEntry[0] = 1;
+        this.secIndex = 0;
+      } else if (jump > 0.04 || jump < -0.04) {
+        // Teleport. The sector we landed in was joined mid-way, so it cannot
+        // be timed from here — adopt it with no entry (its split resumes at
+        // the next boundary crossing) and keep any split that was genuinely
+        // measured earlier in the lap on display.
+        this.secIndex = sec;
+        this.secHasEntry[sec] = 0;
+        if (this.secTime[sec] <= 0) {
+          this.secVal[sec].set(SEC_EMPTY);
+          this.secCls[sec].set('pend');
+        }
+      } else if (sec > this.secIndex) {
+        // Normal forward crossing(s). Sectors passed without an entry are
+        // marked as having no data — never handed the cumulative lap clock —
+        // but a split already committed this lap is not clobbered.
+        for (let i = this.secIndex; i < sec; i++) {
+          if (this.secHasEntry[i]) this.commitSector(i, lt);
+          else if (this.secTime[i] <= 0) {
+            this.secVal[i].set(SEC_EMPTY);
+            this.secCls[i].set('skip');
+          }
+        }
+        this.secEntry[sec] = lt;
+        this.secHasEntry[sec] = 1;
+        this.secIndex = sec;
+      } else if (sec < this.secIndex) {
+        // Continuous backward motion over a boundary (a spin, reversing).
+        // The earlier entry still stands, so the running split resumes and
+        // re-crossing forward recommits the sector including the time lost.
+        this.secIndex = sec;
       }
-      this.secEntry[sec] = lt;
-      this.secHasEntry[sec] = 1;
-      this.secIndex = sec;
     }
 
     if (slow) {
@@ -2187,9 +2251,12 @@ export class HUD implements IHUD {
     this.secEntry[0] = 0;
     this.secHasEntry[0] = 1;
     // Whether this lap can be timed is decided on its first frame, once the
-    // road projection has been read — see updateTiming.
+    // road projection has been read — see updateTiming. The previous-progress
+    // sample is invalidated with it so a lap rollover is never misread as a
+    // teleport by the discontinuity check.
     this.lapSeen = false;
     this.lapMeasured = false;
+    this.prevProg = -1;
   }
 
   private commitSector(i: number, lapTime: number): void {

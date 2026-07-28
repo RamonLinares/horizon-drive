@@ -602,16 +602,16 @@ const CONTACT_EDGE_SLACK = 0.35;
  * across the wheel, at road-car saturation.
  */
 const DRIVERS: {
-  name: string; color: number; seed: number; pace: number; grip: number;
+  name: string; color: number; rim: number; seed: number; pace: number; grip: number;
   aggro: number; consistency: number; reaction: number;
 }[] = [
-  { name: 'V. KOSTA',  color: 0xd8dde3, seed: 1301, pace: 1.021, grip: 1.020, aggro: 0.78, consistency: 0.93, reaction: 0.17 },
-  { name: 'R. MAEDA',  color: 0x1b6fd6, seed:  277, pace: 1.012, grip: 1.008, aggro: 0.55, consistency: 0.97, reaction: 0.21 },
-  { name: 'L. FERRAN', color: 0xc21f2c, seed: 5849, pace: 1.004, grip: 1.002, aggro: 0.90, consistency: 0.80, reaction: 0.15 },
-  { name: 'T. BLOM',   color: 0x18a05a, seed:  914, pace: 0.997, grip: 0.996, aggro: 0.42, consistency: 0.95, reaction: 0.26 },
-  { name: 'A. SILVA',  color: 0xe4a412, seed: 3163, pace: 0.991, grip: 0.990, aggro: 0.70, consistency: 0.84, reaction: 0.19 },
-  { name: 'D. NOVAK',  color: 0x6a35b8, seed: 4402, pace: 0.985, grip: 0.986, aggro: 0.61, consistency: 0.88, reaction: 0.24 },
-  { name: 'K. OYELE',  color: 0x18b6c4, seed: 2088, pace: 0.980, grip: 0.982, aggro: 0.34, consistency: 0.90, reaction: 0.30 },
+  { name: 'V. KOSTA',  color: 0xd8dde3, rim: 0x2e3136, seed: 1301, pace: 1.021, grip: 1.020, aggro: 0.78, consistency: 0.93, reaction: 0.17 },
+  { name: 'R. MAEDA',  color: 0x1b6fd6, rim: 0xffffff, seed:  277, pace: 1.012, grip: 1.008, aggro: 0.55, consistency: 0.97, reaction: 0.21 },
+  { name: 'L. FERRAN', color: 0xc21f2c, rim: 0x26262a, seed: 5849, pace: 1.004, grip: 1.002, aggro: 0.90, consistency: 0.80, reaction: 0.15 },
+  { name: 'T. BLOM',   color: 0x18a05a, rim: 0xf2c377, seed:  914, pace: 0.997, grip: 0.996, aggro: 0.42, consistency: 0.95, reaction: 0.26 },
+  { name: 'A. SILVA',  color: 0xe4a412, rim: 0x303034, seed: 3163, pace: 0.991, grip: 0.990, aggro: 0.70, consistency: 0.84, reaction: 0.19 },
+  { name: 'D. NOVAK',  color: 0x6a35b8, rim: 0xe8e8ec, seed: 4402, pace: 0.985, grip: 0.986, aggro: 0.61, consistency: 0.88, reaction: 0.24 },
+  { name: 'K. OYELE',  color: 0x18b6c4, rim: 0x5b5e66, seed: 2088, pace: 0.980, grip: 0.982, aggro: 0.34, consistency: 0.90, reaction: 0.30 },
 ];
 
 // ─────────────────────────────────────────────────────────── module scratch
@@ -1416,6 +1416,16 @@ export class Traffic implements ITraffic {
   private wheelPos: THREE.Vector3[] = [];
   private mGlowF: THREE.InstancedMesh | null = null;
   private mGlowR: THREE.InstancedMesh | null = null;
+  /**
+   * Per-rival soft contact shadow: ONE shared vertex-alpha geometry (dark pools
+   * at the four contact patches inside a superellipse falloff — no straight
+   * edge anywhere), seven instances, one draw call. Planted on the ROAD frame,
+   * not the pitching/rolling body, so it can never lift off the tarmac with the
+   * squat — pass09 finding: "the teal rival sits nose-up with its underbody
+   * exposed above its shadow / a hard dark rectangular slab under its body".
+   */
+  private mShadow: THREE.InstancedMesh | null = null;
+  private shadowMat: THREE.MeshBasicMaterial | null = null;
   private geoms: THREE.BufferGeometry[] = [];
   private mats: THREE.Material[] = [];
   /** name → the one shared material of that name, taken from the first car. */
@@ -1729,6 +1739,12 @@ export class Traffic implements ITraffic {
       }
     }
 
+    // ── contact shadow, every tier: one draw call, ~2.2k triangles for the whole
+    // field, and it is what pins seven cars to the road that the (deliberately
+    // weak-at-distance) cascades cannot. Built after the loop so it is sized from
+    // the measured extents of the whole field, not the first car.
+    this.buildContactShadow(n);
+
     // ── measured cost. Counted from the batch groups rather than by walking the
     // scene graph, because a BatchedMesh is ONE object holding many geometries and
     // many instances: a traverse would report its unique triangles as its
@@ -1923,6 +1939,129 @@ export class Traffic implements ITraffic {
       if (!this.mats.includes(g.mat)) this.mats.push(g.mat);
     }
 
+    // ── per-driver wheel FINISH, on the shared alloy material. Pass09, car lens:
+    // "all seven rivals are the identical body mesh flat-recolored … different
+    // liveries, wheel finishes, or body kits". The silhouettes already differ
+    // (profile seeds); this is the cheapest second axis of variation the batching
+    // allows — a per-instance colour on the alloy batch (gunmetal, gloss black,
+    // bronze, bright silver …), matched to each driver's paint. The tyre batch is
+    // deliberately left untinted: rubber is rubber. Costs one program variant
+    // (the batch grows its colours texture) and nothing per frame.
+    for (const b of this.wheelBatches) {
+      if (!/alloy/i.test(b.mat.name)) continue;
+      for (let i = 0; i < n; i++) {
+        _col.setHex(DRIVERS[i % DRIVERS.length].rim);
+        for (let w = 0; w < 4; w++) {
+          const id = b.inst[i * 4 + w];
+          if (id >= 0) b.mesh.setColorAt(id, _col);
+        }
+      }
+    }
+  }
+
+  /**
+   * The rivals' ground contact, addressing two pass09 findings at once: the
+   * "hovering above its shadow" read (car lens, major) and the "hard dark
+   * rectangular slab / fake shadow box" (presentation lens).
+   *
+   * WHAT IT IS. One shared horizontal grid whose per-vertex ALPHA carries the
+   * whole design — a 0.6-deep core inside a superellipse falloff sized to the
+   * measured body box, plus four tighter, darker pools centred on the measured
+   * wheel mounts, so the darkest pixels are at the contact patches (the pass09
+   * light critic measured 12 % darkening under a car where a real contact core
+   * is 40–60 %). Alpha falls to ZERO before the geometry edge on every side, so
+   * there is no straight boundary to read as a decal. Black + normal blending
+   * multiplies the tarmac down exactly like occlusion; no texture is needed.
+   *
+   * WHERE IT SITS. Composed from the ROAD frame (banked, graded, yaw-slipped)
+   * rather than the body frame: squat, roll and bob move the bodywork, and the
+   * shadow staying put on the tarmac underneath is precisely what "sits on the
+   * road" means. The whole ellipse is also displaced a few tens of centimetres
+   * AWAY from the sun (offset = h·horizontal/elevation, capped), so the blob
+   * agrees with the sky's key direction instead of being omnidirectional —
+   * the long raking cast shadow itself remains the cascades' job.
+   *
+   * WHAT IT COSTS. 320 tris × 7 instances in ONE InstancedMesh draw call —
+   * and it is PAID FOR: the two additive corona meshes are now `visible = false`
+   * in daylight (they used to be drawn at near-zero or smear-level intensity in
+   * every daytime frame — the "unlit orange smears at noon"), so clear-weather
+   * frames net one draw call FEWER than pass09.
+   */
+  private buildContactShadow(n: number): void {
+    const W = this.bodyHalfW + 0.30;
+    const HL = this.bodyHalfL + 0.38;
+    const NX = 10;
+    // Fine enough in z that the contact-patch gaussians (radius ≈ 0.37 m) are
+    // sampled by at least two rows: 2·(bodyHalfL+0.38)/16 ≈ 0.35 m spacing.
+    const NZ = 16;
+    const vx = NX + 1;
+    const vz = NZ + 1;
+    const pos = new Float32Array(vx * vz * 3);
+    const col = new Float32Array(vx * vz * 4);
+    const idx = new Uint16Array(NX * NZ * 6);
+    // contact-patch centres in the chassis frame, measured where possible
+    const wxAbs = this.wheelPos.length >= 4 ? Math.abs(this.wheelPos[0].x) : this.bodyHalfW - 0.28;
+    const zF = this.wheelPos.length >= 3 ? this.wheelPos[0].z : this.wheelbase * 0.5;
+    const zR = this.wheelPos.length >= 3 ? this.wheelPos[2].z : -this.wheelbase * 0.5;
+    let v = 0;
+    for (let iz = 0; iz < vz; iz++) {
+      for (let ix = 0; ix < vx; ix++) {
+        const x = ((ix / NX) * 2 - 1) * W;
+        const z = ((iz / NZ) * 2 - 1) * HL;
+        pos[v * 3] = x;
+        pos[v * 3 + 1] = 0;
+        pos[v * 3 + 2] = z;
+        const du = Math.abs(x) / W;
+        const dv = Math.abs(z) / HL;
+        const d = Math.pow(du * du * du * du + dv * dv * dv * dv, 0.25);
+        let a = 0.60 * (1 - smoothstep(0.34, 0.96, d));
+        for (let k = 0; k < 4; k++) {
+          const sx = k & 1 ? wxAbs : -wxAbs;
+          const sz = k & 2 ? zR : zF;
+          const q = ((x - sx) * (x - sx) + (z - sz) * (z - sz)) / 0.14;
+          a += 0.32 * Math.exp(-q);
+        }
+        col[v * 4] = 0;
+        col[v * 4 + 1] = 0;
+        col[v * 4 + 2] = 0;
+        col[v * 4 + 3] = Math.min(0.92, a);
+        v++;
+      }
+    }
+    let t = 0;
+    for (let iz = 0; iz < NZ; iz++) {
+      for (let ix = 0; ix < NX; ix++) {
+        const a0 = iz * vx + ix;
+        idx[t++] = a0;
+        idx[t++] = a0 + vx;
+        idx[t++] = a0 + 1;
+        idx[t++] = a0 + 1;
+        idx[t++] = a0 + vx;
+        idx[t++] = a0 + vx + 1;
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    // itemSize 4 is what makes three carry the per-vertex ALPHA (vertexAlphas).
+    g.setAttribute('color', new THREE.BufferAttribute(col, 4));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.computeBoundingSphere();
+    const m = new THREE.MeshBasicMaterial({
+      color: 0x000000, transparent: true, depthWrite: false, vertexColors: true,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    });
+    m.name = 'rivalContactShadow';
+    m.userData.noAerial = true;
+    this.geoms.push(g);
+    this.mats.push(m);
+    this.shadowMat = m;
+    this.mShadow = this.mkInstanced(g, m, n, false, 'rivalContactShadow');
+    // Under the glass (3) and the coronas (6); after the road's own decals.
+    this.mShadow.renderOrder = 1;
+    const tris = NX * NZ * 2;
+    this.stats.drawCalls++;
+    this.stats.uniqueTriangles += tris;
+    this.stats.triangles += tris * n;
   }
 
   private mkInstanced(
@@ -2781,7 +2920,9 @@ export class Traffic implements ITraffic {
 
   private syncInstances(dt: number): void {
     const road = this.ctx.road;
-    const nightLamp = smoothstep(0.45, 0.12, 1 - this.night);
+    // Running lights fade in from 0.55 daylight (dusk) — pass09 showed the whole
+    // field dark-lensed at golden hour — and are hard OFF at noon (daylight 1).
+    const nightLamp = smoothstep(0.55, 0.18, 1 - this.night);
     let colorsDirty = false;
     // Distance cull (see DRAW_DIST). Frustum culling is per instance inside each
     // batch and needs nothing here; this is the "not worth a pixel" test, and it
@@ -2796,6 +2937,32 @@ export class Traffic implements ITraffic {
     // they can at least be switched off wholesale — measured: 2 draw calls and 168
     // triangles that were otherwise submitted with every instance colour at zero.
     let anyVisible = false;
+
+    // ── contact-shadow frame state: displacement away from the sun (a blob that
+    // agrees with the sky's key direction instead of being omnidirectional) and
+    // an opacity that follows the light — full strength under a clear high sun,
+    // softened under cloud, and a floor at night because the dark under a car is
+    // occlusion, not sunlight. All scalars, no allocation.
+    let shX = 0;
+    let shZ = 0;
+    if (this.shadowMat) {
+      const es = this.ctx.env?.state;
+      let dl = 1;
+      let cc = 0.35;
+      if (es) {
+        dl = clamp(es.daylight ?? 1, 0, 1);
+        cc = clamp(es.cloudCover ?? 0.35, 0, 1);
+        const sd = es.sunDirection;
+        if (sd) {
+          // offset = h·horizontal/elevation with h ≈ 0.45 m (the body's mass
+          // centre), capped so a horizon sun cannot slide the blob off the car.
+          const k = Math.min(1.2, 0.45 / Math.max(sd.y, 0.2));
+          shX = -sd.x * k;
+          shZ = -sd.z * k;
+        }
+      }
+      this.shadowMat.opacity = 0.34 + 0.46 * dl * (1 - 0.45 * cc);
+    }
 
     for (let i = 0; i < this.count; i++) {
       const r = this.rivals[i];
@@ -2862,6 +3029,22 @@ export class Traffic implements ITraffic {
       }
       if (this.mGlowF) this.mGlowF.setMatrixAt(i, _m1);
       if (this.mGlowR) this.mGlowR.setMatrixAt(i, _m1);
+
+      // Contact shadow: the ROAD frame (position on the tarmac, banked/graded
+      // basis, yaw slip — but no squat, roll or bob), lifted 25 mm along the
+      // road normal and displaced away from the sun. A culled car collapses its
+      // instance to zero scale so nothing is rasterised.
+      if (this.mShadow) {
+        if (vis) {
+          _v2.copy(_v1).addScaledVector(_upv, 0.025);
+          _v2.x += shX;
+          _v2.z += shZ;
+          _m3.compose(_v2, _q1, _one);
+        } else {
+          _m3.makeScale(0, 0, 0);
+        }
+        this.mShadow.setMatrixAt(i, _m3);
+      }
 
       // Wheels ride the chassis, not the body: the tyre stays on the tarmac
       // while the sprung mass pitches and rolls above it. Only a couple of
@@ -2932,9 +3115,12 @@ export class Traffic implements ITraffic {
         this.mGlowF.setColorAt(i, _col);
       }
       if (this.mGlowR) {
-        const g = vis
-          ? (0.10 + nightLamp * 0.35 + brake * 0.9) * (0.35 + nightLamp * 0.65)
-          : 0;
+        // NIGHT-gated. This corona used to draw at 0.035–0.35 in full daylight,
+        // which is exactly the "taillights are unlit orange smears at noon" of
+        // pass09 — a 1 m additive quad over the fascia. The daytime brake read
+        // is the tail lamp's own emissive (brake·2.6 on the instance colour);
+        // the corona is only for the glow a lens really has after dark.
+        const g = vis ? nightLamp * (0.38 + brake * 0.95) : 0;
         _col.setRGB(g, g, g);
         this.mGlowR.setColorAt(i, _col);
       }
@@ -2948,13 +3134,22 @@ export class Traffic implements ITraffic {
       // colour must stay at the lamp hue and unit brightness.
       driveLamp(this.tailMat, 1, 1, 0.045, 0.025);
     }
+    // Both coronas are pure night dressing now (every instance colour above is a
+    // multiple of `nightLamp`), so in daylight the draw itself is skipped — the
+    // two calls this saves in every clear-weather frame are what pay for the
+    // contact shadow's one.
+    const glowsOn = anyVisible && nightLamp > 0.01;
     if (this.mGlowF) {
       this.mGlowF.instanceMatrix.needsUpdate = true;
-      this.mGlowF.visible = anyVisible;
+      this.mGlowF.visible = glowsOn;
     }
     if (this.mGlowR) {
       this.mGlowR.instanceMatrix.needsUpdate = true;
-      this.mGlowR.visible = anyVisible;
+      this.mGlowR.visible = glowsOn;
+    }
+    if (this.mShadow) {
+      this.mShadow.instanceMatrix.needsUpdate = true;
+      this.mShadow.visible = anyVisible;
     }
     if (colorsDirty) {
       if (this.mGlowF?.instanceColor) this.mGlowF.instanceColor.needsUpdate = true;
@@ -2989,6 +3184,8 @@ export class Traffic implements ITraffic {
     this.wheelPos.length = 0;
     this.mGlowF = null;
     this.mGlowR = null;
+    this.mShadow = null;
+    this.shadowMat = null;
     this.object.clear();
   }
 }

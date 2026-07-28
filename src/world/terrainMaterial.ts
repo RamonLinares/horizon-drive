@@ -13,7 +13,7 @@
  *     The CPU mirrors the exact same 16-tap filter in `Terrain.sampleHeight`, so
  *     physics and pixels agree to within float rounding. Tile geometry is shared
  *     across every LOD level and never re-uploaded when the camera moves.
- *  2. FIVE-LAYER HEIGHT BLEND. grass / dirt / rock / gravel / sand, chosen from
+ *  2. SIX-LAYER HEIGHT BLEND. grass / dirt / rock / gravel / sand / cliff, from
  *     slope, altitude, curvature, a road-corridor mask and a large-scale biome
  *     field. Blending is *height-based* (compare per-layer height proxies inside
  *     a narrow threshold band) rather than a linear alpha lerp — that is the
@@ -35,7 +35,7 @@
  *  5. WETNESS. Darkens albedo, drops roughness, and grows puddles in concave
  *     areas using the baked curvature channel.
  *
- * SAMPLER BUDGET. Five surfaces × three PBR maps would be 15 samplers, which
+ * SAMPLER BUDGET. Six surfaces × three PBR maps would be 18 samplers, which
  * blows the 16-unit fragment limit once three's shadow maps and envmap are in.
  * Instead every layer set is packed into two `sampler2DArray`s:
  *      tTerrainAlbedo : RGB = albedo (sRGB), A = height proxy (for the blend)
@@ -62,6 +62,13 @@ const LAYER_DEFS: { name: SurfaceName; tile: number }[] = [
   { name: 'rock', tile: 8.5 },
   { name: 'gravel', tile: 2.5 },
   { name: 'sand', tile: 5.5 },
+  // Second rock family. The pass-09 review's single most-repeated terrain
+  // blocker was the 'rock' layer's Worley jointing tiling as a hexagonal quilt
+  // across entire cut faces. 'cliff' is the library's bedding-dominant variant
+  // (stronger strata, bigger blocks, different cell frequency); interleaving
+  // the two by slope + the 42 m field means no single crack lattice ever
+  // owns a whole wall.
+  { name: 'cliff', tile: 11.0 },
 ];
 export const TERRAIN_LAYERS = LAYER_DEFS.length;
 /** Index of the layer reused as the high-frequency detail modulator. */
@@ -117,6 +124,14 @@ interface LayerArrays {
   albedo: THREE.DataArrayTexture;
   norm: THREE.DataArrayTexture;
   tiles: number[];
+  /** Per-layer mean: rgb = linear-space mean albedo, w = mean roughness. */
+  means: THREE.Vector4[];
+}
+
+/** sRGB byte → linear 0..1, matching the GPU's decode of the albedo array. */
+function srgbByteToLinear(c: number): number {
+  const x = c / 255;
+  return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
 }
 
 /**
@@ -134,6 +149,7 @@ function buildLayerArrays(size: number, anisotropy: number): LayerArrays {
   const normData = new Uint8Array(px * 4 * TERRAIN_LAYERS);
   const proxy = new Float32Array(px);
   const tiles: number[] = [];
+  const means: THREE.Vector4[] = [];
 
   for (let l = 0; l < TERRAIN_LAYERS; l++) {
     const def = LAYER_DEFS[l];
@@ -151,12 +167,17 @@ function buildLayerArrays(size: number, anisotropy: number): LayerArrays {
     const off = l * px * 4;
 
     let pmin = 1e9, pmax = -1e9;
+    let mr = 0, mg = 0, mb = 0, mrf = 0;
     for (let i = 0; i < px; i++) {
       const j = i * 4;
       const r = alb ? alb[j] : 128, g = alb ? alb[j + 1] : 128, b = alb ? alb[j + 2] : 128;
       albedoData[off + j] = r;
       albedoData[off + j + 1] = g;
       albedoData[off + j + 2] = b;
+      // Linear-space running mean: the far-field material resolve replaces the
+      // tile fetch with this constant, so it must average what the GPU decodes.
+      mr += srgbByteToLinear(r); mg += srgbByteToLinear(g); mb += srgbByteToLinear(b);
+      mrf += (orm ? orm[j + 1] : 200) / 255;
 
       let p: number;
       if (hgt) p = hgt[j];
@@ -183,6 +204,7 @@ function buildLayerArrays(size: number, anisotropy: number): LayerArrays {
       const s = t * t * (3 - 2 * t);
       albedoData[off + i * 4 + 3] = Math.round(255 * (t * 0.45 + s * 0.55));
     }
+    means.push(new THREE.Vector4(mr / px, mg / px, mb / px, mrf / px));
   }
 
   const mk = (data: Uint8Array, srgb: boolean) => {
@@ -199,7 +221,7 @@ function buildLayerArrays(size: number, anisotropy: number): LayerArrays {
     return t;
   };
 
-  return { albedo: mk(albedoData, true), norm: mk(normData, false), tiles };
+  return { albedo: mk(albedoData, true), norm: mk(normData, false), tiles, means };
 }
 
 // ───────────────────────────────────────────────────────────── aerial hook
@@ -261,6 +283,46 @@ float terrainFarWeight( vec2 w ) {
 }
 attribute float aSkirt;
 uniform vec2 uTerrainSkirt;  // x = minimum depth (m), y = fraction of tile size
+uniform vec3 uTerrainLod;    // x = lattice origin (-root/2), y = unused, z = grid segments/tile
+
+/**
+ * Per-tile geomorph against LOD swap pops.
+ *
+ * The morph factor rides in the tile's model matrix as scale.y = 1 + morph —
+ * per-object data three uploads before EVERY draw, in the colour pass and in
+ * the shadow pass alike, so both passes displace identically with no per-draw
+ * uniform plumbing at all. Terrain.place() writes it; the height is divided
+ * by scale.y in beginVertex so world Y is unchanged.
+ *
+ * morph is uniform across the tile and computed by selectTiles from the SAME
+ * box distance its split rule uses: morph = clamp(dist / (size*K) - 1, 0, 1).
+ * That makes every swap exact: a parent splits when its dist crosses
+ * 2*childSize*K, and each child's own box distance is >= the parent's (a
+ * child box is a subset), so every child spawns at morph == 1 — collapsed
+ * onto the parent's lattice, an identical surface — then refines smoothly as
+ * the camera closes. Merging runs the same argument backwards. No vertex is
+ * ever coarser than the parent lattice (an earlier distance-cascade variant
+ * coarsened far corners of big tiles 4x and scalloped the horizon ridge).
+ *
+ * Two earlier variants measured worse than the pops they removed; the
+ * lessons are baked in here: a per-VERTEX distance morph disagrees between a
+ * tile and its parent wherever the parent had begun morphing toward the
+ * grandparent (42% of a terrain-only frame popped at one swap), and any morph
+ * driven by a camera uniform must NOT use three's built-in cameraPosition,
+ * which becomes the shadow camera in the depth pass.
+ *
+ * Odd-lattice vertices slide onto their lower even neighbours, collapsing the
+ * fine triangulation exactly onto the parent's. round() before the parity
+ * test: vertices are lattice-exact only up to matrix epsilon, and an
+ * unrounded 1e-4 error would flip a vertex two whole cells.
+ */
+vec2 terrainMorphXZ( vec2 w, float tileSize, float morph ) {
+  if ( morph <= 0.0 ) return w;
+  float cell = tileSize / uTerrainLod.z;
+  vec2 gc = round( ( w - vec2( uTerrainLod.x ) ) / cell );
+  vec2 odd = gc - 2.0 * floor( gc * 0.5 );
+  return w - odd * cell * morph;
+}
 `;
 
 /** Replacement for <begin_vertex>. `withVaryings` is false for the depth pass. */
@@ -270,6 +332,10 @@ function beginVertex(withVaryings: boolean): string {
   // world Y: we can write the sampled height straight into "transformed".
   vec2 tWorldXZ = ( modelMatrix * vec4( position, 1.0 ) ).xz;
   float tTileSize = length( modelMatrix[ 0 ].xyz );
+  // Tile Y scale carries 1 + the per-tile geomorph factor (see Terrain.place);
+  // the height write below divides it back out so world Y is unaffected.
+  float tScaleY = length( modelMatrix[ 1 ].xyz );
+  tWorldXZ = terrainMorphXZ( tWorldXZ, tTileSize, tScaleY - 1.0 );
   float tHeight = terrainHeightAt( tWorldXZ );
   // Outside the playfield the heightfield would clamp to its border and extrude
   // the rim radially, which turns the entire horizon into one convex dome.
@@ -282,7 +348,20 @@ function beginVertex(withVaryings: boolean): string {
   // Skirt ring hangs straight down from the tile border and hides any LOD crack.
   tHeight -= aSkirt * max( uTerrainSkirt.x, tTileSize * uTerrainSkirt.y );
   ${withVaryings ? '' : 'tHeight -= uTerrainShadowBias;'}
-  vec3 transformed = vec3( position.x, tHeight, position.z );
+  // The vertex must be PLACED at the morphed position, not merely sampled
+  // there. Writing position.xz here (the raw lattice attribute) while the
+  // height and vTPos came from the morphed XZ leaves the vertex where it was,
+  // carrying a height from up to morph*cell away — so odd vertices never slide
+  // onto their even neighbours, the fine triangulation never degenerates onto
+  // the parent's, and instead every other cell is stretched and its neighbour
+  // squashed. That prints twice: as a period-2-cell staircase in the surface,
+  // and (because vTPos then disagrees with the geometry) as an alternating
+  // texture-rate warp in every material field keyed to vTPos. Converting the
+  // morphed world XZ back into the tile's object space is what makes the
+  // collapse real. Object space is (world - tileOrigin) / tileSize, since the
+  // tile transform is a translation plus a (size, sy, size) scale.
+  vec2 tObjXZ = ( tWorldXZ - modelMatrix[ 3 ].xz ) / tTileSize;
+  vec3 transformed = vec3( tObjXZ.x, tHeight / tScaleY, tObjXZ.y );
   `;
 }
 
@@ -306,6 +385,9 @@ uniform vec4 uTerrainMid;            // x = mid-band weight amt, y = 1/tile, z =
 uniform vec4 uTerrainAnti;           // x = tile-warp metres, y = warp freq, z/w = near/far height-proxy gain
 uniform vec4 uTerrainRock;           // x/y = rock slope ramp (tan), z/w = cliff slope ramp (tan)
 uniform vec2 uTerrainTri;            // triplanar engagement ramp, in ( 1 - n.y )
+// Per-layer mean: rgb = linear-space mean albedo, w = mean roughness. What the
+// tile fetch resolves to once its repeat is sub-footprint (see farK below).
+uniform vec4 uTerrainLayerMean[ ${TERRAIN_LAYERS} ];
 varying vec3 vTPos;
 varying float vTDist;
 varying float vTFarW;
@@ -335,6 +417,12 @@ float tFbm3_( vec2 p ) {
   p = p * 2.03 + 11.7;  s += tVal_( p ) * 0.3;
   p = p * 2.07 - 5.3;   s += tVal_( p ) * 0.2;
   return s;
+}
+// Sedimentary bed profile along the bedding coordinate — the same irregular
+// 1-D walk Terrain.strata carves benches with, so tone follows silhouette.
+float tBed_( float bc ) {
+  return ( tVal_( vec2( bc * 1.7, 3.7 ) ) - 0.5 ) * 2.2
+       + ( tVal_( vec2( bc * 4.3, 11.1 ) ) - 0.5 ) * 0.85;
 }
 
 // Signed values are stored with a rational compression that keeps precision near
@@ -468,8 +556,10 @@ void terrainShade() {
   // dirt: the connective tissue, plus graded road shoulders
   w[ 1 ] = ( 1.0 - 0.75 * steep ) * ( 0.20 + 0.80 * bio.r ) * ( 1.0 - 0.7 * high ) * ( 1.0 + 0.40 * mvn )
          + corridor * 0.95;
-  // rock: anything steep, anything high, plus rocky biome patches
-  w[ 2 ] = ( steep * 1.75 + cliff * 1.55 + high * 1.10 + bio.g * 0.45 + ridge * 0.22 )
+  // rock: anything steep, anything high, plus rocky biome patches. Cliff-grade
+  // ground hands most of its weight to the bedded cliff family below, so the
+  // jointed Worley cells never rule a whole wall (the pass-09 hex-quilt read).
+  w[ 2 ] = ( steep * 1.75 * ( 1.0 - 0.55 * cliff ) + cliff * 0.45 + high * 1.10 + bio.g * 0.45 + ridge * 0.22 )
          * ( 1.0 + 0.85 * mvn - 0.40 * mvp );
   // gravel: scree below cliffs, alpine flats, road verges, stream bed
   w[ 3 ] = 0.05 + bio.g * 0.50 + steep * 0.32 + high * 0.45 + corridor * 0.80 + mvn * 0.45
@@ -477,6 +567,11 @@ void terrainShade() {
   // sand: dry washes, low flats, alluvium the water dropped
   w[ 4 ] = low * ( 0.22 + 1.40 * bio.a ) * ( 1.0 - steep ) + bio.r * bio.a * 0.40 * ( 1.0 - steep ) * ( 1.0 - high )
          + wash * 1.20;
+  // cliff: stratified bedded rock on cliff-grade faces, patch-blended with the
+  // jointed rock family by the 42 m field so the two interleave in 20-60 m
+  // masses instead of either texture tiling an entire cutting.
+  w[ 5 ] = ( cliff * 2.1 + steep * 0.30 * smoothstep( 0.30, 0.70, midV ) )
+         * ( 0.55 + 0.90 * midV );
 
   float wsum = 1e-4;
   for ( int i = 0; i < ${TERRAIN_LAYERS}; i++ ) { w[ i ] = max( w[ i ], 0.0 ); wsum += w[ i ]; }
@@ -517,6 +612,19 @@ void terrainShade() {
   // argmax — every repeat flips the whole layer and the tiling prints as hard
   // banding. Near the camera it is what makes the borders interlock, so keep it
   // there and let it relax into a plain weighted blend in the distance.
+  // ── far material resolve ────────────────────────────────────────────────
+  // Beyond ~150 m a 2.5-11 m texture repeat is nothing but artefact: the
+  // anisotropic footprint keeps one axis sharp, so every tile lattice prints
+  // as ruled parallel lines down grazing ground (pass-09's "notebook furrows"
+  // over the valley floor and "railroad ties" up the embankments), and the
+  // tile-periodic height proxy flips the argmax in tile-sized blocks. So all
+  // per-texel signal cross-fades to the layer's mean by ~430 m, and once fully
+  // faded the array fetches are skipped outright — the macro/mid/biome fields,
+  // the parcel system and the far patchwork below carry structure out there.
+  // (Any undefined-derivative mip weirdness at the branch edge is invisible:
+  // at farK > 0.995 the fetched term contributes < 0.5 %.)
+  float farK = smoothstep( 150.0, 430.0, vTDist );
+  bool tFarOnly = farK > 0.995;
   float proxyK = mix( uTerrainAnti.z, uTerrainAnti.w, smoothstep( 30.0, 200.0, vTDist ) );
   vec4 alb[ ${TERRAIN_LAYERS} ];
   float hh[ ${TERRAIN_LAYERS} ];
@@ -527,7 +635,7 @@ void terrainShade() {
   // margin of ~0.5 against a 60 % layer, so it was contributing nothing but
   // bandwidth), and a dropped layer is worth two to six array taps.
   for ( int i = 0; i < ${TERRAIN_LAYERS}; i++ ) {
-    if ( w[ i ] > 0.034 ) {
+    if ( w[ i ] > 0.034 && !tFarOnly ) {
       alb[ i ] = tAlb_( i, uLayerTile[ i ], wps, sideW, axisW );
       // A per-layer field at ~3.4 m, incommensurate with every layer tile, so
       // the argmax boundary itself is not locked to the tiling lattice.
@@ -538,6 +646,9 @@ void terrainShade() {
       hh[ i ] = w[ i ] + alb[ i ].a * proxyK
               + ( tVal_( wp.xz * 0.29 + float( i ) * 17.3 ) - 0.5 ) * 0.11
                 * ( 1.0 - smoothstep( 60.0, 200.0, vTDist ) );
+    } else if ( w[ i ] > 0.034 ) {
+      alb[ i ] = vec4( uTerrainLayerMean[ i ].rgb, 0.5 );
+      hh[ i ] = w[ i ];
     } else {
       alb[ i ] = vec4( 0.0 );
       hh[ i ] = -1e9;
@@ -560,16 +671,38 @@ void terrainShade() {
   float rough = 0.0, ao = 0.0;
   for ( int i = 0; i < ${TERRAIN_LAYERS}; i++ ) {
     if ( b[ i ] > 0.034 ) {
-      vec3 wn;
-      vec2 ra = tNrm_( i, uLayerTile[ i ], wps, sideW, axisW, geoN, wn );
-      nDet += wn * b[ i ];
-      rough += ra.x * b[ i ];
-      ao += ra.y * b[ i ];
+      if ( !tFarOnly ) {
+        vec3 wn;
+        vec2 ra = tNrm_( i, uLayerTile[ i ], wps, sideW, axisW, geoN, wn );
+        nDet += wn * b[ i ];
+        rough += ra.x * b[ i ];
+        ao += ra.y * b[ i ];
+      } else {
+        nDet += geoN * b[ i ];
+        rough += uTerrainLayerMean[ i ].w * b[ i ];
+        ao += b[ i ];
+      }
     }
   }
   nDet = normalize( nDet / bsum );
   rough /= bsum;
   ao /= bsum;
+
+  // Partial far fade: pull the fetched signal toward the same means the
+  // tFarOnly branch resolves to, so the 150-430 m band degrades continuously
+  // into it and no seam exists where the fetches stop.
+  if ( farK > 0.001 ) {
+    vec3 mcol = vec3( 0.0 );
+    float mrough = 0.0;
+    for ( int i = 0; i < ${TERRAIN_LAYERS}; i++ ) {
+      mcol += uTerrainLayerMean[ i ].rgb * b[ i ];
+      mrough += uTerrainLayerMean[ i ].w * b[ i ];
+    }
+    col = mix( col, mcol / bsum, farK );
+    rough = mix( rough, mrough / bsum, farK );
+    ao = mix( ao, 1.0, farK );
+    nDet = normalize( mix( nDet, geoN, farK ) );
+  }
 
   // ── detail pass: high-frequency grain that only lives near the camera ────
   // Triplanar here too, and on exactly the same sideW as the base layers —
@@ -679,6 +812,7 @@ void terrainShade() {
   // ── sedimentary banding on cliff faces ──────────────────────────────────
   // Same bedding coordinate the heightfield benches use, so the tonal bands read
   // as the same rock the silhouette is made of rather than a stripe overlay.
+  float bedTilt = 0.0;
   if ( cliff > 0.02 ) {
     // Warp octaves chosen to mirror Terrain.strata: a very-low-frequency term
     // plus a ~130 m one, so beds tilt and re-space from spur to spur instead of
@@ -691,12 +825,27 @@ void terrainShade() {
     // three reviewers independently called it a topographic map, rice-paddy
     // terracing, and a quantised elevation colour ramp. A 1-D noise walk along
     // the bedding coordinate gives an irregular sequence for the same cost.
-    float bed = ( tVal_( vec2( bc * 1.7, 3.7 ) ) - 0.5 ) * 2.2
-              + ( tVal_( vec2( bc * 4.3, 11.1 ) ) - 0.5 ) * 0.85;
+    float bed = tBed_( bc );
     float bandK = bed * cliff * uTerrainVar.y;
-    col *= 1.0 + bandK * 0.24;
-    rough = clamp( rough * ( 1.0 - bandK * 0.13 ), 0.0, 1.0 );
+    // Slightly warm-biased banding: light beds run toward sandstone, dark beds
+    // toward grey — part of the one-region colour identity for rocky ground.
+    col *= vec3( 1.0 + bandK * 0.34, 1.0 + bandK * 0.28, 1.0 + bandK * 0.20 );
+    rough = clamp( rough * ( 1.0 - bandK * 0.20 ), 0.0, 1.0 );
+    // The pass-09 noon shot found the walls "flat albedo top to bottom": bands
+    // tinted but never shaded. Tilt the normal by the analytic bed gradient so
+    // each bed's riser/bench catches or loses the sun — this is what makes a
+    // noon frame reveal stratified form instead of a stripe overlay. Faded out
+    // past ~750 m where the beds go sub-pixel and would only shimmer.
+    float bedNearK = 1.0 - smoothstep( 250.0, 750.0, vTDist );
+    if ( bedNearK > 0.01 ) {
+      float bgrad = ( tBed_( bc + 0.09 ) - tBed_( bc - 0.09 ) ) * ( 1.0 / 0.18 );
+      bedTilt = clamp( bgrad, -2.5, 2.5 ) * 0.085 * cliff * uTerrainVar.y * bedNearK;
+    }
   }
+  // Regional identity: rocky ground across the whole map leans warm sandstone
+  // rather than alpine blue-grey, so the canyon reads as the same country as
+  // the golden farmland instead of a different biome per corner of the lap.
+  col *= mix( vec3( 1.0 ), vec3( 1.06, 1.00, 0.91 ), clamp( steep + cliff, 0.0, 1.0 ) * 0.7 );
 
   // ── large-scale colour variation so 3 m tiles never read as tiling ───────
   // Also the only thing keeping a 2 km ridge from being the same paint as the
@@ -707,8 +856,11 @@ void terrainShade() {
   vec3 dry = vec3( 1.15, 1.01, 0.82 );
   vec3 lush = vec3( 0.85, 1.02, 0.93 );
   col *= mix( dry, lush, bio.b ) * ( 0.80 + 0.42 * bio.b );
-  // Regional cast: arid country runs warm and pale, damp country cool and deep.
-  col *= mix( vec3( 0.91, 0.95, 1.02 ), vec3( 1.11, 1.02, 0.88 ), bio.r );
+  // Regional cast, narrowed for pass 10: the old +-10 % warm/cool swing on a
+  // 1.4 km field made one lap read as four different climates (golden farmland
+  // / alpine trench / desert plateau in successive shots). The band now stays
+  // inside one warm-dry identity; local variation lives in the 20-190 m fields.
+  col *= mix( vec3( 0.96, 0.98, 1.00 ), vec3( 1.09, 1.01, 0.90 ), bio.r );
   col *= 1.0 - 0.13 * ridge; // crests bleach, hollows stay darker
   col *= 0.92 + 0.16 * bio.g;
   // The 80/42/20 m fields again, this time as value: mvn is bare, scoured
@@ -721,6 +873,60 @@ void terrainShade() {
   // Ground that water crosses is damp long after the water has gone.
   col *= 1.0 - 0.30 * wash;
   rough = mix( rough, rough * 0.74, wash );
+
+  // ── farmland parcels ────────────────────────────────────────────────────
+  // The pass-09 world review: "all agricultural land is one corduroy noise
+  // texture with zero parcel boundaries, hedgerows, or hue changes". Flat,
+  // low, un-corridored ground gets a warped ~150 m parcel lattice: per-parcel
+  // crop hue and value, per-parcel row direction AND spacing (authored rows in
+  // place of the accidental tile-lattice corduroy the far fade removed), and
+  // darker hedgerow bands on the boundaries. Pure ALU — two value-noise taps,
+  // two hashes and a sine — and fully gated off on slopes, cuttings and rock.
+  float farmable = ( 1.0 - smoothstep( 0.06, 0.16, tanS ) )
+                 * ( 1.0 - smoothstep( 40.0, 85.0, alt ) )
+                 * ( 1.0 - corridor ) * ( 1.0 - wash )
+                 * ( 1.0 - smoothstep( 0.45, 0.75, bio.g ) );
+  if ( farmable > 0.02 ) {
+    vec2 pw = wp.xz + ( vec2( tVal_( wp.xz * 0.011 ), tVal_( wp.zx * 0.011 + 7.7 ) ) - 0.5 ) * 90.0;
+    // 10 deg lattice rotation so parcel edges never align with the world axes.
+    vec2 pc = vec2( pw.x * 0.9848 - pw.y * 0.1736, pw.x * 0.1736 + pw.y * 0.9848 ) * ( 1.0 / 150.0 );
+    vec2 pid = floor( pc );
+    vec2 pf = pc - pid;
+    float ph = tHash_( pid );
+    float ph2 = tHash_( pid + 41.7 );
+    // Not every parcel is worked; some stay meadow so the floor is not a grid.
+    float cropAmt = smoothstep( 0.16, 0.30, ph ) * farmable;
+    // Crop palette: gold stubble / green ley / straw / ploughed brown.
+    vec3 crop = mix( vec3( 1.12, 1.03, 0.74 ), vec3( 0.82, 1.00, 0.74 ), ph2 );
+    crop = mix( crop, vec3( 1.04, 0.90, 0.74 ), smoothstep( 0.78, 0.95, ph ) );
+    col *= mix( vec3( 1.0 ), crop * ( 0.93 + 0.14 * ph2 ), cropAmt * 0.75 );
+    // Rows: per-parcel azimuth and 2.6-4.4 m spacing, faded before they alias.
+    float pra = ph * 6.2832;
+    float rsp = 2.6 + ph2 * 1.8;
+    float rows = sin( dot( wp.xz, vec2( cos( pra ), sin( pra ) ) ) * ( 6.2832 / rsp ) );
+    col *= 1.0 + rows * 0.09 * cropAmt * ( 1.0 - smoothstep( 160.0, 420.0, vTDist ) );
+    // Hedgerow boundaries: ~3 m dark green-brown bands along parcel edges.
+    vec2 eb = min( pf, 1.0 - pf );
+    float hedge = ( 1.0 - smoothstep( 1.4, 4.2, min( eb.x, eb.y ) * 150.0 ) )
+                * farmable * ( 1.0 - smoothstep( 900.0, 1600.0, vTDist ) );
+    col *= mix( vec3( 1.0 ), vec3( 0.52, 0.62, 0.44 ), hedge * 0.85 );
+    rough = mix( rough, min( rough + 0.10, 1.0 ), hedge );
+  }
+
+  // ── far patchwork: ground structure beyond the texture fade ─────────────
+  // The pass-09 review measured distant hills as "a single flat blue-purple
+  // value... a painted backdrop 200 m away rather than terrain 5 km away". The
+  // biome texture mips toward its mean out there, so the far field gets ALU
+  // patchwork instead: ~620 m forest/dry-grass masses with ~170 m break-up,
+  // suppressed on rock faces. Engages only with farK, so near ground never
+  // pays for it and never changes.
+  if ( farK > 0.01 ) {
+    float fv1 = tFbm3_( wp.xz * ( 1.0 / 620.0 ) + 3.1 );
+    float fv2 = tVal_( wp.xz * ( 1.0 / 170.0 ) + 9.2 );
+    vec3 fvT = mix( vec3( 0.74, 0.80, 0.70 ), vec3( 1.12, 1.05, 0.90 ), fv1 );
+    fvT = mix( fvT, vec3( 0.98 ), smoothstep( 0.45, 0.90, steep ) );
+    col *= mix( vec3( 1.0 ), fvT * ( 0.90 + 0.20 * fv2 ), farK * 0.9 );
+  }
 
   // ── normal composition ──────────────────────────────────────────────────
   // Flat ground: add detail *gradients* to the terrain gradient. For a
@@ -752,6 +958,9 @@ void terrainShade() {
             + ( nDetW - geoN * dot( geoN, nDetW ) ) * 0.70;
   vec3 nSteep = normalize( geoN + perp * 0.90 );
   vec3 N = normalize( mix( nFlat, nSteep, sideW ) );
+  // Strata bed relief: tilt about the horizontal so each bed's riser and bench
+  // trade light — the shading half of the geometry benches Terrain.strata cuts.
+  if ( abs( bedTilt ) > 1e-4 ) N = normalize( N + vec3( 0.0, bedTilt, 0.0 ) );
 
   // ── wetness & puddles ───────────────────────────────────────────────────
   float wet = uTerrainWet.x;
@@ -849,8 +1058,19 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
       uTerrainFarGrid: { value: new THREE.Vector4(p.farOrigin, 1 / p.farCell, p.farRes, p.farCell) },
       uTerrainFarBlend: { value: new THREE.Vector2(p.farBlend0, p.farBlend1) },
       uTerrainWorld: { value: new THREE.Vector2(p.extent, 1 / (2 * p.extent)) },
+      uTerrainLayerMean: { value: packed.means },
       uTerrainSkirt: { value: new THREE.Vector2(0.6, 0.05) },
-      uTerrainShadowBias: { value: 0.55 },
+      // Caster-depth bias, metres of vertical drop in the shadow pass. This is
+      // subtracted from every terrain caster, so it DELAYS the onset of any
+      // shadow terrain throws: at a 10 deg golden-hour sun, 0.55 m of drop eats
+      // bias/tan(10 deg) ~ 3.1 m of shadow reach — a measurable slice of the
+      // "no cast shadows read on the road" blocker. Caster and receiver tiles
+      // are the same meshes with the same matrices (morph included), so the
+      // remaining acne risk is shadow-map depth quantisation, which the
+      // light's own bias handles; 0.35 keeps a safety margin for PCF.
+      uTerrainShadowBias: { value: 0.35 },
+      // Placeholder until Terrain calls setLod with its real origin / grid.
+      uTerrainLod: { value: new THREE.Vector3(-4096, 0, 32) },
       uLayerTile: { value: packed.tiles.slice() },
       uTerrainWet: { value: new THREE.Vector4(0, 0, 0.1, 0) },
       uTerrainFeat: { value: new THREE.Vector4(triOn, detailOn, detailFar * 0.35, detailFar) },
@@ -872,7 +1092,10 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
       // x = watercourse amount, y = strata amount, zw = meso field distance fade
       uTerrainVar: { value: new THREE.Vector4(1, tier === 'low' ? 0.5 : 1, 500, 1350) },
       // x = tile-warp metres, y = warp frequency (1/59 m), z/w = near/far proxy gain
-      uTerrainAnti: { value: new THREE.Vector4(tier === 'low' ? 1.1 : 2.0, 1 / 59, 0.42, 0.07) },
+      // Far proxy gain to 0: past the proxyK ramp the proxy is a tile-periodic
+      // signal driving a near-argmax, i.e. block-flipping — and the far
+      // material resolve replaces everything it contributed anyway.
+      uTerrainAnti: { value: new THREE.Vector4(tier === 'low' ? 1.1 : 2.0, 1 / 59, 0.42, 0.0) },
       // Rock/cliff ramps in tan(theta): rock 21° → 40°, cliff 38° → 57°.
       // Re-scaled against a measured slope histogram of the heightfield rather
       // than against what reads right in section: at the old 44°→65° cliff ramp
@@ -887,10 +1110,16 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
       // The residual 1/cos(theta) stretch on a 25-40 deg face is 1.10-1.31x
       // along the fall line, and it is exactly the ground the chase camera
       // spends its time looking at. Paid for by the layer pre-cull above.
+      // Shoulder pulled in 0.40 → 0.30 (0.50 → 0.40 medium): a 40-45 deg
+      // cutting wall used to sit at only ~50-60 % side projection, so half its
+      // texture was still the top-down tap stretched 1.3-1.4x down the fall
+      // line — the "UV-sheared diagonal smear" the noon-shot review measured.
+      // Full triplanar now lands by ~41 deg. Paid for by the far material
+      // resolve, which stops all layer fetches past 430 m.
       uTerrainTri: {
         value: tier === 'ultra' || tier === 'high'
-          ? new THREE.Vector2(0.065, 0.40)
-          : new THREE.Vector2(0.11, 0.50),
+          ? new THREE.Vector2(0.065, 0.30)
+          : new THREE.Vector2(0.11, 0.40),
       },
     };
 
@@ -940,6 +1169,7 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
       shader.uniforms.uTerrainFarBlend = u.uTerrainFarBlend;
       shader.uniforms.uTerrainSkirt = u.uTerrainSkirt;
       shader.uniforms.uTerrainShadowBias = u.uTerrainShadowBias;
+      shader.uniforms.uTerrainLod = u.uTerrainLod;
       shader.vertexShader = shader.vertexShader
         .replace(
           'void main() {',
@@ -967,6 +1197,14 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
   setSkirt(minMetres: number, fraction: number) {
     const s = this.u.uTerrainSkirt.value as THREE.Vector2;
     s.set(minMetres, fraction);
+  }
+
+  /**
+   * Geomorph lattice: quadtree origin (−root/2) and grid segments per tile.
+   * The per-tile morph factor itself rides in each tile's matrix Y scale.
+   */
+  setLod(origin: number, gridSegments: number) {
+    (this.u.uTerrainLod.value as THREE.Vector3).set(origin, 0, gridSegments);
   }
 
   override dispose() {

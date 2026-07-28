@@ -81,9 +81,15 @@ const SHOTS = [
   {
     name: '05-rain-wet-road',
     caption: 'Rain — wet tarmac reflections, spray, road sheen.',
+    // pass09 read as a snow white-out. Rain WAS active (setWeather(0.95, 1)),
+    // so the whiteness is the fog/exposure response to near-max cloud cover,
+    // not a wrong preset. Back cloudCover off max so the rain-lighting test is
+    // not drowned in fog scatter, and report env state so critics can tell
+    // "wrong preset" from "rain renders wrong" (the shot info now carries
+    // rain/fog/cloud).
     setup: `
       hud(true);
-      env.setTimeOfDay(14.0); env.setWeather(0.95, 1);
+      env.setTimeOfDay(14.0); env.setWeather(0.8, 1);
       await spawn(8200);
       cam(0);
       await autopilot({ seconds: 30, kmh: 150 });`,
@@ -91,13 +97,17 @@ const SHOTS = [
   {
     name: '06-drift-smoke',
     caption: 'Handbrake drift — tyre smoke, skid marks, weight transfer, body roll.',
+    // pass09 captured DRIFT 0° at 44 km/h — the burst fired on a timer and the
+    // frame landed after the slide (or after it never started). driftShot()
+    // finds a suitable corner, retries entry with escalating aggression, and
+    // only returns once a sustained measured slide is live; a detached loop
+    // then holds the drift through the screenshot itself.
     setup: `
       hud(true);
       env.setTimeOfDay(16.8); env.setWeather(0.3, 0);
-      await spawn(400);
       cam(0);
-      await autopilot({ seconds: 16, kmh: 120 });
-      await driftBurst({ seconds: 2.8 });`,
+      await driftShot({ entryKmh: 95 });`,
+    settle: 10,
   },
   {
     name: '07-dawn-vista',
@@ -108,10 +118,11 @@ const SHOTS = [
       await spawn(2400);
       cam(0);
       await autopilot({ seconds: 22, kmh: 150 });
-      await halt(1.2);
+      await halt();
       // pitch slightly UP: at -0.16 the frame was all ground and contained no sky,
       // which defeats the entire point of a vista shot.
       cam(5); orbit({ distance: 30, height: 11, azimuth: 2.3, pitch: 0.07 });`,
+    settle: 40,
   },
   {
     name: '08-car-detail-3q',
@@ -122,8 +133,9 @@ const SHOTS = [
       await spawn(4300);
       cam(0);
       await autopilot({ seconds: 15, kmh: 120 });
-      await halt(2.0);
+      await halt();
       cam(5); orbit({ distance: 7.2, height: 1.7, azimuth: 2.5, pitch: -0.06 });`,
+    settle: 40,
   },
   {
     name: '09-roadside-detail',
@@ -134,8 +146,9 @@ const SHOTS = [
       await spawn(7100);
       cam(0);
       await autopilot({ seconds: 15, kmh: 120 });
-      await halt(2.0);
+      await halt();
       cam(5); orbit({ distance: 5.4, height: 0.55, azimuth: 1.1, pitch: 0.02 });`,
+    settle: 40,
   },
   {
     name: '10-hud-race',
@@ -209,7 +222,7 @@ window.__harness = (() => {
    * tarmac, so we close the loop: project onto the centreline, aim at a
    * speed-scaled lookahead point, and modulate throttle by upcoming curvature.
    */
-  const autopilot = async ({ seconds = 1, kmh = 160, offset = 0, handbrake = 0 }) => {
+  const autopilot = async ({ seconds = 1, kmh = 160, offset = 0, handbrake = 0, untilS = -1 }) => {
     // Conservative fractions of what the car can actually do (measured: 1.33 g
     // lateral, 1.36 g braking) — the autopilot must be boringly reliable, not
     // fast. At 8.0 the profile permitted exactly the corner's theoretical limit,
@@ -230,6 +243,14 @@ window.__harness = (() => {
       const p = ctx.physics.position;
       const spd = ctx.physics.telemetry.speedAbs;
       const proj = ctx.road.projectPoint(p.x, p.z);
+
+      // Optional arc-length stop: exit once we reach untilS (used to hand over
+      // to the drift entry at a precise point on the approach to a corner).
+      if (untilS >= 0) {
+        const L = ctx.road.length;
+        const remaining = ((untilS - proj.s) % L + L) % L;
+        if (remaining < 18 || remaining > L * 0.85) break;
+      }
 
       // Everything scales off the ACTUAL half-width at our position, because the
       // circuit was re-authored from a ~9 m half-width apron down to a realistic
@@ -348,71 +369,187 @@ window.__harness = (() => {
   };
 
   /**
-   * A held, on-tarmac power slide.
-   *
-   * The naive version — full lock plus handbrake for a fixed time — flung the car
-   * off the road every time, and the resulting frame was an airborne crash on a
-   * grass hillside with no tyre smoke (smoke only spawns for slip on asphalt).
-   * So this closes the loop: pulse the handbrake to break traction, then hold the
-   * slide by steering where we want to GO (the road ahead) rather than where the
-   * car is pointing, which is what countersteering actually is. Throttle is
-   * modulated on the measured drift angle to keep it in a photogenic band, and if
-   * we leave the tarmac the slide is abandoned and the car is recovered.
+   * One frame of held-slide control: steer where we want to GO (a near point on
+   * the centreline — a short lookahead is what makes the steering read as
+   * countersteer once the rear steps out) and modulate throttle on the measured
+   * drift angle to keep it in a photogenic band. Writes into ov, returns state
+   * for the caller's success/bail decisions. The st object carries steerSmooth
+   * between frames so the caller owns the filter state.
    */
-  const driftBurst = async ({ seconds = 2.6, target = 0.6, entryHandbrake = 0.55 }) => {
+  const slideControl = (smp, fwd, aim, st, target) => {
+    const p = ctx.physics.position;
+    const t = ctx.physics.telemetry;
+    const proj = ctx.road.projectPoint(p.x, p.z);
+    ctx.road.sampleAt(proj.s, smp);
+    const hw = smp.halfWidth > 0.5 ? smp.halfWidth : 4;
+    ctx.road.sampleAt(proj.s + 14, smp);
+    aim.copy(smp.position);
+    fwd.set(0, 0, 1).applyQuaternion(ctx.physics.quaternion);
+    // Same sign-free formulation as autopilot(): project onto cross(forward, up).
+    const rgtX = -fwd.z, rgtZ = fwd.x;
+    const dx = aim.x - p.x, dz = aim.z - p.z;
+    const len = Math.hypot(dx, dz) || 1;
+    const err = Math.atan2((dx / len) * rgtX + (dz / len) * rgtZ,
+                           (dx / len) * fwd.x + (dz / len) * fwd.z);
+    const raw = Math.max(-1, Math.min(1, err * 3.2));
+    st.v += (raw - st.v) * 0.5;
+
+    const slide = Math.abs(t.driftAngle);
+    let slipMax = 0;
+    for (let i = 0; i < t.wheels.length; i++) {
+      if (t.wheels[i].slipMagnitude > slipMax) slipMax = t.wheels[i].slipMagnitude;
+    }
+    ov.steer = st.v;
+    ov.handbrake = 0; ov.brake = 0;
+    // Throttle holds the angle: more to extend the slide, less to catch it.
+    ov.throttle = slide < target ? 1 : slide > target * 1.5 ? 0.15 : 0.6;
+    return { slide, slipMax, lateral: Math.abs(proj.lateral), hw, kmh: t.speedAbs * 3.6 };
+  };
+
+  /**
+   * One drift attempt: break traction steering INTO the corner (dir = sign of
+   * the corner's curvature, positive = right-hander), then hold the slide and
+   * watch the telemetry. Succeeds only when the slide is REAL and SUSTAINED:
+   * drift angle above ~17 deg with live wheel slip, 40-125 km/h, on tarmac, for
+   * 10 consecutive frames — the same conditions under which the smoke/skid
+   * systems emit. pass09 shipped a frame with DRIFT 0 deg at 44 km/h because
+   * the old burst fired on a timer with no such gate.
+   * The level option escalates entry aggression across retries; level 2 adds a
+   * Scandinavian-flick weight transfer before the pull.
+   */
+  const attemptDrift = async ({ dir = 1, level = 0, target = 0.55 }) => {
     const smp = mkRoadSample();
     const fwd = v3();
     const aim = v3();
+    const st = { v: 0 };
     window.__harnessDriving = true;
-    const t0 = ctx.time;
-    let steerSmooth = 0;
+    const hbTime = [0.8, 1.1, 1.3][level] || 1.3;
+    const hbSteer = [0.55, 0.75, 0.9][level] || 0.9;
+    const hbThr = [0.5, 0.7, 1.0][level] || 1.0;
 
-    while (ctx.time - t0 < seconds) {
-      const el = ctx.time - t0;
-      const p = ctx.physics.position;
-      const t = ctx.physics.telemetry;
-      const proj = ctx.road.projectPoint(p.x, p.z);
-      ctx.road.sampleAt(proj.s, smp);
-      const hw = smp.halfWidth > 0.5 ? smp.halfWidth : 4;
-
-      // Aim at a near point on the centreline — a short lookahead is what makes
-      // the steering read as countersteer once the rear steps out.
-      ctx.road.sampleAt(proj.s + 14, smp);
-      aim.copy(smp.position);
-      fwd.set(0, 0, 1).applyQuaternion(ctx.physics.quaternion);
-      // Same sign-free formulation as autopilot(): project onto cross(forward, up).
-      const rgtX = -fwd.z, rgtZ = fwd.x;
-      const dx = aim.x - p.x, dz = aim.z - p.z;
-      const len = Math.hypot(dx, dz) || 1;
-      const err = Math.atan2((dx / len) * rgtX + (dz / len) * rgtZ,
-                             (dx / len) * fwd.x + (dz / len) * fwd.z);
-      const raw = Math.max(-1, Math.min(1, err * 3.2));
-      steerSmooth += (raw - steerSmooth) * 0.5;
-
-      const slide = Math.abs(t.driftAngle);
-      const bailing = Math.abs(proj.lateral) > hw * 1.15;
-
-      ov.steer = steerSmooth;
-      if (bailing) {
-        // Off the tarmac: kill the slide and get back on.
-        ov.handbrake = 0; ov.throttle = 0; ov.brake = 0.4;
-      } else if (el < entryHandbrake) {
-        // Break traction. Modest steer — full lock is what caused the spin.
-        ov.handbrake = 1; ov.throttle = 0.35; ov.steer = 0.45;
-      } else {
-        ov.handbrake = 0; ov.brake = 0;
-        // Throttle holds the angle: more to extend the slide, less to catch it.
-        ov.throttle = slide < target ? 1 : slide > target * 1.5 ? 0.15 : 0.6;
+    if (level >= 2) {
+      const tf = ctx.time;
+      while (ctx.time - tf < 0.35) {
+        ov.steer = -dir * 0.5; ov.throttle = 1; ov.brake = 0; ov.handbrake = 0;
+        await waitFrames(1);
       }
+    }
+    const t0 = ctx.time;
+    while (ctx.time - t0 < hbTime) {
+      ov.steer = dir * hbSteer; ov.throttle = hbThr; ov.brake = 0; ov.handbrake = 1;
       await waitFrames(1);
+    }
+
+    st.v = dir * hbSteer;
+    let okFrames = 0;
+    const tHold = ctx.time;
+    while (ctx.time - tHold < 5) {
+      const s = slideControl(smp, fwd, aim, st, target);
+      if (s.lateral > s.hw * 1.25) return false;          // leaving the tarmac
+      if (s.kmh < 25) return false;                        // scrubbed off, no slide came
+      const live = s.slide > 0.30 && s.slide < 1.2 &&
+                   s.kmh >= 40 && s.kmh <= 125 &&
+                   s.slipMax > 0.4 && s.lateral <= s.hw;
+      okFrames = live ? okFrames + 1 : 0;
+      if (okFrames >= 10) return true;
+      await waitFrames(1);
+    }
+    return false;
+  };
+
+  /** Detached continuation: keeps the slide alive through the screenshot. */
+  const holdSlide = async (token, seconds) => {
+    const smp = mkRoadSample();
+    const fwd = v3();
+    const aim = v3();
+    const st = { v: ov.steer };
+    const t0 = ctx.time;
+    while (ctx.time - t0 < seconds && window.__driftToken === token) {
+      const s = slideControl(smp, fwd, aim, st, 0.55);
+      if (s.lateral > s.hw * 1.4) break;
+      await waitFrames(1);
+    }
+    if (window.__driftToken === token) {
+      ov.throttle = 0.2; ov.steer = 0; ov.handbrake = 0; ov.brake = 0;
     }
   };
 
-  /** Bring the car to a controlled stop, staying on the road. */
-  const halt = async (seconds = 1.6) => {
+  /** Pick a corner worth sliding through: sustained curvature in the 45-140 m
+   *  radius band on tarmac wide enough to hold an angle. */
+  const findDriftCorner = () => {
+    const L = ctx.road.length;
+    const smp = mkRoadSample();
+    let best = null;
+    for (let s = 200; s < L - 100; s += 20) {
+      let kSum = 0, kMin = Infinity, hwMin = Infinity;
+      for (let d = 0; d <= 60; d += 15) {
+        ctx.road.sampleAt(s + d, smp);
+        const k = Math.abs(smp.curvature);
+        kSum += k;
+        if (k < kMin) kMin = k;
+        if (smp.halfWidth < hwMin) hwMin = smp.halfWidth;
+      }
+      const kAvg = kSum / 5;
+      if (kAvg < 0.007 || kAvg > 0.025 || kMin < 0.004 || hwMin < 4.0) continue;
+      const score = hwMin + 200 * Math.min(kAvg, 0.02);
+      if (!best || score > best.score) best = { s, score };
+    }
+    return best ? best.s : 400;
+  };
+
+  /**
+   * The full drift shot: approach a chosen corner at speed, attempt the slide
+   * with escalating aggression, and only RETURN — which is what releases the
+   * screenshot — while a verified slide is live (holdSlide keeps driving it,
+   * detached, for the settle frames and the capture itself). Result is stashed
+   * in window.__driftResult so report.json records whether the manoeuvre the
+   * shot exists to judge actually happened.
+   */
+  const driftShot = async ({ entryKmh = 95 } = {}) => {
+    const L = ctx.road.length;
+    const cornerS = findDriftCorner();
+    const smp = mkRoadSample();
+    ctx.road.sampleAt(cornerS + 25, smp);
+    const dir = smp.curvature >= 0 ? 1 : -1;
+    const result = { cornerS: Math.round(cornerS), dir, attempts: 0, drifting: false };
+    window.__driftResult = result;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      result.attempts = attempt + 1;
+      await spawn(((cornerS - 220) % L + L) % L);
+      await autopilot({ seconds: 20, kmh: entryKmh, untilS: ((cornerS - 35) % L + L) % L });
+      if (await attemptDrift({ dir, level: attempt })) {
+        result.drifting = true;
+        const token = (window.__driftToken = (window.__driftToken || 0) + 1);
+        window.__keepInputs = true;
+        holdSlide(token, 3.0);        // deliberately NOT awaited
+        return result;
+      }
+    }
+    // Every attempt failed (physics would not hold a slide). Leave the car
+    // mid-corner under power so the frame is at least dynamic, and let
+    // drifting:false in the report say the manoeuvre could not be produced.
+    await spawn(((cornerS - 120) % L + L) % L);
+    await autopilot({ seconds: 10, kmh: 85, untilS: ((cornerS + 25) % L + L) % L });
+    window.__keepInputs = true;
+    return result;
+  };
+
+  /**
+   * Bring the car to a GENUINE standstill, then hold it there. The old
+   * fixed-duration version left the static detail shots rolling at 12-18 km/h,
+   * so the one frame meant to showcase texel density was smeared by motion
+   * blur. Condition-based: brake until stopped (with a hard time cap), then
+   * keep brake+handbrake held through the screenshot via __keepInputs.
+   */
+  const halt = async (maxSeconds = 6) => {
     const t0 = ctx.time;
+    window.__harnessDriving = true;
     Object.assign(ov, { throttle: 0, brake: 1, steer: 0, handbrake: 0 });
-    while (ctx.time - t0 < seconds) await waitFrames(1);
+    while (ctx.time - t0 < maxSeconds && ctx.physics.telemetry.speedAbs > 0.3) await waitFrames(1);
+    Object.assign(ov, { throttle: 0, brake: 1, steer: 0, handbrake: 1 });
+    window.__keepInputs = true;
+    await waitFrames(4);
   };
 
   const cam = (mode) => { ctx.cameraRig.mode = mode; };
@@ -426,14 +563,37 @@ window.__harness = (() => {
     const el = document.getElementById('ui');
     if (el) el.style.display = on ? '' : 'none';
   };
-  /** Where is the car relative to the road? Used to assert shot validity. */
+  /**
+   * Where is the car relative to the road, and what is it doing? Used to
+   * assert shot validity. driftDeg/slip prove (or disprove) a live slide at
+   * capture time; the env block proves which weather state was actually
+   * captured — pass09's "rain or snow?" ambiguity was undecidable without it.
+   */
   const roadInfo = () => {
     const p = ctx.physics.position;
     const pr = ctx.road.projectPoint(p.x, p.z);
-    return { lateral: Number(pr.lateral.toFixed(2)), onRoad: ctx.road.isOnRoad(p.x, p.z), kmh: Math.round(ctx.physics.telemetry.speedAbs * 3.6) };
+    const t = ctx.physics.telemetry;
+    let slipMax = 0;
+    for (let i = 0; i < t.wheels.length; i++) {
+      if (t.wheels[i].slipMagnitude > slipMax) slipMax = t.wheels[i].slipMagnitude;
+    }
+    const e = ctx.env.state;
+    return {
+      lateral: Number(pr.lateral.toFixed(2)),
+      onRoad: ctx.road.isOnRoad(p.x, p.z),
+      kmh: Math.round(t.speedAbs * 3.6),
+      driftDeg: Math.round(Math.abs(t.driftAngle) * 180 / Math.PI),
+      slip: Number(slipMax.toFixed(2)),
+      env: {
+        rain: Number(e.rain.toFixed(2)),
+        fog: Number(e.fogDensity.toFixed(3)),
+        cloud: Number(e.cloudCover.toFixed(2)),
+        timeOfDay: Number(e.timeOfDay.toFixed(1)),
+      },
+    };
   };
 
-  return { ctx, drive, autopilot, driftBurst, halt, spawn, cam, orbit, hud, waitFrames, roadInfo, env: ctx.env };
+  return { ctx, drive, autopilot, driftShot, halt, spawn, cam, orbit, hud, waitFrames, roadInfo, env: ctx.env };
 })();
 `;
 
@@ -515,12 +675,21 @@ async function run() {
       try {
         const info = await page.evaluate(
           `(async () => {
-             const { drive, autopilot, driftBurst, halt, spawn, cam, orbit, hud, env, waitFrames, roadInfo } = window.__harness;
+             const { drive, autopilot, driftShot, halt, spawn, cam, orbit, hud, env, waitFrames, roadInfo } = window.__harness;
              window.__trace = []; window.__traceLast = -1; window.__resetCount = 0;
+             // Cancel any detached continuation from the previous shot and
+             // start this one with clean input ownership.
+             window.__driftToken = (window.__driftToken || 0) + 1;
+             window.__keepInputs = false;
+             window.__driftResult = null;
              ${shot.setup}
-             window.__harnessDriving = false;
-             await waitFrames(14);
-             return { ...roadInfo(), trace: window.__trace.slice(), resets: window.__resetCount };
+             // A shot that must be captured mid-action (live drift) or held
+             // static (brake on) sets __keepInputs; everything else releases
+             // the controls before the settle frames.
+             if (!window.__keepInputs) window.__harnessDriving = false;
+             await waitFrames(${shot.settle ?? 14});
+             return { ...roadInfo(), drift: window.__driftResult,
+                      trace: window.__trace.slice(), resets: window.__resetCount };
            })()`,
         );
         const file = join(OUT, `${shot.name}.png`);
@@ -528,7 +697,10 @@ async function run() {
         report.shots.push({ name: shot.name, caption: shot.caption, file, ms: Date.now() - t0, ...info });
         if (flag('trace') && info.trace) { for (const r of info.trace) process.stdout.write('      ' + JSON.stringify(r) + '\n'); }
         process.stdout.write(
-          `  ✓ ${shot.name}  ${info.kmh} km/h  lateral=${info.lateral}m  ${info.onRoad ? 'ON ROAD' : 'OFF ROAD'}\n`,
+          `  ✓ ${shot.name}  ${info.kmh} km/h  lateral=${info.lateral}m  ${info.onRoad ? 'ON ROAD' : 'OFF ROAD'}` +
+          `  drift=${info.driftDeg}°/slip=${info.slip}` +
+          (info.drift ? `  [drift ${info.drift.drifting ? 'LIVE' : 'FAILED'} after ${info.drift.attempts} attempt(s)]` : '') +
+          (info.env.rain > 0 ? `  rain=${info.env.rain} fog=${info.env.fog}` : '') + `\n`,
         );
       } catch (e) {
         report.shots.push({ name: shot.name, error: String(e && e.message || e) });

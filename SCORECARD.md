@@ -6,28 +6,50 @@ Forza Horizon frames?* Scores are out of 10, where 10 = indistinguishable from a
 Forza press still. Verdict `AAA` means the critic would sign the frames off as
 shippable marketing material.
 
-| Lens | pass 01 | pass 02 | pass 03 |
-|---|---|---|---|
-| Lighting & atmosphere | 3.0 | 3.5 | — |
-| Materials & surfaces  | 3.0 | 4.0 | — |
-| The car               | 2.0 | 3.0 | — |
-| World & composition   | 3.0 | 3.0 | — |
-| FX & motion           | 3.0 | 3.0 | — |
-| UI & presentation     | 3.0 | 4.0 | — |
-| **Average**           | **2.83** | **3.42** | — |
-| Forced choice (ours/total) | 0/6 | 0/6 | — |
-| Blockers filed        | 33 | 27 | — |
+| Lens | pass 01 | pass 02 | pass 03 | pass 09 | pass 10 |
+|---|---|---|---|---|---|
+| Lighting & atmosphere | 3.0 | 3.5 | — | 3.0 | 4.0 |
+| Materials & surfaces  | 3.0 | 4.0 | — | 3.0 | 4.0 |
+| The car               | 2.0 | 3.0 | — | 3.0 | 4.0 |
+| World & composition   | 3.0 | 3.0 | — | 4.0 | 4.0 |
+| FX & motion           | 3.0 | 3.0 | — | 3.0 | 4.0 |
+| UI & presentation     | 3.0 | 4.0 | — | 4.0 | 5.0 |
+| **Average**           | **2.83** | **3.42** | **3.25** | **3.33** | **4.17** |
+| Forced choice (ours/total) | 0/6 | 0/6 | 0/6 | 0/6 | 0/6 |
+| Blockers filed        | 33 | 27 | 33 | 18 | 12 |
+
+Pass 10 (2026-07-27, same day as pass 09, after the 12-owner fix pass routed
+from pass 09's findings): the largest single-pass jump the loop has produced,
+and the first 5 ever awarded (presentation). Findings in
+`docs/evidence/pass10-findings.json`. Loudest remaining, in order: (1) "the
+hero car casts no shadow" — **partially false**: `tools/probe33.mjs` proves the
+shadow proxy darkens ~32k pixels with a correctly-raked golden shadow when
+parked; in shot 01 the car's shadow merges into the embankment shade band at
+that sun azimuth. The real ask is *legibility* of the car's shadow, not wiring.
+(2) Wet road reflects nothing of its bright sky (road owner). (3) Clay cockpit
+and close-up car defects (hollow rear fascia, blue-tinted spokes). (4) FX exist
+now but are unlit sprites. (5) Highlight discipline still broken at both ends.
+
+Pass 09 (2026-07-27, after passes 04–08 which were user-bug driven and not
+scored): findings in `docs/evidence/pass09-findings.json`. The three loudest
+themes, in order: (1) daytime sun-cast shadows still do not *read* in the frames
+— third scored pass with this as the lead lighting blocker, even though the CSM
+term measurably exists (tools/probe27.mjs masks show it); it is too weak/short
+to register as sunlight. (2) Material identity collapses within ~20 m on every
+surface. (3) The FX layer is still particle-dead where it matters — the
+drift-smoke shot again contains no smoke (the harness drift itself scored 0°),
+and the rain shot reads as snow.
 
 ## Engineering health
 
-| | pass 01 | pass 02 | pass 03 |
-|---|---|---|---|
-| fps @ 1080p (Apple M4) | 19 | 44 | — |
-| draw calls | 432 | 545 | — |
-| triangles submitted | 1.55 M | 1.89 M | — |
-| shader compile errors | 0 | 0 | — |
-| `tsc --noEmit` errors | 0 | 0 | — |
-| shots landing on road | 8/10 | 9/10 | — |
+| | pass 01 | pass 02 | pass 03 | pass 09 |
+|---|---|---|---|---|
+| fps @ 1080p (Apple M4) | 19 | 44 | — | 41 |
+| draw calls | 432 | 545 | — | 314 |
+| triangles submitted | 1.55 M | 1.89 M | — | 1.03 M |
+| shader compile errors | 0 | 0 | — | 0 |
+| `tsc --noEmit` errors | 0 | 0 | — | 0 |
+| shots landing on road | 8/10 | 9/10 | — | 10/10 |
 
 ## Root causes found by the loop (not guessed)
 

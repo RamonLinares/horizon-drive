@@ -101,6 +101,14 @@
  *   world space, so they are continuous across every tile and LOD boundary by
  *   construction — no per-tile computeVertexNormals, no seams.
  *
+ *   LOD swaps are hidden by a per-tile geomorph: `selectTiles` derives a morph
+ *   factor from the same box distance its split rule tests, `place` encodes it
+ *   in the tile's matrix Y scale, and the vertex shader slides odd-lattice
+ *   vertices onto the parent lattice by that factor (terrainMaterial.ts,
+ *   terrainMorphXZ). Children spawn fully collapsed onto the parent's surface
+ *   and refine as the camera closes, so a swap never changes a rendered pixel
+ *   — pre-morph, whole mountainsides re-shaded in one frame while driving.
+ *
  * CULLING — read this before touching `frustumCulled` again
  *   A tile is a flat unit grid displaced in the vertex shader, so its geometry
  *   bounds are meaningless and the obvious move is `frustumCulled = false` plus
@@ -931,6 +939,8 @@ export class Terrain implements ITerrain {
    * the 25 m near cascade for free instead of being redrawn into it.
    */
   castShadows: boolean;
+  /** A/B switch for the per-tile geomorph (LOD-pop probes flip this off). */
+  morphEnabled = true;
   private shadowRange: number;
   /** Skirt depth is `max(skirtMin, tileSize * skirtFrac)`; the bounding sphere
    *  has to include it, so the two live here rather than only in the material. */
@@ -1054,6 +1064,7 @@ export class Terrain implements ITerrain {
     this.lodK = 0.58 + 0.42 * detail;
     this.tileGeo = buildTileGeometry(n);
     this.material.setSkirt(this.skirtMin, this.skirtFrac);
+    this.material.setLod(-ROOT * 0.5, n);
     this.shadowRange = ctx.quality.shadowDistance * 1.3;
     this.castShadows = ctx.quality.tier !== 'low';
 
@@ -1307,8 +1318,13 @@ export class Terrain implements ITerrain {
         const x = -EXTENT + i * c;
         const k = (j * B + i) * 4;
         const h = this.sampleHeight(x, z);
-        // aridity: ~1.4 km patches of dry/lush
-        const arid = clamp(fbm2(x * 0.00072 + 13.7, z * 0.00072 - 4.1, 3, 811) * 0.68 + 0.5, 0, 1);
+        // aridity: ~1.4 km patches of dry/lush. Amplitude narrowed and warm-
+        // biased for pass 10: at ±0.68 one lap crossed what read as four
+        // different climates (pass-09: "golden farmland / alpine trench /
+        // desert plateau"). ±0.40 about 0.55 keeps the whole circuit inside one
+        // warm-dry regional identity while the 190 m field carries local
+        // variation.
+        const arid = clamp(fbm2(x * 0.00072 + 13.7, z * 0.00072 - 4.1, 3, 811) * 0.40 + 0.55, 0, 1);
         // rockiness: ~590 m, gamma-shaped so rocky ground is still the exception
         // — but a gamma of 1.7 left it so rare that the review found no rock
         // anywhere in ten frames. 1.3 keeps the patchiness and roughly doubles
@@ -1738,7 +1754,17 @@ export class Terrain implements ITerrain {
       const inView = this.frustum.intersectsBox(this.box);
       if (!inView && !caster) continue;
       if (caster) casters++;
-      if (this.place(used++, x0, z0, size, caster, nMin - skirt, nMax)) drawn++;
+      // Geomorph factor, from the SAME dist the split rule tests. 0 at the
+      // split radius (full own detail), 1 at the merge radius (collapsed onto
+      // the parent lattice). A parent splits when its dist crosses
+      // 2*childSize*K, and each child's box distance is >= the parent's (a
+      // child box is a subset), so children spawn at exactly 1 — an identical
+      // surface — and refine smoothly. This is what stopped whole
+      // mountainsides re-shading in one frame while driving (probe28/32).
+      const morph = this.morphEnabled
+        ? clamp(dist / (size * K) - 1, 0, 1)
+        : 0;
+      if (this.place(used++, x0, z0, size, caster, nMin - skirt, nMax, morph)) drawn++;
     }
 
     for (let i = used; i < this.pool.length; i++) this.pool[i].visible = false;
@@ -1774,7 +1800,7 @@ export class Terrain implements ITerrain {
    */
   private place(
     slot: number, x0: number, z0: number, size: number, caster: boolean,
-    loY: number, hiY: number,
+    loY: number, hiY: number, morph: number,
   ): boolean {
     let m = this.pool[slot];
     if (m === undefined) {
@@ -1791,22 +1817,28 @@ export class Terrain implements ITerrain {
       this.pool[slot] = m;
       this.object.add(m);
     }
-    // Scale must stay (size, 1, size) with y translation 0: the vertex shader
-    // relies on object-space Y being world Y.
-    if (m.position.x !== x0 || m.position.z !== z0 || m.scale.x !== size) {
+    // Y translation must stay 0: the vertex shader relies on object-space Y
+    // being world Y. Y *scale* carries 1 + the per-tile geomorph factor — the
+    // one per-object channel three uploads before every draw in BOTH the
+    // colour and shadow passes, so the two always displace identically. The
+    // vertex shader divides the sampled height by scale.y, so world Y is
+    // unchanged by the encoding.
+    const sy = 1 + morph;
+    if (m.position.x !== x0 || m.position.z !== z0 || m.scale.x !== size || m.scale.y !== sy) {
       m.position.set(x0, 0, z0);
-      m.scale.set(size, 1, size);
+      m.scale.set(size, sy, size);
       m.updateMatrix();
     }
     // The sphere lives in object space and three transforms it by matrixWorld,
-    // which scales the radius by getMaxScaleOnAxis() = size (Y scale is 1, and
-    // size ≥ 32). So: centre (0.5, worldY, 0.5) because object Y *is* world Y,
-    // and radius = worldRadius / size. Half-diagonal of the unit square is
-    // √0.5; the height half-range rides on top of it.
+    // which scales the radius by getMaxScaleOnAxis() = size (Y scale ≤ 2, and
+    // size ≥ 32). Centre Y is divided by the Y scale so it lands back on the
+    // world height, mirroring the shader's own compensation; radius =
+    // worldRadius / size. Half-diagonal of the unit square is √0.5; the height
+    // half-range rides on top of it.
     const cyw = (loY + hiY) * 0.5;
     const hy = (hiY - loY) * 0.5;
     const rLocal = Math.sqrt(0.5 + (hy / size) * (hy / size));
-    m.boundingSphere.center.set(0.5, cyw, 0.5);
+    m.boundingSphere.center.set(0.5, cyw / sy, 0.5);
     m.boundingSphere.radius = rLocal;
 
     m.castShadow = caster;

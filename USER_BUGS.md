@@ -356,3 +356,147 @@ sampled along the arm, and clamp the result so the camera always keeps a minimum
 clearance above the ground beneath it AND above the road surface ahead. Slope
 changes must not translate into framing changes. Verify by re-running the same
 sweep and reporting the `camAboveGround` spread — it should be tight.
+
+---
+
+## 11. MAJOR — "strange shadows" on the road and mountains appear and disappear while driving. Root cause: terrain LOD hard swaps, not shadows.
+
+**Symptom (user):** "those strange shadows in the road but also in the mountains,
+as I run, those shadows appear and disappear making it very annoying." Screenshot:
+race start, dark blotchy bands on the distant climb and a dark streak on the
+mountain face.
+
+**Owner: terrain — the shadow system is exonerated by measurement.**
+`tools/probe27.mjs` (paused shadow-mask pairs: same world state rendered with and
+without the CSM term, differenced) showed the cast-shadow masks evolve smoothly
+with position; `tools/probe28.mjs` (per-frame film strip of the climb crop while
+driving) showed the popping identically with `csmIntensity` forced to zero. The
+pop itself: between two consecutive frames a whole mountainside re-shades and its
+ridge silhouette reshapes — up to 28% of the crop's pixels jumping >18/255 in one
+frame, in clusters wherever a quadtree tile crossed its split/merge distance.
+`selectTiles` split on `dist < size * K` with no hysteresis and no morphing, so a
+128–1024 m tile re-meshed in a single frame; the "shadows" were the shading of an
+entire face changing at once.
+
+**Fix: per-tile geomorph** (`Terrain.selectTiles`/`place` +
+`terrainMorphXZ` in `terrainMaterial.ts`). The selection derives a morph factor
+from the same box distance its split rule tests — `clamp(dist/(size*K) − 1, 0, 1)`
+— and encodes it in the tile's matrix Y scale (the one per-object channel three
+uploads before every draw in both the colour and the shadow pass; the shader
+divides the height back out). The vertex shader slides odd-lattice vertices onto
+the parent lattice by that factor. A child's box distance is ≥ its parent's, so at
+the moment a parent splits every child spawns at morph = 1 — collapsed exactly
+onto the parent's triangulation, sampling exactly the parent's lattice points —
+and refines smoothly from there; merging is the same argument backwards. Swaps
+change nothing on screen.
+
+**Two rejected designs, measured worse than the disease** (kept here because both
+look correct on paper): (a) per-vertex distance morph — a tile and its parent
+disagree wherever the parent had already begun morphing toward the *grandparent*;
+one swap popped 42% of a terrain-only frame, twice the raw swap. (b) cascaded
+per-vertex morph to the distance-natural lattice — provably seamless at swaps but
+coarsens the far corners of big tiles up to 4×, scalloping the horizon ridge and
+churning 10–30% of the far field every step. Also: any camera-driven morph must
+not read three's built-in `cameraPosition`, which is the *shadow* camera during
+the depth pass.
+
+**CORRECTION (next day).** As first shipped this was *wrong in one line* and the
+claim above — that a child "spawns collapsed onto the parent's triangulation" —
+was false as implemented. `beginVertex` sampled the height at the morphed XZ and
+wrote `vTPos` from it, but still emitted the vertex at `position.xz`, the raw
+unmorphed lattice attribute. So no vertex ever slid: each one stayed put holding
+a height from up to `morph * cell` away. That produced a period-2-cell staircase
+in the surface *and*, because `vTPos` then disagreed with the geometry, an
+alternating stretch/squash of every material field keyed to it — which is the
+quilted "cracked mountain" of #12. Fixed by converting the morphed world XZ back
+to the tile's object space and emitting THAT:
+`vec2 tObjXZ = ( tWorldXZ - modelMatrix[3].xz ) / tTileSize;`. Lesson: a morph
+that only moves the sample point is not a morph. The pop numbers below were
+measured against the broken version and understate it; after the correction
+morph-on vs morph-off is 0.0061 vs 0.0122 flips/pixel and 8.45 vs 14.36 max pop,
+i.e. the suppression only started working properly once the vertex actually moved.
+
+**Verified** (`probe28` A/B, speed-gated capture, 240 consecutive frames at
+110–160 km/h, governor resizes excluded): morph-off p50/p95/max = 1.86/5.69/8.48%
+of crop pixels changing per frame; morph-on 1.34/4.67/7.76 — and the pre-fix pop
+clusters (9–28%) are gone from the strips, with the ridge silhouette stable across
+tiles. `tools/probe29.mjs` (zero-parallax, terrain-only) confirms the hard swaps
+alone popped 2.9–22.3% with a floor of 0. `terrain.morphEnabled = false` restores
+the old behaviour for A/B.
+
+---
+
+## 12. OPEN — "the mountain looks cracked", on the mountainside and the terrain below it.
+
+**Symptom (user):** "see the mountain? it looks like cracked, both the mountain
+side and the terrain below it, it's very strange." Magnified, it is a network of
+thin dark creases dividing every steep face into elongated polygonal cells, with
+a stepped/dashed edge. The six-critic panels described the same thing unprompted
+across passes 09 and 10 as "quilted cliff textures", "reptile-scale cliffs",
+"denim-textured cliff walls" and "corduroy farmland".
+
+**RESOLVED — root cause was the geomorph from #11, one line of it.** The vertex
+shader emitted `position.xz` (unmorphed) while taking the height and `vTPos`
+from the morphed XZ, so odd vertices never slid onto their even neighbours.
+Every other cell was stretched and its neighbour squashed, in world-X and
+world-Z parity independently — two crossing period-2-cell modulations whose
+product is a diagonal diamond lattice, anchored to world axes, with a world
+period proportional to viewing distance (hence constant apparent size). Fixed in
+`terrainMaterial.ts` by placing the vertex at the morphed position. See #11.
+
+The long exclusion table below is kept because it is all still true and it cost
+a day: the artifact is invisible to every material, shadow, encoding, filtering
+and subsystem ablation, because it lives in the vertex stage.
+
+**How I got it wrong for so long.** `terrain.morphEnabled = false` was tested
+early and dismissed the geomorph — but with a spectral-peak metric built for a
+periodic lattice, which under-reads a stochastic-looking network, and later with
+a thin-dark-ridge metric whose crop was contaminated by vegetation and guardrail
+edges (it read 0.93 at station 120 and 0.007 at station 620, a 130x swing that
+terrain alone cannot explain). Two mis-specified metrics in a row pointed away
+from the real cause; the code read that found it was done by a fresh reviewer
+looking at the vertex shader with no metric at all. When a measurement keeps
+saying "no change", check that it can see the thing at all — the same lesson as
+SCORECARD's noise-hash entry, learned again the hard way.
+
+**Ruled out, each by measurement** (`tools/probe34`–`probe48`):
+
+| candidate | how it was excluded |
+|---|---|
+| the LOD geomorph shipped in #11 | `terrain.morphEnabled = false` — creases unchanged (probe34) |
+| the whole terrain **material** | all 6 layer tiles set to 10 km (flat), both detail octaves, triplanar, macro/meso/mid fields, strata tint, wash, height-proxy argmax and anti-tile warp all off *simultaneously* — creases unchanged (probe36, `flat-materialFullyFlat.png`) |
+| any other subsystem | hiding each top-level scene node in turn; only hiding **terrain** removes them (probe37) |
+| shadows / AO | `csmIntensity = 0`, the new `csmAmbientOcc = 0`, terrain removed from the caster set, and shadow bias ×8 — all null (probe39) |
+| the terrain **mesh grid** | crease cells measure 3–4× the tile quad size; wireframe overlay does not coincide (probe40) |
+| the 8-bit normal encoding | encoding error ≤ 2 LSB = 0.0146 in unit-normal xz ≈ 3/255 of shading — an order of magnitude too small (probe42) |
+| the far-field normal blend | `vTFarW` renders as 0 across the affected ground (probe41) |
+| Catmull-Rom ringing on the erosion upsample | a monotone (Fritsch–Carlson) upsample changed the slope-binned relief by <1% (probe46). The phase-vs-residual test that suggested it is **not valid** — interpolation curvature varies with sub-cell phase for *any* interpolant, overshoot or not |
+| 4-neighbour thermal-erosion stencil | isolated unit test: diag/axis slope ratio 0.984 (a cone, not a square pyramid) and no lattice locking; a distance-correct 8-neighbour version measured *worse* (probe43) |
+| `outcrop()` | amplitude zeroed and re-baked: slope-binned relief moved in the 4th decimal. Its `sel` gate, `smoothstep(0.52,0.80)` over fbm, opens only in rare patches |
+| `strata()` | amplitude zeroed and re-baked: 5.87 m → 5.82 m. Not the driver |
+
+**What it positively is.** The creases survive a ±4-texel (±7.8 m) derivative
+stencil taken from the *bicubic* height (probe47), so they are genuine geometry
+at ≥8 m scale, not texel noise the normal bake amplifies. Binning relief by
+slope, corridor excluded (probe48):
+
+```
+        slope      15–45 m band   60–120 m control
+        tan 0.14        0.61 m           1.69 m
+        tan 0.63        1.64 m           2.87 m
+        tan 1.33        5.87 m           5.22 m
+```
+
+The 15–45 m band grows about twice as fast with slope as the band above it, and
+on the steepest ground it carries *more* relief than the 60–120 m band. That
+inversion is the defect: steep-ground relief is concentrated in exactly the
+wavelength that reads as crazing rather than as landform. With both slope-gated
+carvers excluded, the remaining source is the erosion stack itself (thermal +
+hydraulic incision + deposition) running at `BASE = RES>>1`, whose 3.9 m cell
+puts its drainage/facet network at 4–12 cells = 15–45 m.
+
+**Where to start.** This is an amplitude/sharpness problem in the erosion stack
+on steep ground, not a bug with a switch. `probe48` gives the number to tune
+against (the 15–45 m vs 60–120 m ratio across the slope gate) and `probe38`
+gives the 1:1 view. Whatever is tried, verify with both — several plausible
+mechanisms here measured as innocent.

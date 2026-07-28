@@ -954,10 +954,14 @@ export const HUD_CSS = `
    rule 5) and overrides nothing but the button reset, the pointer target and a
    resting opacity, so it recedes until it is looked for.
 
-   TOP CENTRE is the only edge of the frame no cluster already owns: the four
-   corners are timing / classification / map / cluster and bottom-centre is the
-   drift group. */
-.hd-tc { position: absolute; top: 0; left: 50%; transform: translateX(-50%); display: flex; }
+   DOCKED IN THE TOP-RIGHT COLUMN, under the classification, as an ordinary
+   flex child of .hd-tr — NOT floated at top-centre. A permanent pill parked
+   alone in the middle of the frame's headroom read as debug UI in every hero
+   and vista composition of a ten-frame audit set; the corner cluster already
+   owns chrome, so the pill costs the composition nothing there. It follows the
+   column's cross-fade in minimal/hidden HUD modes (Esc / O still open the
+   panel from minimal mode). */
+.hd-tc { display: flex; }
 .hd-setbtn {
   -webkit-appearance: none; appearance: none;
   pointer-events: auto; cursor: pointer;
@@ -1119,10 +1123,9 @@ export const HUD_CSS = `
   .hd-pos { min-width: 0; }
   .hd-map { transform: scale(0.8); transform-origin: 0 100%; }
   .hd-cluster { transform: scale(0.84); transform-origin: 100% 100%; }
-  /* Top centre is only free in landscape: in portrait the timing card and the
-     position hero close the gap, so the pill drops to the right-hand column
-     just under the position panel (which is ~4.8u tall here, standings hidden). */
-  .hd-tc { top: calc(var(--u) * 7.6); left: auto; right: 0; transform: none; }
+  /* The pill already lives in the right-hand column as a flex child, so it
+     needs no portrait-specific repositioning: with the standings collapsed it
+     sits directly under the position hero. */
   /* NO drift-width override. The card's head + bar rows need 192 px of content
      at the portrait root unit (--u floors at 8 px), and the old 17u override gave
      them a 136 px box. The default 25u is 200 px, which still leaves 47 px of

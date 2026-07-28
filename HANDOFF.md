@@ -277,6 +277,13 @@ not close it. Expect "a genuinely good-looking browser racer", not parity.
   which is a tiled-texture signature value noise cannot produce.
 - **`castShadow` is not inherited through a `Group`** — 19 km of hedge and fence was
   being cast into every cascade for a whole lap.
+- **"Strange shadows" popping on the road and mountains while driving** were not
+  shadows: terrain quadtree LOD hard-swapped whole tiles (`dist < size * K`, no
+  morphing), re-shading entire mountainsides in one frame. Proven CSM-innocent by
+  masking (probe27) and by popping identically with `csmIntensity = 0` (probe28).
+  Fixed with a per-TILE geomorph riding each tile's matrix Y scale — see
+  USER_BUGS.md #11, including two rejected per-vertex designs that measured
+  *worse* than the pops and why.
 
 ---
 

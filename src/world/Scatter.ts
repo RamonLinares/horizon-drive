@@ -910,6 +910,16 @@ function addShell(
   rx: number, ry: number, rz: number,
   yaw: number,
   noise: number,
+  /**
+   * Weight of the second, high-frequency displacement octave as a fraction of
+   * `noise`. It exists to land BETWEEN the vertices of the dense LOD0 template
+   * (11×7); sampled by the 7×4 LOD1 template the same frequency-7 fbm is pure
+   * aliasing — near-random per-vertex offsets that crumple the hull into the
+   * "stepped voxel blob with visible cubic facets" the pass-09 review leads
+   * with on 07-dawn-vista. So the caller sets it per LOD: the fine octave is a
+   * contact-range detail and has no business on a 40-vertex mid-distance hull.
+   */
+  noise2: number,
   seed: number,
   qx: number, qy: number, qz: number,
   spherize: number,
@@ -930,7 +940,7 @@ function addShell(
     const disp = 1
       + (fbm(u + seed, vv, { octaves: 2, frequency: 3, seed: (seed * 977) | 0 }) - 0.5) * noise
       + (fbm(u * 2.7 + seed * 3.1, vv * 2.3, { octaves: 2, frequency: 7, seed: ((seed * 613) | 0) + 17 }) - 0.5)
-        * noise * 0.62;
+        * noise * noise2;
 
     let px = lx * rx * disp, py = ly * ry * disp, pz = lz * rz * disp;
     // Ellipsoid gradient is the true local normal once the sphere is squashed.
@@ -2595,9 +2605,13 @@ export class Scatter {
       // so they share the broadleaf program and differ only in values.
       // A conifer whorl is a smooth cone, so it is the surface in the file that
       // benefits most from the mottle — and needles are a finer feature than
-      // leaves, hence the 1.7× frequency.
-      coniferL0: canopyMat(-2, -1, L0, L0f, 'sc.conifer.l0', 1, 0.85, true, [0.12, 0.05, 0.20], 'conifer', TREE_WARP, 1.15, 1.7),
-      coniferL1: canopyMat(L0, L0f, L1, L1f, 'sc.conifer.l1', 1, 0.85, q.tier !== 'low', [0.12, 0.05, 0.20], 'conifer', TREE_WARP, 0.9, 0.8),
+      // leaves, hence the raised frequency. Pulled from 1.15/1.7 to 0.95/1.4:
+      // at full strength with the 0.55 normal perturbation the pattern read as
+      // a knitted-fabric weave on the near cones in 09-roadside-detail. The
+      // extra needle cards now carry the surface break-up, so the mottle can
+      // sit back to a shading suggestion instead of doing the whole job.
+      coniferL0: canopyMat(-2, -1, L0, L0f, 'sc.conifer.l0', 1, 0.85, true, [0.12, 0.05, 0.20], 'conifer', TREE_WARP, 0.95, 1.4),
+      coniferL1: canopyMat(L0, L0f, L1, L1f, 'sc.conifer.l1', 1, 0.85, q.tier !== 'low', [0.12, 0.05, 0.20], 'conifer', TREE_WARP, 0.8, 0.7),
       coniferCardL0: cardMat(-2, -1, L0, L0f, 'sc.conifercard.l0', 1.2, q.tier === 'ultra', 'conifer', TREE_WARP),
       billboard: this.make(
         new THREE.MeshStandardMaterial({
@@ -2618,6 +2632,27 @@ export class Scatter {
         false,
         'sc.billboard',
       ),
+      // Conifer billboards had no material of their own, so every distant pine
+      // drew from the BROADLEAF colour stocks — meaning one pine in ~8 on the
+      // horizon landed on the rust/autumn stock that scConiferVar exists to
+      // forbid, and flipped green→orange at the 205 m hand-off. Same family,
+      // same program, same fade; only the stock weights differ, and the batch
+      // per species already exists, so this costs zero extra draw calls.
+      billboardC: this.make(
+        new THREE.MeshStandardMaterial({
+          map: billboard.texture, alphaTest: 0.33, vertexColors: true,
+          roughness: 0.9, metalness: 0, side: THREE.DoubleSide, transparent: false,
+          // NO alphaToCoverage — see ALPHA_TO_COVERAGE_IS_NOT_A_NO_OP.
+        }),
+        {
+          family: 'card', fadeIn0: L1, fadeIn1: L1f, fadeOut0: L2, fadeOut1: L2f,
+          windMul: 0.45, translucency: 0.9, flattenUp: 0.3, flattenView: 0.22,
+          shrink: false, dry: [0.12, 0.05, 0.20], coniferVariant: true,
+          warp: TREE_WARP,
+        },
+        false,
+        'sc.billboard.conifer',
+      ),
       // Shrubs get a much gentler dryness response and their own colour stocks:
       // the old shared canopy vector drove every bush in a frame to the same tan.
       // A 1.2 m shrub is a fine-leaved mass, so it wants roughly 3× the mottle
@@ -2626,7 +2661,12 @@ export class Scatter {
         -2, -1, 100 * tierScale, 126 * tierScale, 'sc.bush', 2.4, 1.3,
         q.tier !== 'low', [0.24, 0.10, 0.32], 'broad', 0.10, 1.05, 3.4,
       ),
-      fern: cardMat(-2, -1, 66 * tierScale, 84 * tierScale, 'sc.fern', 3.1, false, 'none', 0),
+      // Fern fade pulled from 66–84 m to 52–66 m: this is the reclaim that
+      // pays for the new open-ground skirt shrubs. A 0.8 m fern at 70 m is
+      // ~18 px of alpha-tested stipple under a tree where it is usually
+      // occluded anyway; the cut removes ~38 % of visible fern instances
+      // ((66/84)² = 0.62) and their double-sided discard-heavy fill.
+      fern: cardMat(-2, -1, 52 * tierScale, 66 * tierScale, 'sc.fern', 3.1, false, 'none', 0),
       // Roadside stalks are the driest thing in the biome — they stand on graded
       // hardcore in full sun, so they keep a dryness bias.
       //
@@ -2998,7 +3038,15 @@ export class Scatter {
     // tree they must start high enough to sit *inside* the crown — the previous
     // range put half of them below the canopy, where they read as bare black
     // sticks hanging off an otherwise leafy tree.
-    const branches = lod === 0 ? (sp.form === 'dead' ? 9 : 5) : 0;
+    //
+    // CONIFERS GET NONE. The 0.66–0.98 height range that tucks a stub inside a
+    // broadleaf crown does the exact opposite on a conifer: trunkFrac is 1, so
+    // the stubs sprout where the cone has narrowed to under 1.5 m of radius and
+    // a 1.4–3.4 m bare bark tube pokes clean out of the silhouette. That is the
+    // pass-09 blocker verbatim — "smooth cones with 2-4 needle-spikes
+    // protruding from the tip". The whorl tiers and needle cards already do the
+    // branch-read on a conifer; the stubs only ever showed as defects.
+    const branches = lod === 0 ? (sp.form === 'dead' ? 9 : sp.form === 'conifer' ? 0 : 5) : 0;
     for (let b = 0; b < branches; b++) {
       const t = sp.form === 'dead'
         ? 0.42 + (b / Math.max(1, branches - 1)) * 0.55 + (rnd() - 0.5) * 0.06
@@ -3058,8 +3106,11 @@ export class Scatter {
         const rB = canopyR * Math.pow(1 - t, 0.72) * (0.92 + rnd() * 0.30) + 0.14;
         const rT = canopyR * Math.pow(1 - (t + 1 / nc), 0.72) * 0.9 + 0.08;
         addCone(
+          // LOD1 whorls go 5 → 6 segments: a pentagon cone at 80–205 m is a
+          // legible polygon against the sky. +8 verts per whorl on a 4-whorl
+          // mesh — covered many times over by the deleted branch stubs.
           folM, topX * t, y, topZ * t, rB, Math.max(0.07, rT), seg * 1.9,
-          seg * 0.42, lod === 0 ? 10 : 5, rnd() * TAU,
+          seg * 0.42, lod === 0 ? 10 : 6, rnd() * TAU,
           sp.leafRoot, sp.leafTip, folWind, index * 131 + i * 17 + 3,
         );
         coneR.push(topX * t, y, topZ * t, rB);
@@ -3082,20 +3133,29 @@ export class Scatter {
         // long in world space, which is the "coarse regular dash lattice at wildly
         // wrong scale, reads as printed dots rather than foliage" on the big
         // conifer in 04.
-        const nCards = lod === 0 ? 26 : 10;
+        // 26 → 36 at LOD0 (14 at LOD1): with the tip-spike branch stubs deleted
+        // (see the `branches` note — that removal pays for these several times
+        // over in triangles) the cards are the only thing breaking the cone,
+        // and 26 left whole stretches of rim bare, which is the "smooth cones"
+        // half of the pass-09 roadside blocker. Size mean rises 0.40 → 0.46 of
+        // the whorl radius — still well under the 0.52+ range the printed-dots
+        // note above warns about.
+        const nCards = lod === 0 ? 36 : 14;
         for (let i = 0; i < nCards; i++) {
           const c = (i % nc) * 4;
           const bx = coneR[c], by = coneR[c + 1], bz = coneR[c + 2], br = coneR[c + 3];
           const ca = rnd() * TAU;
           const dx = Math.cos(ca), dz = Math.sin(ca);
-          // Just outside the rim and a touch below it: sprigs hang off the
-          // underside of a branch tier, they do not sit on top of it.
+          // Just outside the rim, spread from a touch above it to well below:
+          // most sprigs hang off the underside of a branch tier, but a few
+          // riding the top edge are what stop the stacked-lampshade outline
+          // from reading as a ruled straight line between whorls.
           const px = bx + dx * br * (0.82 + rnd() * 0.26);
           const pz = bz + dz * br * (0.82 + rnd() * 0.26);
-          const py = by - br * (0.10 + rnd() * 0.22);
+          const py = by - br * (rnd() * 0.40 - 0.10);
           const uvc = atlasCell(2 + (i % 4) * atlasCells, atlasCells, 0.03);
           addCard(
-            cardM, px, py, pz, br * (lod === 0 ? 0.30 + rnd() * 0.20 : 0.58 + rnd() * 0.28),
+            cardM, px, py, pz, br * (lod === 0 ? 0.34 + rnd() * 0.24 : 0.58 + rnd() * 0.28),
             dz * 0.5 + (rnd() - 0.5) * 0.5, 0.55 + rnd() * 0.5, -dx * 0.5 + (rnd() - 0.5) * 0.5,
             rnd() * TAU,
             uvc.u0, uvc.v0, uvc.du, uvc.dv,
@@ -3120,12 +3180,20 @@ export class Scatter {
         const sx = topX + Math.cos(ga) * gr;
         const sz = topZ + Math.sin(ga) * gr;
         addShell(
+          // LOD1 drops both the overall displacement and (especially) the
+          // high-frequency octave — on the 40-vertex template that octave is
+          // aliasing, and aliasing is what "voxel blob" means (see the note on
+          // `noise2` in addShell). A rounder, calmer hull at 80–205 m is
+          // exactly the "rounded silhouettes" the review asked distance trees
+          // to have; LOD0 keeps its full contact-range lumpiness.
           folM, tpl, sx, gy, sz, rr, ry, rr,
-          rnd() * TAU, lod === 0 ? 0.46 : 0.42, i * 3.7 + index,
+          rnd() * TAU, lod === 0 ? 0.46 : 0.32, lod === 0 ? 0.62 : 0.18, i * 3.7 + index,
           // Less spherising than before: at 0.62 the individual lobes keep some
           // of their own shading, which is what turns one smooth blob back into
-          // "3–5 overlapping lobes".
-          topX, qy, topZ, 0.62,
+          // "3–5 overlapping lobes". LOD1 spherises harder: at 100 m the eye
+          // wants one soft mass, and per-lobe shading on a coarse hull is what
+          // produced the dark facet outlines flagged in 07-dawn-vista.
+          topX, qy, topZ, lod === 0 ? 0.62 : 0.78,
           sp.leafRoot, sp.leafTip, canopyLo, canopyHi, folWind,
         );
         shC.push(sx, gy, sz, rr, ry);
@@ -3160,7 +3228,12 @@ export class Scatter {
         // they fringe the hull instead of painting a pattern across the middle of
         // a face the opaque shell already covers. That was the other half of the
         // "printed" read, and it costs nothing.
-        const cards = lod === 0 ? 20 : 8;
+        // LOD1: 10 cards at just over half the old size. Eight cards at
+        // 0.58–0.88 of a shell radius were 1.5–2 m dark quads — at 100–200 m
+        // each one read as a flat cubic facet stuck on the hull, which is the
+        // other half of the 07-dawn-vista "voxel blob with dark facet
+        // outlines" finding. Net vertex cost: +2 cards × 4 verts, nothing.
+        const cards = lod === 0 ? 20 : 10;
         const cardTint = clamp(leafLum(sp.leafTip) / ATLAS_LEAF_LUM, 0.25, 1.2);
         for (let i = 0; i < cards; i++) {
           const sh = (i % nShell) * 5;
@@ -3187,7 +3260,7 @@ export class Scatter {
           // any viewpoint some cards face the camera.
           const rx = rnd() - 0.5, ry = rnd() - 0.5, rz = rnd() - 0.5;
           addCard(
-            cardM, px, py, pz, scr * (lod === 0 ? 0.24 + rnd() * 0.16 : 0.58 + rnd() * 0.30),
+            cardM, px, py, pz, scr * (lod === 0 ? 0.24 + rnd() * 0.16 : 0.34 + rnd() * 0.20),
             rx, ry, rz, rnd() * TAU,
             uvc.u0, uvc.v0, uvc.du, uvc.dv,
             dx, dy * 0.7 + 0.35, dz,
@@ -3413,7 +3486,9 @@ export class Scatter {
         M, tpl, Math.cos(a) * gr, gy, Math.sin(a) * gr,
         rr, rr * squash, rr,
         // Heavy displacement: a shrub has no smooth surface anywhere on it.
-        rnd() * TAU, variant === 2 ? 0.72 : 0.58, i * 2.1 + variant * 11,
+        // noise2 keeps the old 0.62 high-octave weight — shrubs are near-field
+        // and the fine crumple is the look.
+        rnd() * TAU, variant === 2 ? 0.72 : 0.58, 0.62, i * 2.1 + variant * 11,
         0, h * 0.6, 0, 0.7,
         root, tip, -0.1, h * 1.2, wind,
       );
@@ -3479,7 +3554,13 @@ export class Scatter {
     // billboards reach 1.9 km the middle distance is visible, and at the old
     // budget it read as an even sprinkle — the horizon needs roughly the square
     // of the radius in instances to hold the same apparent density.
-    this.placeTrees(treeB, Math.round(30000 * d), a);
+    //
+    // 30000 → 25500: placeTrees now spends ~20 % of its acceptances again on
+    // companion saplings and under-crown skirt shrubs (see the block at the end
+    // of its accept path), so the world total of tree instances comes out
+    // slightly BELOW the old 30000 while the perceived clustering goes up —
+    // clumps read denser than the same count evenly sprinkled.
+    this.placeTrees(treeB, bushB, Math.round(25500 * d), a);
     this.placeWindbreaks(treeB, a);
     this.placeRocks(rockB, Math.round(3600 * clamp(d, 0.4, 1.2)), a);
     this.placeUndergrowth(bushB, fernB, Math.round(9000 * d), Math.round(6000 * d), a);
@@ -3551,7 +3632,7 @@ export class Scatter {
       // set changes slowly and re-culling a few times a second with a dilated
       // test is indistinguishable from re-culling every frame.
       const bb = new Batch(src.count, true);
-      bb.add(g.billboard, a.billboard.mat, null, this.object, false, `${sp}.billboard`);
+      bb.add(g.billboard, (isConifer ? a.billboardC : a.billboard).mat, null, this.object, false, `${sp}.billboard`);
       this.batches.push(bb);
       this.far.push({ src, batch: bb, range: a.lod.L2f });
     }
@@ -3597,7 +3678,8 @@ export class Scatter {
         const cap = Math.min(src.count, Math.max(160, Math.ceil(src.count * 0.12)));
         const b = new Batch(cap, true);
         b.add(a.fernGeo.geo, a.fern.mat, null, this.object, false, 'fern');
-        this.register(b, src, 90, false);
+        // 74 m tile range, matched to the pulled-in 52–66 m fade above.
+        this.register(b, src, 74, false);
       }
     }
 
@@ -3659,7 +3741,7 @@ export class Scatter {
    * grid, gated by a much more selective mask, buys copses that genuinely close
    * over with real clearings between them.
    */
-  private placeTrees(out: SourceBuilder[], budget: number, a: BuiltAssets): void {
+  private placeTrees(out: SourceBuilder[], bushOut: SourceBuilder[], budget: number, a: BuiltAssets): void {
     const spacing = 7;
     const n = Math.ceil((this.extent * 2) / spacing);
     const w = new Float64Array(SPECIES.length);
@@ -3797,6 +3879,70 @@ export class Scatter {
           def.height * hScale * 0.55,
           Math.max(geo.radius * scale, def.height * hScale * 0.55) * 1.1,
         );
+
+        // ── companion sapling ──────────────────────────────────────────────
+        // "Trees sit directly on bare dirt with ... uniform spacing" (06/07):
+        // on the open plain the low-density tail of the copse mask can only
+        // produce an even sprinkle, because every acceptance is independent.
+        // Recruitment is not independent — seedlings establish beside a parent
+        // — so a fifth of accepted trees spawn a smaller same-species
+        // companion 3.5–8 m away. Paid for by the 30000 → 25500 budget cut in
+        // placeAll: the world total lands slightly below the old count.
+        if (def.form !== 'dead' && dwarf === 1 && ih(i, j, 33) < 0.20) {
+          const ca2 = ih(i, j, 34) * TAU;
+          const cd = 3.5 + ih(i, j, 35) * 4.5;
+          const px2 = x + Math.cos(ca2) * cd;
+          const pz2 = z + Math.sin(ca2) * cd;
+          if (
+            this.roadClear(px2, pz2) >= this.treeCorridor(this.rcIdx)
+            && this.groundOk(px2, pz2, 0.80, -0.5, 400)
+          ) {
+            const cj = 0.55 + ih(i, j, 36) * 0.30;
+            const cs = scale * cj;
+            const chs = hScale * cj;
+            _v.set(_surf.normal.x, 0, _surf.normal.z);
+            if (_v.lengthSq() < 1e-6) _v.set(1, 0, 0);
+            _v.normalize();
+            _q.setFromAxisAngle(_v2.set(-_v.z, 0, _v.x), -(0.03 + ih(i, j, 37) * 0.06));
+            _q2.setFromAxisAngle(UP, ih(i, j, 38) * TAU);
+            _q.multiply(_q2);
+            out[sp].push(
+              px2, _surf.height - 0.22 * cs, pz2, _q,
+              cs, chs, cs,
+              def.height * chs * 0.55,
+              Math.max(geo.radius * cs, def.height * chs * 0.55) * 1.1,
+            );
+          }
+        }
+
+        // ── under-crown skirt shrub ────────────────────────────────────────
+        // The other half of the "model-railroad diorama" finding: a bole
+        // meeting bare dirt on a clean line. Inside a closed stand the litter
+        // ring and neighbours hide it; on open ground (copse mask low) most
+        // trees now carry one low shrub at the crown edge so the trunk rises
+        // out of vegetation. Rendering cost rides the existing bush batches —
+        // no new draw calls, and only instances within the 130 m bush range
+        // ever reach the GPU.
+        if (def.form !== 'dead' && dwarf === 1 && this.copseMask(x, z) < 0.55 && ih(i, j, 55) < 0.60) {
+          const sa2 = ih(i, j, 56) * TAU;
+          const sd = Math.max(1.2, def.width * scale * (0.24 + ih(i, j, 57) * 0.26));
+          const sx2 = x + Math.cos(sa2) * sd;
+          const sz2 = z + Math.sin(sa2) * sd;
+          if (this.roadClear(sx2, sz2) >= 1.9 && this.groundOk(sx2, sz2, 0.66, -0.4, 190)) {
+            // Wide olive mound or dry gorse — the two open-ground silhouettes.
+            const bv = ih(i, j, 58) < 0.5 ? 2 : 1;
+            const bs = 0.45 + ih(i, j, 59) * 0.50;
+            const bsy = bs * (0.70 + ih(i, j, 57) * 0.45);
+            _v.copy(_surf.normal).lerp(UP, 0.35).normalize();
+            _q.setFromUnitVectors(UP, _v);
+            _q2.setFromAxisAngle(UP, ih(i, j, 60) * TAU);
+            _q.multiply(_q2);
+            bushOut[bv].push(
+              sx2, _surf.height - 0.1, sz2, _q, bs, bsy, bs,
+              a.bushes[bv].height * bsy * 0.5, a.bushes[bv].radius * bs * 1.35,
+            );
+          }
+        }
       }
     }
   }
@@ -4698,6 +4844,7 @@ interface BuiltAssets {
   coniferCardL0: MatPair;
   coniferCardL1: MatPair;
   billboard: MatPair;
+  billboardC: MatPair;
   bush: MatPair;
   fern: MatPair;
   weed: MatPair;

@@ -8,9 +8,10 @@
  *   TemporalAAPass      [high+]      jittered TAA, Catmull-Rom history, nbhd clip
  *   EffectPass(DoF)     [dof]        far-field only, close subjects only —
  *                                    built on first cinematic frame, not at boot
- *   EffectPass(MotionBlur) [mb]      first-order camera-velocity blur, 180° shutter
- *   EffectPass(CA, ContactOcclusion, Bloom, LensDirt+AnamorphicGlare,
- *              Vignette, FilmicToneMapping)
+ *   EffectPass(MotionBlur) [mb]      first-order camera-velocity blur, 180° shutter,
+ *                                    hero-car mask holds the player car sharp
+ *   EffectPass(CA, ContactOcclusion, Bloom, LensDirt+AnamorphicGlare+RainDroplets,
+ *              Vignette, FilmicToneMapping+NightFloor)
  *   EffectPass(SMAA, FilmGrain+Dither)   → screen (sRGB encode happens here)
  *
  * The two occlusion terms are deliberately split by *kind* as well as by range.
@@ -119,15 +120,29 @@ import { PREFERRED_TONE_MAPPING } from './Renderer';
  * Ninety-two percent of the emissive energy never entered the bloom buffer.
  * Both ends of the knee have to move with the stop or the gate is meaningless.
  */
-const BLOOM_THRESHOLD = 0.62;
+const BLOOM_THRESHOLD = 0.78;
 const BLOOM_SMOOTHING = 0.3;
-const BLOOM_INTENSITY = 0.62;
+const BLOOM_INTENSITY = 0.45;
 /**
  * Extra bloom at night. Night racing photography *is* emissive glare — a lens
  * flares the same way at any hour, but at night there is nothing else in the
  * frame competing with it, so the halo has to be allowed to read.
+ *
+ * ── why the DAY end came down (threshold 0.62 → 0.78, intensity 0.62 → 0.45) ──
+ * Pass 09, third pass running: every lighting critic measures the daytime
+ * cast-shadow term as near-invisible while probe27 shows the CSM sampler is
+ * live. Part of that delta is veiling glare from this effect: an 8-level ADD
+ * bloom whose gate opened at ~195/255 display-referred was collecting sky and
+ * sunlit tarmac over much of a clear frame, and its deepest mips spread that
+ * energy across the whole image — a flat additive haze that lands exactly in
+ * the shadows, lifting them toward the lit tarmac and eating the few RGB codes
+ * of shadow contrast the sun term produces. 0.78 opens the gate at ~204/255
+ * (speculars, sun disc, lit road paint — not diffuse tarmac), and 0.45 takes a
+ * third out of the veil that remains. The night product is preserved exactly:
+ * 0.45 × 2.05 = 0.92 ≈ the shipped 0.62 × 1.5, and both ends of the knee still
+ * scale with exposure, so night emissive halos do not move.
  */
-const BLOOM_NIGHT_GAIN = 1.5;
+const BLOOM_NIGHT_GAIN = 2.05;
 /** Horizontal (anamorphic) glare streak drawn from the bloom buffer. */
 const GLARE_STREAK = 0.4;
 
@@ -137,8 +152,17 @@ const GLARE_STREAK = 0.4;
  * rendering fault, not a lens characteristic.
  */
 const CA_BASE = 0.00026;
-/** Nothing at all inside this fraction of the frame radius. */
-const CA_CENTRE_CLEAR = 0.32;
+/**
+ * Nothing at all inside this fraction of the frame radius.
+ *
+ * 0.32 → 0.50: at 0.32 the fringe began just inside the region the hero car's
+ * rear deck and wing occupy in chase cam (d ≈ 0.37–0.5), and a ±0.5 px R/B
+ * misregistration on a dark-trim-against-bright-road edge reads as isolated
+ * magenta/green pixel speckle rather than as a lens — the pass-09 "purple
+ * speckle along the rear deck and wing junction" finding. Real lenses fringe at
+ * the field edges; the car must never sit inside the fringing zone.
+ */
+const CA_CENTRE_CLEAR = 0.5;
 
 /**
  * Vignette darkness and offset, both fed to postprocessing's DEFAULT technique:
@@ -160,12 +184,19 @@ const VIGNETTE_DARKNESS = 0.2;
 const VIGNETTE_OFFSET = 0.4;
 
 /**
- * Film grain amplitude in *display* (post-OETF) units, i.e. 0.010 ≈ ±1.3/255 at
+ * Film grain amplitude in *display* (post-OETF) units, i.e. 0.006 ≈ ±0.8/255 at
  * the midtone peak. The previous value was authored in scene-linear units and
  * applied at full strength wherever luminance was low, which put ±4-8/255 of
  * boiling speckle over every shadow in the game. See FILM_GRAIN_FRAG.
+ *
+ * 0.010 → 0.006, pass 09: the materials critic measured "a uniform
+ * high-frequency luminance dither on every surface" at 2× zoom and read it as
+ * the *material* signature — when every surface carries the same ±1.3-code
+ * noise, albedo and normal detail stop being what the eye locks onto. The
+ * banding kill does not depend on this term: the separate ±½ LSB blue-noise
+ * dither below (grain.y) is unchanged.
  */
-const FILM_GRAIN = 0.01;
+const FILM_GRAIN = 0.006;
 
 /** Lens-dirt is a whisper: it exists to sell the lens, not to be seen. */
 const LENS_DIRT_INTENSITY = 0.09;
@@ -200,12 +231,36 @@ const LENS_DIRT_INTENSITY = 0.09;
 // Verified numerically before shipping (neutral ramp, exposure 1, display codes):
 //   EV      −4    −3    −2    −1     0    +1    +2  +2.5    +3  +3.5    +4
 //   old      9    28    52    82   118   154   184   199   208   219   228
-//   new      8    25    49    80   119   161   201   220   235   247   255
+//   +1.5     8    25    49    80   119   161   201   220   235   247   255
+//   +0.95    6    23    46    78   119   164   205   224   242   255   255
 // Middle grey is held at 119 (the noon frame's measured p50 is 115, so the
 // median of the image does not move); everything above +1 EV gains 7–27 codes
 // and the top of the range now genuinely clips.
+//
+// ── why the ceiling came down AGAIN, +1.5 → +0.95 (pass 09) ─────────────────
+// The +1.5 ceiling (2.83 linear, +3.98 EV over grey) was placed from the
+// argument above — but the scene's real maxima never rose to meet it. Measured
+// over the pass-09 captures (HUD excluded): max channel 246 in the noon frame,
+// 252 at golden hour, and the brightest scene radiance still ≈1.8 linear
+// (+3.32 EV), which this curve lands at exactly 241. Three passes running, the
+// presentation critic has measured "no scene pixel reaches white; every 255
+// belongs to HUD text". A white point nothing ever reaches is not a shoulder,
+// it is a cap. 2^0.95 = 1.93 linear (+3.42 EV over grey) sits just above the
+// measured scene maximum: the noon max now lands at 252 and anything the bloom
+// pass lifts over it (sun glints, the sun disc, retroreflectors) genuinely
+// clips to 255 through the shoulder's zero-slope landing.
+//
+// The trade, stated honestly: pixels between 1.93 and 2.83 linear used to keep
+// a 244–255 gradient and now clip flat. In clear weather nothing lives there
+// (that is the whole point); in fog/white-out frames it widens the flat-white
+// band by ~0.55 EV. The fog white-out is a scene-radiance defect (ground fog
+// carries full sky brightness — sky-lighting's finding), and holding every
+// clear frame 14 codes short of white to soften it was the wrong side of the
+// trade. The toe steepens fractionally (−4 EV: 8 → 6), which is the direction
+// the flat-shadow findings want in daylight; night legibility is handled by
+// the explicit NIGHT_TOE_LIFT below, not by the latitude.
 const TONE_MIN_EV = -10.5;
-const TONE_MAX_EV = 1.5;
+const TONE_MAX_EV = 0.95;
 /** Scene-linear middle grey, and where it should land on the display. */
 const TONE_PIVOT_LIN = 0.18;
 const TONE_PIVOT_OUT = 0.465;
@@ -231,6 +286,21 @@ const TONE_SATURATION = 1.1;
 const TONE_HL_DESAT = 0.42;
 /** Where the desaturation starts, as a fraction of the way from pivot to white. */
 const TONE_HL_START = 0.3;
+/**
+ * Display-referred black pedestal at night, faded in with `1 − daylight`.
+ *
+ * Pass-09 blocker: the night frame's median pixel is 2/255 and 61 % of the
+ * frame sits below 5/255 (measured) — the scene outside the beam is crushed to
+ * unreadable black. The proper fixes (a headlight cone that actually lights
+ * the driving line, a moon/sky ambient term) belong to the vehicle and
+ * sky-lighting owners; what the tone curve owes the frame is a floor: real
+ * night footage never hits 0 because atmosphere, sensor pedestal and lens
+ * flare keep a faint veil over everything. Applied in display space as
+ * out = lift + out·(1 − lift), so 0.02 puts the deepest black at ~5/255 and
+ * lifts the measured median from 2 to ~7 while moving nothing above the toe.
+ * Exactly 0 in daylight by construction (scaled by the night fraction).
+ */
+const NIGHT_TOE_LIFT = 0.02;
 
 /**
  * Speed window that drives every motion-dependent uniform, in m/s.
@@ -273,9 +343,20 @@ const SHUTTER_GAIN = 0.5;
  *    200 km/h  →  19 px vertical / 34 px horizontal
  * near-zero, subtle, unmistakably directional — and radial about the focus of
  * expansion, because the term that dominates is the ndc·dz parallax.
+ *
+ * ── pass 09: the ceiling halves, 0.022 → 0.012 ──────────────────────────────
+ * Three critics measured the same thing from different lenses: at 176–188 km/h
+ * the cutting walls "liquefy" into wiper-mark streaks, and the strength should
+ * "roughly halve". At the old ceiling the cap saturated across the whole lower
+ * frame and both walls from ~120 km/h up (the analytic streak at the wall
+ * exceeds the cap well before that), so the visible artefact WAS the cap.
+ * 0.012 UV is 23 px at 1920 — still unmistakably directional, still
+ * speed-ramped from 6.7 px at the LO end, but the world stays legible while it
+ * streaks. The car itself is no longer part of this trade at all — see the
+ * hero mask below.
  */
 const MB_BLUR_UV_LO = 0.0035;
-const MB_BLUR_UV_HI = 0.022;
+const MB_BLUR_UV_HI = 0.012;
 
 /**
  * Extra gain on the *radial* (forward-parallax) half of the velocity at speed.
@@ -302,7 +383,36 @@ const MB_RADIAL_HI = 69;
  * streak that is the part that actually reads as speed. Clamping it keeps
  * mid-corner sweep without dissolving the road texture.
  */
-const MB_ROT_FRACTION = 0.28;
+const MB_ROT_FRACTION = 0.22;
+
+/**
+ * The hero-car mask: half-extents (metres) of the ellipse projected around the
+ * player car, the depth tolerance either side of the car's own depth, and how
+ * much of the blur is removed inside it.
+ *
+ * ── the pass-09 blocker this exists for ─────────────────────────────────────
+ * "The player car is smeared into an orange-red mush while the guardrail posts
+ * stay crisp." The analytic reconstruction assumes every pixel is static
+ * world; the one object that assumption is always wrong for is the car, which
+ * travels *with* the camera and must be tack sharp. The old defences did not
+ * actually cover it: the near-depth fade ends at 5 m and a chase camera holds
+ * the car at 5.5–8 m, and the optical-centre hold protects r < 0.17 NDC while
+ * the car's body spans r ≈ 0.1–0.85 (it sits in the lower half of the frame,
+ * not at the vanishing point). So the car sat in exactly the released band.
+ *
+ * The fix is the one every racer without a velocity buffer ships: project the
+ * car's bounding volume each frame and hold that region of the frame still.
+ * The ellipse is paired with a *depth band* around the car's own view depth so
+ * the cliff wall or a rival visible past the car's silhouette keeps its full
+ * streak — only pixels that are both inside the ellipse and near the car's
+ * depth are held. The road immediately beside the car shares its depth and
+ * loses some streak inside the ellipse; that is the correct price, and the
+ * smoothstep falloff turns it into a focus gradient rather than a stencil.
+ */
+const MB_HERO_RX = 2.7;
+const MB_HERO_RY = 1.7;
+const MB_HERO_DEPTH_TOL = 3.0;
+const MB_HERO_KEEP = 0.94;
 
 /**
  * Depth tolerance for per-tap rejection, metres: `MB_DEPTH_TOL.x` absolute plus
@@ -515,6 +625,9 @@ const CAO_ROT = 0.2;
 
 const _camDelta = new THREE.Vector3();
 const _prevPos = new THREE.Vector3();
+/** Hero-car position in view space, for the motion-blur mask. */
+const _heroView = new THREE.Vector3();
+const _camInv = new THREE.Matrix4();
 const _prevQuatInv = new THREE.Quaternion();
 const _relQuat = new THREE.Quaternion();
 const _quatInv = new THREE.Quaternion();
@@ -551,6 +664,8 @@ uniform vec4 tuning;      // (strength, maxBlurUv, maxRotUv, radialGain)
 uniform vec3 nearFade;
 uniform vec3 centre;      // (keepAtCentre, rampR0, rampR1)
 uniform vec2 depthTol;    // (absolute metres, fraction of centre depth)
+uniform vec4 heroNdc;     // (centre x, centre y, 1/radius x, 1/radius y) in NDC
+uniform vec2 heroDepth;   // (car view depth m, 1/depth tolerance); y <= 0 disables
 uniform sampler2D noiseTex;
 uniform vec2 noiseScale;
 uniform vec2 noiseOffset;
@@ -609,6 +724,19 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, const in float depth,
   // subject lives there and it is the one region where the static-world
   // assumption is guaranteed wrong.
   vel *= mix(centre.x, 1.0, smoothstep(centre.y, centre.z, r));
+
+  // Hold the HERO CAR itself. The car travels with the camera, so its true
+  // screen velocity is ~zero while the static-world reconstruction above says
+  // it moves as fast as the road under it. The CPU projects the car's bounding
+  // volume every frame; only pixels inside that ellipse AND within a few
+  // metres of the car's own view depth are held, so a wall or rival visible
+  // past the silhouette keeps its full streak.
+  if (heroDepth.y > 0.0) {
+    vec2 he = (ndc - heroNdc.xy) * heroNdc.zw;
+    float hold = (1.0 - smoothstep(0.8, 1.3, length(he)))
+               * (1.0 - smoothstep(0.55, 1.0, abs(w - heroDepth.x) * heroDepth.y));
+    vel *= 1.0 - ${MB_HERO_KEEP.toFixed(2)} * hold;
+  }
 
   float len = length(vel);
   if (len < 1.0e-5) { outputColor = inputColor; return; }
@@ -672,6 +800,8 @@ class CameraMotionBlurEffect extends Effect {
   private readonly uFocal: THREE.Uniform<THREE.Vector2>;
   private readonly uRotShift: THREE.Uniform<THREE.Vector2>;
   private readonly uTuning: THREE.Uniform<THREE.Vector4>;
+  private readonly uHeroNdc: THREE.Uniform<THREE.Vector4>;
+  private readonly uHeroDepth: THREE.Uniform<THREE.Vector2>;
   private readonly uNoiseScale: THREE.Uniform<THREE.Vector2>;
   private readonly uNoiseOffset: THREE.Uniform<THREE.Vector2>;
   private readonly noisePx: number;
@@ -708,6 +838,9 @@ class CameraMotionBlurEffect extends Effect {
           new THREE.Uniform(new THREE.Vector3(MB_CENTRE_KEEP, MB_CENTRE_R0, MB_CENTRE_R1)),
         ],
         ['depthTol', new THREE.Uniform(new THREE.Vector2(MB_DEPTH_TOL_ABS, MB_DEPTH_TOL_REL))],
+        // y = 0 keeps the hero mask off until the CPU projects a valid car.
+        ['heroNdc', new THREE.Uniform(new THREE.Vector4(0, 0, 1, 1))],
+        ['heroDepth', new THREE.Uniform(new THREE.Vector2(0, 0))],
         ['noiseTex', new THREE.Uniform(noise)],
         ['noiseScale', new THREE.Uniform(new THREE.Vector2(1 / noisePx, 1 / noisePx))],
         ['noiseOffset', new THREE.Uniform(new THREE.Vector2())],
@@ -719,8 +852,24 @@ class CameraMotionBlurEffect extends Effect {
     this.uFocal = this.uniforms.get('focal') as THREE.Uniform<THREE.Vector2>;
     this.uRotShift = this.uniforms.get('rotShift') as THREE.Uniform<THREE.Vector2>;
     this.uTuning = this.uniforms.get('tuning') as THREE.Uniform<THREE.Vector4>;
+    this.uHeroNdc = this.uniforms.get('heroNdc') as THREE.Uniform<THREE.Vector4>;
+    this.uHeroDepth = this.uniforms.get('heroDepth') as THREE.Uniform<THREE.Vector2>;
     this.uNoiseScale = this.uniforms.get('noiseScale') as THREE.Uniform<THREE.Vector2>;
     this.uNoiseOffset = this.uniforms.get('noiseOffset') as THREE.Uniform<THREE.Vector2>;
+  }
+
+  /**
+   * Project-side half of the hero mask: NDC centre, reciprocal NDC radii, view
+   * depth and reciprocal depth tolerance of the player car this frame.
+   */
+  setHero(cx: number, cy: number, invRx: number, invRy: number, w: number, invTol: number): void {
+    this.uHeroNdc.value.set(cx, cy, invRx, invRy);
+    this.uHeroDepth.value.set(w, invTol);
+  }
+
+  /** No valid car this frame (cockpit cam, car behind camera, no physics). */
+  setHeroOff(): void {
+    this.uHeroDepth.value.y = 0;
   }
 
   /**
@@ -949,6 +1098,7 @@ const LENS_DIRT_FRAG = /* glsl */ `
 uniform sampler2D dirtTex;
 uniform vec3 dirt;
 uniform vec2 expo;
+uniform vec2 rainT;    // (droplet intensity 0..1, seconds)
 #ifdef BLOOM_GATE
 uniform sampler2D bloomTex;
 uniform vec2 streak;   // (intensity, uv step per tap)
@@ -986,31 +1136,67 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
   vec3 glare = max(inputColor.rgb - vec3(expo.y), vec3(0.0));
 #endif
 
-  if (dirt.x <= 0.0) { outputColor = vec4(col, inputColor.a); return; }
+  if (dirt.x > 0.0) {
+    float energy = dot(glare, vec3(0.2126, 0.7152, 0.0722)) * expo.x;
 
-  float energy = dot(glare, vec3(0.2126, 0.7152, 0.0722)) * expo.x;
-
-  // Exposure-relative gate: "brighter than the display can show" only means the
-  // same thing at noon and at midnight if it is measured after exposure.
-  float over = smoothstep(dirt.y, dirt.z, energy);
-  if (over <= 0.0) { outputColor = vec4(col, inputColor.a); return; }
-
-  float d = texture2D(dirtTex, uv).a;
-  // Still pre-tone-map, so divide the additive term by exposure to keep the
-  // smear's on-screen brightness independent of the current stop.
-  //
-  // The additive term is also weighted by the glare *at this pixel*, not just
-  // gated on the frame's peak glare. A screen-fixed overlay that switches on
-  // whenever anything in frame is bright is what put an unmotivated soft grey
-  // disc low-centre in the pass-03 night capture, tens of degrees away from any
-  // light source: the tail lamps opened the gate, and the dirt texture happened
-  // to have a blob there. A real dirty filter only scatters light that actually
-  // lands on that part of the element, so the local glare has to modulate it.
-  // The 0.35 floor keeps the wide veil that sells a coated filter.
-  float local = smoothstep(0.0, 0.9, dot(glare, vec3(0.2126, 0.7152, 0.0722)) * expo.x);
-  vec3 add = vec3(1.0, 0.965, 0.915) *
+    // Exposure-relative gate: "brighter than the display can show" only means
+    // the same thing at noon and at midnight if it is measured after exposure.
+    float over = smoothstep(dirt.y, dirt.z, energy);
+    if (over > 0.0) {
+      float d = texture2D(dirtTex, uv).a;
+      // Still pre-tone-map, so divide the additive term by exposure to keep the
+      // smear's on-screen brightness independent of the current stop.
+      //
+      // The additive term is also weighted by the glare *at this pixel*, not
+      // just gated on the frame's peak glare. A screen-fixed overlay that
+      // switches on whenever anything in frame is bright is what put an
+      // unmotivated soft grey disc low-centre in the pass-03 night capture,
+      // tens of degrees away from any light source: the tail lamps opened the
+      // gate, and the dirt texture happened to have a blob there. A real dirty
+      // filter only scatters light that actually lands on that part of the
+      // element, so the local glare has to modulate it. The 0.35 floor keeps
+      // the wide veil that sells a coated filter.
+      float local = smoothstep(0.0, 0.9, energy);
+      col += vec3(1.0, 0.965, 0.915) *
              (d * over * (0.35 + 0.65 * local) * dirt.x * expo.y);
-  outputColor = vec4(col + add, inputColor.a);
+    }
+  }
+
+  // ── rain on the lens ────────────────────────────────────────────────────
+  // Pass-09 fx finding: the rain reads as a screen overlay because the camera
+  // itself stays bone dry. These are droplets ON the lens: two scales of
+  // hashed cells, each active cell carrying one blob that darkens toward its
+  // rim (a water lens bends the scene away) and lifts its core by the local
+  // glare (whatever bright thing the frame holds is what a real droplet
+  // refracts). No second convolution tap, so this may live in the grade pass;
+  // a dry frame pays one uniform compare. The world-side depth-layered rain
+  // and wheel spray belong to the weather/FX owners.
+  if (rainT.x > 0.0) {
+    vec2 asp = vec2(resolution.x / max(resolution.y, 1.0), 1.0);
+    for (int i = 0; i < 2; ++i) {
+      float cells = (i == 0) ? 9.0 : 16.0;
+      vec2 g = uv * asp * cells + vec2(37.7, 17.3) * float(i);
+      vec2 cell = floor(g);
+      vec2 f = g - cell;
+      vec3 h = fract(sin(vec3(dot(cell, vec2(127.1, 311.7)),
+                              dot(cell, vec2(269.5, 183.3)),
+                              dot(cell, vec2(419.2, 371.9)))) * 43758.5453);
+      // Up to a third of cells carry a droplet; drops crawl down very slowly,
+      // faster for the heavy (large-cell) layer.
+      float act = step(1.0 - 0.33 * min(rainT.x, 1.0), h.z);
+      vec2 c = vec2(0.3 + 0.4 * h.x,
+                    fract(0.3 + 0.4 * h.y - rainT.y * (0.012 + 0.03 * h.x)));
+      float rad = 0.10 + 0.10 * h.y;
+      vec2 q = (f - c) / rad;
+      q.y *= 0.8;
+      float dd = length(q);
+      float m = act * (1.0 - smoothstep(0.7, 1.0, dd)) * min(rainT.x, 1.0);
+      float core = 1.0 - smoothstep(0.0, 0.65, dd);
+      col = mix(col, col * (0.6 + 0.34 * dd) + glare * (0.8 * core), m * 0.85);
+    }
+  }
+
+  outputColor = vec4(col, inputColor.a);
 }
 `;
 
@@ -1026,6 +1212,7 @@ class LensDirtEffect extends Effect {
   private readonly uParams: THREE.Uniform<THREE.Vector3>;
   private readonly uExposure: THREE.Uniform<THREE.Vector2>;
   private readonly uStreak: THREE.Uniform<THREE.Vector2> | null;
+  private readonly uRain: THREE.Uniform<THREE.Vector2>;
 
   constructor(bloomTexture: THREE.Texture | null, intensity = LENS_DIRT_INTENSITY) {
     const uniforms = new Map<string, THREE.Uniform>([
@@ -1034,6 +1221,8 @@ class LensDirtEffect extends Effect {
       ['dirt', new THREE.Uniform(new THREE.Vector3(intensity, 0.12, 1.1))],
       // (exposure, 1/exposure)
       ['expo', new THREE.Uniform(new THREE.Vector2(1, 1))],
+      // (droplet intensity, seconds) — see the rain block in the shader
+      ['rainT', new THREE.Uniform(new THREE.Vector2(0, 0))],
     ]);
     const defines = new Map<string, string>();
     if (bloomTexture !== null) {
@@ -1052,6 +1241,12 @@ class LensDirtEffect extends Effect {
     this.uParams = this.uniforms.get('dirt') as THREE.Uniform<THREE.Vector3>;
     this.uExposure = this.uniforms.get('expo') as THREE.Uniform<THREE.Vector2>;
     this.uStreak = (this.uniforms.get('streak') as THREE.Uniform<THREE.Vector2>) ?? null;
+    this.uRain = this.uniforms.get('rainT') as THREE.Uniform<THREE.Vector2>;
+  }
+
+  /** Lens droplet coverage (0 = dry lens, shader block skipped) and clock. */
+  setRain(intensity: number, seconds: number): void {
+    this.uRain.value.set(intensity, seconds);
   }
 
   setIntensity(v: number): void {
@@ -1183,6 +1378,7 @@ uniform float expo;
 uniform vec4 tone;   // (minEv, 1/(maxEv-minEv), toePower, shoulderPower)
 uniform vec3 pivot;  // (pivotT, pivotY, saturation)
 uniform vec2 hl;     // (highlight desaturation, start fraction pivot->white)
+uniform float nightLift;  // display-referred black pedestal, 0 in daylight
 
 void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
   // AgX's working space: Rec.2020 primaries through the inset matrix. This is
@@ -1255,7 +1451,14 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
   c = mix(c, vec3(grey) * warm, hlT);
 
   c = HD_AGX_OUT * c;
-  c = pow(max(c, vec3(0.0)), vec3(2.2));            // display -> linear
+  // Night floor: a display-referred pedestal, applied where the value is still
+  // display-encoded so "0.02" means two percent of the display range and not
+  // two percent of linear radiance. lift + c·(1−lift) maps black to the
+  // pedestal and leaves white exactly at white; the uniform is 0 in daylight,
+  // so a clear noon frame is bit-identical with or without this line.
+  c = max(c, vec3(0.0));
+  c = nightLift + c * (1.0 - nightLift);
+  c = pow(c, vec3(2.2));                            // display -> linear
   outputColor = vec4(clamp(HD_2020_TO_SRGB * c, 0.0, 1.0), inputColor.a);
 }
 `;
@@ -1295,6 +1498,7 @@ function toneCurveParams(): {
  */
 class FilmicToneMappingEffect extends Effect {
   private readonly uExposure: THREE.Uniform<number>;
+  private readonly uNightLift: THREE.Uniform<number>;
 
   constructor() {
     const p = toneCurveParams();
@@ -1305,13 +1509,20 @@ class FilmicToneMappingEffect extends Effect {
         ['tone', new THREE.Uniform(new THREE.Vector4(p.minEv, p.invRange, p.toe, p.shoulder))],
         ['pivot', new THREE.Uniform(new THREE.Vector3(p.pivotT, TONE_PIVOT_OUT, TONE_SATURATION))],
         ['hl', new THREE.Uniform(new THREE.Vector2(TONE_HL_DESAT, TONE_HL_START))],
+        ['nightLift', new THREE.Uniform(0)],
       ]),
     });
     this.uExposure = this.uniforms.get('expo') as THREE.Uniform<number>;
+    this.uNightLift = this.uniforms.get('nightLift') as THREE.Uniform<number>;
   }
 
   setExposure(e: number): void {
     this.uExposure.value = e;
+  }
+
+  /** Display-referred black pedestal — see NIGHT_TOE_LIFT. */
+  setNightLift(v: number): void {
+    this.uNightLift.value = v;
   }
 }
 
@@ -1477,7 +1688,15 @@ void main() {
   // The clamp is not cosmetic: it both suppresses ringing at hard edges and
   // guarantees the blended result stays inside the range of colours the
   // forward tone map actually produced, which is what keeps hdUnTm invertible.
-  curT = clamp(curT + (curT - mean) * blend.z, nmin, nmax);
+  //
+  // LUMA-ONLY on purpose. A per-channel unsharp pushes single channels toward
+  // their own neighbourhood extremes at high-contrast edges, and combined with
+  // the per-channel history clip below it manufactures isolated magenta/green
+  // pixels along dark trim against bright ground — the pass-09 "purple pixel
+  // speckle on the rear deck" finding. Sharpening the luminance and letting
+  // chroma ride keeps acutance without inventing colours.
+  float sharpL = dot(curT - mean, vec3(0.2126, 0.7152, 0.0722)) * blend.z;
+  curT = clamp(curT + vec3(sharpL), nmin, nmax);
 
   // Screen-space distance travelled, in pixels. Reprojection is only valid for
   // the static world, so the further a pixel moved the likelier it is that its
@@ -2094,7 +2313,11 @@ export class PostFX implements IPostFX {
       }
 
       // ── Tone mapping ────────────────────────────────────────────────────────
-      if (this.toneMapping !== null) this.toneMapping.setExposure(exposure);
+      if (this.toneMapping !== null) {
+        this.toneMapping.setExposure(exposure);
+        // Night floor — display-referred pedestal, exactly 0 in daylight.
+        this.toneMapping.setNightLift(NIGHT_TOE_LIFT * night);
+      }
 
       // ── Chromatic aberration ────────────────────────────────────────────────
       if (this.ca !== null) {
@@ -2127,6 +2350,11 @@ export class PostFX implements IPostFX {
         // of sky and a horizontal smear of it would just be a haze; after dark
         // it holds nothing but lamps, which is precisely what should flare.
         this.lensDirt.setStreak(GLARE_STREAK * night * night);
+        // Rain droplets on the lens, exterior cameras only — the cockpit camera
+        // sits behind the windscreen, whose rain response belongs to the car.
+        const rigMode = ctx.cameraRig ? ctx.cameraRig.mode : CameraMode.Chase;
+        const rain = ctx.env ? ctx.env.state.rain : 0;
+        this.lensDirt.setRain(rigMode === CameraMode.Cockpit ? 0 : rain, ctx.time);
       }
 
       this.updateDepthOfField(ctx, speed);
@@ -2331,20 +2559,60 @@ export class PostFX implements IPostFX {
     // against the wrong image. 0.7 keeps the effect broadly framerate-stable
     // while making a slow frame cost a third of the blur rather than half of it.
     const dtScale = clamp(REF_DT / Math.max(dt, 1e-4), 0.7, 1.7);
-    const strength = SHUTTER_GAIN * speedT * dtScale;
+
+    // The ramp is the LESSER of car speed and the camera's own translation
+    // speed. The car term keeps the original tuning in every driving camera
+    // (a chase/hood/bumper rig translates at car speed); the camera term is
+    // what makes a *static or slowly dollying* cinematic camera render sharp —
+    // the pass-09 dawn-vista finding measured motion-blur-like smear on the
+    // road from a camera that was not translating, and a shutter that is not
+    // moving cannot blur. Rotation-only pans also land at zero, which is what
+    // the critics asked of the vista frames.
+    const camT = smoothstep(SPEED_LO, SPEED_HI, moved / Math.max(dt, 1e-4));
+    const motionT = Math.min(speedT, camT);
+    const strength = SHUTTER_GAIN * motionT * dtScale;
 
     // The cap carries the speed ramp — see MB_BLUR_UV_LO/HI for why a fixed cap
     // made the blur speed-independent — and the radial half gets its own gain on
     // top, ramped over 80 → 250 km/h.
-    const maxBlur = MB_BLUR_UV_LO + (MB_BLUR_UV_HI - MB_BLUR_UV_LO) * speedT;
+    const maxBlur = MB_BLUR_UV_LO + (MB_BLUR_UV_HI - MB_BLUR_UV_LO) * motionT;
     const speed = ctx.physics ? ctx.physics.telemetry.speedAbs : 0;
     const radialGain = 1 + MB_RADIAL_GAIN * smoothstep(MB_RADIAL_LO, MB_RADIAL_HI, speed);
 
+    // ── hero-car mask ─────────────────────────────────────────────────────────
+    // Project the car's centre into NDC and hand the shader an ellipse plus a
+    // depth band to hold still — see MB_HERO_*. Skipped in cockpit (the mask
+    // would sit over the windscreen view; the near-depth fade already protects
+    // the interior shell) and whenever the car is behind or far from the camera.
+    let heroSet = false;
+    if (ctx.physics && mode !== CameraMode.Cockpit) {
+      _heroView.copy(ctx.physics.position);
+      _heroView.y += 0.7; // wheel centre → body mass centre
+      _camInv.copy(camera.matrixWorld).invert();
+      _heroView.applyMatrix4(_camInv);
+      const wv = -_heroView.z;
+      if (wv > 1.0 && wv < 60) {
+        const rx = (fx * MB_HERO_RX) / wv;
+        const ry = (fy * MB_HERO_RY) / wv;
+        mb.setHero(
+          (fx * _heroView.x) / wv,
+          (fy * _heroView.y) / wv,
+          1 / Math.max(rx, 1e-4),
+          1 / Math.max(ry, 1e-4),
+          wv,
+          1 / MB_HERO_DEPTH_TOL,
+        );
+        heroSet = true;
+      }
+    }
+    if (!heroSet) mb.setHeroOff();
+
     mb.setMotion(_camDelta.x, _camDelta.y, _camDelta.z, fx * wy, -fy * wx);
     mb.setStrength(strength, maxBlur, radialGain);
-    // speedT is exactly 0 below SPEED_LO (29 km/h), so `strength` is exactly 0
-    // there and the pass is skipped outright: a stationary frame cannot carry
-    // motion blur by construction, not by a small number happening to be small.
+    // motionT is exactly 0 below SPEED_LO (29 km/h) on either ramp, so
+    // `strength` is exactly 0 there and the pass is skipped outright: a
+    // stationary frame cannot carry motion blur by construction, not by a
+    // small number happening to be small.
     pass.enabled = q.motionBlur && strength > 0.02;
   }
 

@@ -184,10 +184,18 @@ const EXPOSURE_ADAPT = 0.45;
  * eaten by the solve — which is exactly why it is the right lever and the moon
  * key was the wrong one. 0.009 + 0.014 puts the total night ambient at 0.018
  * against 0.50 at clear noon, i.e. 3.6% or about 4.8 stops down.
+ *
+ * Pass 09 measured the over-swing: 59% of the night frame below 5/255, median
+ * 2/255 — the road *outside* the beam is unreadable, which is a playability
+ * defect, not a mood. One bounded step back up (0.009 -> 0.012, moon term
+ * 0.014 -> 0.019): with the pass-09 moon (56% lit, 30 deg up) total night
+ * ambient goes 0.017 -> 0.023, i.e. +35%, still 26% below the pass-03 level
+ * that read as "a dimmed day". Lands one-for-one on the image (exposure is
+ * pinned), so the median roughly follows and the beam does not move.
  */
-const NIGHT_FILL = 0.009;
+const NIGHT_FILL = 0.012;
 /** Extra ambient the moon itself adds when it is up and full. */
-const NIGHT_FILL_MOON = 0.014;
+const NIGHT_FILL_MOON = 0.019;
 /**
  * Chromaticity of the night fill, normalised to unit luminance so the constants
  * above *are* the irradiance being added. Deep scotopic blue: the Purkinje shift
@@ -981,7 +989,26 @@ export class Environment implements IEnvironment {
     // shot's key light for nothing. 1.9 keeps the overcast end exactly where it
     // was (0.95 -> 0.066) while a scattered deck now costs 14% instead of 30%.
     const cloudCut = clamp(1 - 1.03 * Math.pow(cover, 1.9), 0, 1);
-    const sunI = SUN_PEAK * extL * above * cloudCut * (1 - 0.55 * rain);
+    // Low-sun ground-key compensation — an art cheat, held to the same standard
+    // as the rest of this file: stated, measured, bounded.
+    //
+    // Physically, the direct term on a *horizontal* receiver is sunI * sin(alt),
+    // which at the golden-hour shot (6.9 deg) is ~0.25 against ~0.2 of sky
+    // ambient — a sub-half-stop shadow, and pass 09 measured exactly that:
+    // probe27 shows the cast-shadow term working at a 20 deg sun while the
+    // 17.6 h frame shows tarmac beside the car within a few RGB values of
+    // tarmac 20 m away. Physics is why: horizontal direct dies as sin(alt),
+    // sky ambient does not. Every hero-lighting racer cheats this — golden hour
+    // reads as long DARK raking streaks on warm ground, i.e. a ground key:fill
+    // several times the physical one. The lift rides only the low arc
+    // (1.0 above ~21 deg, +85% by ~6 deg), so noon is untouched, and the
+    // exposure solve (targetExposure reads s.sunIntensity) re-normalises the
+    // frame around the stronger key: most of the change lands as deeper ambient
+    // shadows and warmer lit ground, not as a brighter image. Verticals gain
+    // ~1.5x pre-exposure at 12 deg, ~1.25x in-frame — inside the headroom the
+    // presentation critic measured (scene whites currently cap at 240-247).
+    const lowSunLift = 1 + 0.85 * smoothstep(0.36, 0.10, this.sinAlt);
+    const sunI = SUN_PEAK * extL * above * cloudCut * (1 - 0.55 * rain) * lowSunLift;
 
     // ── moon as the night key light ───────────────────────────────────────
     const moonUp = smoothstep(-0.02, 0.12, this.moonSinAlt);
@@ -1014,6 +1041,18 @@ export class Environment implements IEnvironment {
     // 0.35 deck knocked 15% off every shadow in the frame on top of an already
     // weakened key, and shadow strength is the single thing this pass is for.
     this.csm.setIntensity(clamp(1 - 0.35 * cover * cover - 0.1 * rain, 0.35, 1));
+    // Sky occlusion inside cast shadows (see csmAmbientOcc in CascadedShadows).
+    // Strongest exactly where the direct term is weakest — the low sun, where a
+    // physically-correct shadow disappears into the sky ambient — and scaled by
+    // the same visibility factors as the sun itself (cloudCut, rain, above) so
+    // it cannot outlive the direct light: under an overcast deck or below the
+    // horizon it is ~0 and stale maps can never darken the ambient. Noon keeps
+    // a moderate 0.29, which is what pins the under-car contact region toward
+    // the 40-60% darkening the roadside-detail finding measured as missing.
+    this.csm.setAmbientOcclusion(
+      (0.30 + 0.38 * smoothstep(0.50, 0.10, this.sinAlt)) *
+        cloudCut * (1 - 0.55 * rain) * above,
+    );
     // 0.02 -> 0.075. With MOON_PEAK back at a defensible level the night key is
     // 0.052, i.e. under the new threshold, so the night frame stops rendering four
     // shadow-map passes for a shadow whose contrast against the 0.018 night ambient
@@ -1266,7 +1305,17 @@ export class Environment implements IEnvironment {
     // and the headlight pool, which is *not* ambient, would have got brighter
     // with it and blown out harder. 4.2 holds the beam at exactly the exposure
     // pass 02 shipped while everything outside it drops ~3x.
-    return clamp(EXPOSURE_K / Math.pow(Math.max(key, 1e-5), EXPOSURE_ADAPT), 0.45, 4.2);
+    //
+    // Rain trim: the rain frame metered like a snowfield — fields at 231-240
+    // with 2% of the scene past 250 — because the solve dutifully lifts a
+    // key that heavy overcast has collapsed. Real wet-weather scenes read
+    // *darker* than their luminance suggests (the eye keeps a memory of the
+    // clear-sky key; cameras under-expose them deliberately). 20% down at full
+    // rain moves the white-out into saturated grey-wet territory without
+    // touching any dry frame.
+    const rainTrim = 1 - 0.2 * s.rain;
+    return clamp(
+      (EXPOSURE_K * rainTrim) / Math.pow(Math.max(key, 1e-5), EXPOSURE_ADAPT), 0.45, 4.2);
   }
 
   // ─────────────────────────────────────────────────────────────── IBL

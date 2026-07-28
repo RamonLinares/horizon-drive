@@ -117,7 +117,9 @@
  */
 import * as THREE from 'three';
 import type { GameContext, IVehicleFX, WheelState } from '../core/types';
-import { CameraMode, SurfaceType, clamp, damp, lerp, smoothstep } from '../core/types';
+import {
+  CameraMode, SurfaceType, clamp, createSurfaceSample, damp, lerp, smoothstep,
+} from '../core/types';
 import { textures } from '../core/Textures';
 
 // ───────────────────────────────────────────────────────────── module scratch
@@ -136,6 +138,8 @@ const _camVel = new THREE.Vector3();
 const _camPrev = new THREE.Vector3();
 const _cap = new Float32Array(6);
 const UP = new THREE.Vector3(0, 1, 0);
+/** Scratch for the per-frame ground query under the car. Allocated once. */
+const _surf = createSurfaceSample();
 
 /** xorshift-ish scalar PRNG. Deterministic, allocation-free, ~2 ns. */
 let _rngState = 0x2f6e2b1;
@@ -1671,6 +1675,17 @@ export class VehicleFX implements IVehicleFX {
   private carInit = false;
   private readonly carPrev = new Float32Array(3);
   private surgeTimer = 0;
+  /**
+   * Seconds until the additive impact FLASH may fire again. The flash used to
+   * re-spawn every frame for as long as `impact` events kept arriving, and a car
+   * leaning on a guardrail emits one every frame: 60 flashes/s of a 0.15 s-life
+   * additive sprite is 8-9 of them alive at once, stacked at the same contact
+   * point — which measured as a fully clipped RGB(255,255,255) flare hovering at
+   * the rear quarter "with no light source geometry behind it" in the drift
+   * frame. Sparks are the continuous read of a scrape; the flash is the read of
+   * a HIT, so it fires once per hit and never for glancing contact.
+   */
+  private flashCool = 0;
 
   // ── measured car geometry (see `measureCar`) ────────────────────────────
   /** Car-local exhaust tip positions, [x,y,z] × `tipCount`. */
@@ -1990,10 +2005,18 @@ export class VehicleFX implements IVehicleFX {
     }
 
     const speed = tel.speedAbs;
-    // Accumulated wetness if the environment publishes it, else instant rain.
+    // SURFACE wetness, sampled from the ground under the car, not the
+    // environment's `wetness` accumulator. The three wet clocks in this project
+    // disagree hard: env.wetness dries with a ~90 s time constant, the terrain
+    // surface ~13 s, and the road's own visual sheen ~3 s. Gating spray on the
+    // 90 s clock meant the FX layer was still throwing water twenty seconds
+    // after the road had visibly dried — and, worse, its smoke gate was still
+    // CLOSED (a drift on a dry-looking road emitted nothing, which is the state
+    // the drift capture runs in, ~20 s after the rain capture). The surface
+    // sample is the contract-blessed source ("0..1 wetness — set by the weather
+    // system") and the closest clock to what the viewer actually sees.
     const wet = clamp(
-      (ctx.env as unknown as { wetness?: number }).wetness ?? env.rain,
-      0, 1,
+      ctx.terrain.sampleSurface(cp.x, cp.z, _surf).wetness, 0, 1,
     );
 
     // ── hero-car occlusion guard + aerial fade ──────────────────────────────
@@ -2015,7 +2038,7 @@ export class VehicleFX implements IVehicleFX {
     this.updateWheels(step, ctx, tel.wheels, speed, env.rain, wet);
     this.updateSkid(ctx, tel.wheels, speed, wet, step);
     this.updateContact(step, ctx, tel.wheels);
-    this.updateExhaust(step, ctx, tel, env.daylight);
+    this.updateExhaust(step, ctx, tel, env.daylight, wet);
     this.updateLanding(step, ctx, tel);
     this.updateWeather(step, ctx, env, cam, speed);
     this.updateCameraFX(step, ctx, env, speed, cam);
@@ -2282,12 +2305,23 @@ export class VehicleFX implements IVehicleFX {
     // to nothing when the sun does, and against a low sun the rim term reaches
     // ~4.6 x albedo in linear HDR — bright enough to actually clip to white,
     // which is the one thing nothing in the set currently does.
-    this.applyLighting(this.puffs.material, shadowMul, 5.4);
-    this.applyLighting(this.dust.material, shadowMul, 2.4);
+    // Ambient response scales with how bright the AIR is. In fog / heavy rain
+    // the dome the particles hang in is a near-uniform bright source, and the
+    // fixed 0.50 ambient rendered every water droplet two stops darker than the
+    // white-out behind it — which is why the 158 km/h rain capture measured
+    // "zero spray": the wake existed, as dark grey smears read as contact
+    // shadow. In clear air this stays at the tuned 0.50 so the smoke key/fill
+    // balance (the pass-03 → pass-09 rebalance) is untouched.
+    const dense = clamp(env.fogDensity * 1.15 + env.rain * 0.35, 0, 1);
+    const ambient = lerp(0.50, 0.92, dense);
+    this.applyLighting(this.puffs.material, shadowMul, 5.4, ambient);
+    this.applyLighting(this.dust.material, shadowMul, 2.4, ambient);
     (this.streaks.material.uniforms.uWind.value as THREE.Vector3).set(0, 0, 0);
   }
 
-  private applyLighting(m: THREE.ShaderMaterial, shadowMul: number, forward: number): void {
+  private applyLighting(
+    m: THREE.ShaderMaterial, shadowMul: number, forward: number, ambient: number,
+  ): void {
     (m.uniforms.uSunDir.value as THREE.Vector3).copy(this.sunDir);
     (m.uniforms.uSunColor.value as THREE.Vector3).copy(this.sunCol);
     (m.uniforms.uSkyColor.value as THREE.Vector3).copy(this.skyCol);
@@ -2301,7 +2335,7 @@ export class VehicleFX implements IVehicleFX {
     // sky-lit shadow side, and the *contrast between the two* is what gives the
     // volume structure. 0.92 : 0.50 keeps the directional key dominant while
     // putting the sky back into the shadow side. This is a rebalance, not a flip.
-    (m.uniforms.uLight.value as THREE.Vector4).set(0.92, 0.50, forward, shadowMul);
+    (m.uniforms.uLight.value as THREE.Vector4).set(0.92, ambient, forward, shadowMul);
     (m.uniforms.uWind.value as THREE.Vector3).copy(this.wind);
   }
 
@@ -2325,8 +2359,16 @@ export class VehicleFX implements IVehicleFX {
     // 25 km/h a plume is a wisp at the arch, not a four-metre sphere centred on
     // the car. This is what stopped the residual cloud enveloping the bodywork.
     const scaleBySpeed = 0.30 + 0.70 * clamp(speed / 30, 0, 1);
-    // Dust and rubber smoke cannot coexist with standing water.
-    const dryGate = 1 - smoothstep(0.10, 0.30, wet);
+    // Dust cannot coexist with standing water at all; damp soil is mud.
+    const dustDry = 1 - smoothstep(0.10, 0.30, wet);
+    // Rubber smoke is different, and the old shared gate was a measured shot
+    // killer: `env.wetness` decays at 0.011/s, so the drift capture — which runs
+    // ~20 s after the rain capture in the same session — arrives at wet ≈ 0.56,
+    // and `1 − smoothstep(0.10, 0.30, wet)` is exactly ZERO there. A perfect
+    // 30-degree slide on visibly dry-looking tarmac emitted nothing. A damp road
+    // suppresses smoke, it does not forbid it (and the slip-driven water spray
+    // below carries the rest of the plume on a wet surface).
+    const smokeDry = 1 - smoothstep(0.35, 0.85, wet);
 
     // Planar car basis, once per frame: forward is local +Z, and right is
     // cross(forward, up) — which for forward +Z is −X, NOT +X. See the HANDEDNESS
@@ -2421,7 +2463,7 @@ export class VehicleFX implements IVehicleFX {
         // is ~145 live sprites per wheel mid-drift, and the *net* fill is far
         // below pass 03 because this no longer fires while merely cornering.
         const rps = 72 * rate * s * (0.35 + 0.65 * s) * (0.4 + 0.6 * loadN) *
-          gate * dryGate * airFade * (loose ? 0.55 : 1);
+          gate * smokeDry * airFade * (loose ? 0.55 : 1);
         this.smokeAcc[i] += rps * dt;
         let n = this.smokeAcc[i] | 0;
         this.smokeAcc[i] -= n;
@@ -2508,7 +2550,7 @@ export class VehicleFX implements IVehicleFX {
         const roll = speedGate * clamp(speed / 26, 0, 1) * 0.32;
         const slipF = clamp((slip - 0.30) / 0.9, 0, 1);
         const rps = 48 * rate * yieldF * (roll + slipF * 1.5) * (0.35 + 0.65 * loadN) *
-          dryGate * moving * airFade;
+          dustDry * moving * airFade;
         this.dustAcc[i] += rps * dt;
         let n = this.dustAcc[i] | 0;
         this.dustAcc[i] -= n;
@@ -2601,14 +2643,22 @@ export class VehicleFX implements IVehicleFX {
         }
       }
 
-      // ── rain spray + rooster tail + wheel-arch mist ──────────────────────
-      if (rain > 0.02 && wet > 0.05) {
+      // ── water spray + rooster tail + wheel-arch mist ─────────────────────
+      // Gated on WETNESS alone, not on falling rain: standing water on the road
+      // is what the tyre displaces, and it is still there for minutes after the
+      // rain stops — which is precisely the state the drift capture runs in.
+      if (wet > 0.04) {
         const wetF = clamp(rain * 0.5 + wet * 0.9, 0, 1);
         const sf = clamp((speed - 3) / 22, 0, 1);
+        // A sliding tyre shears its whole contact patch through the film, so a
+        // wet drift throws several times the water of a wet roll — this is the
+        // wet-surface counterpart of the tyre-smoke column, and the reason a
+        // damp-road slide no longer reads as particle-dead.
+        const slipBoost = 1 + 1.6 * clamp((slip - 0.55) / 1.0, 0, 1);
         // High count, small radii: standing water leaves the tyre atomised.
         // The previous 96/s of 0.85-1.4 m puffs is why the only thing behind
         // the car in the rain frame was one cottony clump.
-        const rps = 200 * rate * wetF * sf * (rear ? 1.35 : 0.9) * airFade;
+        const rps = 200 * rate * wetF * sf * slipBoost * (rear ? 1.35 : 0.9) * airFade;
         this.sprayAcc[i] += rps * dt;
         let n = this.sprayAcc[i] | 0;
         this.sprayAcc[i] -= n;
@@ -2647,20 +2697,27 @@ export class VehicleFX implements IVehicleFX {
           p.vx = vel.x * carry + _rgt.x * rnds() * fan + rnds() * 0.5;
           p.vz = vel.z * carry + _rgt.z * rnds() * fan + rnds() * 0.5;
           // The tail stands *up* out of the contact patch. Vertical speed is what
-          // makes it a rooster tail rather than a fog bank.
-          p.vy = tail ? (3.4 + rnd() * 3.4) * (0.5 + roost15) : 1.0 + rnd() * 1.3;
-          p.life = tail ? 0.55 + rnd() * 0.30 : 0.24 + rnd() * 0.22;
+          // makes it a rooster tail rather than a fog bank — but the old
+          // 5-10 m/s launch put droplets four to seven metres in the air, which
+          // is a geyser, not a wake. ~2-4 m of rise against k = 1.0 now.
+          p.vy = tail ? (2.6 + rnd() * 2.6) * (0.5 + roost15) : 1.0 + rnd() * 1.3;
+          p.life = tail ? 0.65 + rnd() * 0.40 : 0.26 + rnd() * 0.24;
           p.size0 = 0.045 + rnd() * 0.045;
-          // Ceiling ~1.35 m on the tail (was 2.9 m) and 0.10-0.30 m on the veil.
-          // Cotton wool is what you get when the droplet is bigger than the
-          // wheel that threw it.
-          p.size1 = tail ? (0.62 + rnd() * 0.46) * (0.55 + 0.75 * roost) : 0.10 + rnd() * 0.20;
+          // Tail up to ~2.0 m late in life, veil 0.16-0.42 m. The previous
+          // 0.10-0.30 m veil / ≤1.35 m tail measured as literally invisible in
+          // the 158 km/h capture — the only readable trace was the arch shadow.
+          // Spray has to subtend real screen area to exist at all in a chase cam.
+          p.size1 = tail ? (0.85 + rnd() * 0.60) * (0.55 + 0.75 * roost) : 0.16 + rnd() * 0.26;
           // Fine bright mist: near-white and desaturated, scene-lit so it
           // darkens in shadow and blows out where a headlight or a low sun
           // drives through it. Albedo above 1 is deliberate — water scatters
-          // forward far harder than a Lambert lobe carries.
-          p.r = 1.10; p.g = 1.13; p.b = 1.20;
-          p.opacity = clamp((tail ? 0.32 * (0.4 + roost15) : 0.18) * wetF * (0.5 + rnd()), 0, 0.42);
+          // forward far harder than a Lambert lobe carries, and at 1.1 the
+          // half-strength ambient term rendered the whole wake two stops darker
+          // than the overcast it was falling out of (the "dark contact blob"
+          // read). 1.35 against the fog-raised ambient below sits just under
+          // the sky it is lit by.
+          p.r = 1.32; p.g = 1.36; p.b = 1.44;
+          p.opacity = clamp((tail ? 0.36 * (0.4 + roost15) : 0.24) * wetF * (0.5 + rnd()), 0, 0.50);
           // Low drag on the tail so it holds the car's speed and forms a cone
           // that tapers over ~7 m; higher on the veil so it collapses at the arch.
           p.drag = tail ? 1.0 : 1.8;
@@ -2688,8 +2745,9 @@ export class VehicleFX implements IVehicleFX {
         }
 
         // Fine mist trapped inside the arch, hugging the tyre and dragged along
-        // with the car rather than left behind.
-        this.archAcc[i] += 40 * rate * wetF * sf * airFade * dt;
+        // with the car rather than left behind. 40/s → 30/s: part of the fill
+        // budget moved onto the (visible) tails above.
+        this.archAcc[i] += 30 * rate * wetF * sf * airFade * dt;
         let na = this.archAcc[i] | 0;
         this.archAcc[i] -= na;
         if (na > 4) na = 4;
@@ -2703,9 +2761,9 @@ export class VehicleFX implements IVehicleFX {
           p.vy = 0.25 + rnd() * 0.5;
           p.life = 0.26 + rnd() * 0.20;
           p.size0 = 0.07;
-          p.size1 = 0.24 + rnd() * 0.18;
-          p.r = 1.05; p.g = 1.08; p.b = 1.14;
-          p.opacity = 0.14 * wetF * (0.5 + rnd());
+          p.size1 = 0.26 + rnd() * 0.20;
+          p.r = 1.26; p.g = 1.30; p.b = 1.38;
+          p.opacity = 0.16 * wetF * (0.5 + rnd());
           p.drag = 3.0;
           p.accelHalf = -0.4;
           p.turb = 0.3;
@@ -3090,7 +3148,7 @@ export class VehicleFX implements IVehicleFX {
 
   private updateExhaust(
     dt: number, ctx: GameContext,
-    tel: GameContext['physics']['telemetry'], daylight: number,
+    tel: GameContext['physics']['telemetry'], daylight: number, wet: number,
   ): void {
     if (!this.measured) this.fixRoadPlane(ctx, tel.wheels);
     _q.copy(ctx.physics.quaternion);
@@ -3148,9 +3206,12 @@ export class VehicleFX implements IVehicleFX {
         // A 112 mm tip: the plume starts at the bore and opens out. 0.06 → 0.34
         // was tuned against an anchor 0.73 m up with no pipe visible next to it.
         p.size0 = 0.05;
-        p.size1 = 0.26 + rnd() * 0.18;
+        p.size1 = 0.30 + rnd() * 0.22;
         p.r = 1.0; p.g = 0.97; p.b = 0.92;
-        p.opacity = 0.085 * load;
+        // 0.085 → 0.12: at 0.085 x load the shimmer measured below the frame's
+        // own dither floor — "no heat shimmer above exhausts anywhere in the
+        // set". Still a hint, not smoke.
+        p.opacity = 0.12 * load;
         p.drag = 3.2;
         p.accelHalf = 1.4;
         // High-amplitude turbulence at a short life is what reads as shimmer.
@@ -3169,11 +3230,17 @@ export class VehicleFX implements IVehicleFX {
       }
     }
 
-    // ── condensation vapour: cold air, low load ────────────────────────────
+    // ── condensation vapour: cold OR saturated air, low load ───────────────
     // No longer gated on the car being nearly stationary. A cold dawn plume is
     // most visible streaming off the back of a moving car, and gating it out
     // above 14 km/h is why the dawn frame had none.
-    const cold = 1 - clamp(daylight * 1.4, 0, 1);
+    //
+    // Saturated air condenses exhaust exactly like cold air does — a car in
+    // heavy rain trails visible vapour at any temperature, and "not a wisp of
+    // exhaust vapor from any of the four visible cars" in the soaked-road frame
+    // is this term being time-of-day-only.
+    const wetAir = clamp(ctx.env.state.rain * 0.8 + wet * 0.4, 0, 1);
+    const cold = Math.max(1 - clamp(daylight * 1.4, 0, 1), wetAir * 0.85);
     const idle = lerp(0.35, 1, (1 - clamp(tel.throttle * 2, 0, 1)) *
       (1 - clamp(tel.speedAbs / 14, 0, 1)));
     // MEASURED DEFECT. Pass 03 removed the speed gate outright to get a dawn
@@ -3184,9 +3251,13 @@ export class VehicleFX implements IVehicleFX {
     // condensation plume is shredded by the airflow long before motorway speed,
     // so the gate comes back, but as a wide ramp (0 at 94 km/h) rather than the
     // hard 14 m/s cut-off that killed the dawn plume in the first place.
-    const vapour = cold * idle * (1 - smoothstep(8, 26, tel.speedAbs));
+    // In saturated air the plume survives the airflow as a thin ribbon, so the
+    // shred term keeps a wet floor — that floor is zero in dry air, so the
+    // night-dry frame this ramp was built against is untouched.
+    const shred = Math.max(1 - smoothstep(8, 26, tel.speedAbs), wetAir * 0.4);
+    const vapour = cold * idle * shred;
     if (vapour > 0.03) {
-      this.exhaustAcc += 16 * this.budget.rate * vapour * dt;
+      this.exhaustAcc += (16 + 18 * wetAir) * this.budget.rate * vapour * dt;
       let n = this.exhaustAcc | 0;
       this.exhaustAcc -= n;
       if (n > 3) n = 3;
@@ -3208,7 +3279,9 @@ export class VehicleFX implements IVehicleFX {
         p.size1 = 0.55 + rnd() * 0.30;
         p.r = 0.95; p.g = 0.96; p.b = 0.98;
         // Deliberately faint: this is heat haze and condensation, not smoke.
-        p.opacity = 0.075 * vapour;
+        // A floor plus a slope — 0.075 x vapour at the wet-motorway operating
+        // point was 0.009, i.e. mathematically present and visually absent.
+        p.opacity = 0.035 + 0.075 * clamp(vapour, 0, 1);
         p.drag = 2.0;
         p.accelHalf = 0.55;
         // High turbulence at a tiny amplitude reads as shimmer.
@@ -3442,6 +3515,7 @@ export class VehicleFX implements IVehicleFX {
       );
     }
 
+    if (this.flashCool > 0) this.flashCool -= dt;
     if (this.impactAcc > 0) {
       const j = this.impactAcc;
       this.impactAcc = 0;
@@ -3458,24 +3532,33 @@ export class VehicleFX implements IVehicleFX {
       const hy = this.impactHasPos ? this.impactAt[1] : gy + 0.15;
       const hz = this.impactHasPos ? this.impactAt[2] : ctx.physics.position.z;
       this.impactHasPos = false;
-      const n = clamp(j / 26, 3, 34) * this.budget.rate;
-      this.sparkBurst(hx, hy, hz, ctx.physics.velocity, n, gy, 1);
-      // Brief additive flash at the contact — one frame of over-bright, gone
-      // in 150 ms. Reads as the hit rather than as a light source.
-      const p = spawnDesc();
-      p.x = hx;
-      p.y = hy + 0.20;
-      p.z = hz;
-      p.life = 0.15;
-      p.size0 = 0.5;
-      p.size1 = 2.1;
-      p.r = 5.5; p.g = 3.4; p.b = 1.35;
-      p.opacity = clamp(0.05 + j * 0.0008, 0.05, 0.14);
-      p.drag = 4;
-      p.groundY = -1e5;
-      p.emissive = 1;
-      p.rot = rnd() * 6.283;
-      this.puffs.emit(p);
+      // No floor on the count any more: `clamp(j/26, 3, 34)` guaranteed three
+      // sparks per frame for ANY contact, so the lightest steady lean on a rail
+      // ran a permanent 180 sparks/s. Glancing contact now sparks in proportion
+      // to the hit, and a real scrape still reads through the underbody path.
+      const n = clamp(j / 26, 0, 34) * this.budget.rate;
+      if (n >= 1) this.sparkBurst(hx, hy, hz, ctx.physics.velocity, n, gy, 1);
+      // Brief additive flash at the contact — a single over-bright pop, gone in
+      // 130 ms. Gated on a REAL hit and on a cooldown: repeated per-frame
+      // re-spawns during a continuous scrape are what stacked into the orphan
+      // clipped-white flare at the rear quarter in the drift capture.
+      if (j > 90 && this.flashCool <= 0) {
+        this.flashCool = 0.7;
+        const p = spawnDesc();
+        p.x = hx;
+        p.y = hy + 0.20;
+        p.z = hz;
+        p.life = 0.13;
+        p.size0 = 0.4;
+        p.size1 = 1.25;
+        p.r = 3.6; p.g = 2.2; p.b = 1.0;
+        p.opacity = clamp(0.04 + j * 0.0005, 0.04, 0.09);
+        p.drag = 4;
+        p.groundY = -1e5;
+        p.emissive = 1;
+        p.rot = rnd() * 6.283;
+        this.puffs.emit(p);
+      }
     }
   }
 
@@ -3559,10 +3642,12 @@ export class VehicleFX implements IVehicleFX {
       // measured as: "a sparse scatter of round pale dabs" all over the tarmac,
       // which is exactly what a field of soft discs on the road plane looks like.
       // Fewer, smaller and dimmer — a splash crown is a couple of centimetres.
-      this.dropletAcc += 74 * this.budget.rate * this.rainAmount * dt;
+      // 74/s → 56/s: the crowns are a texture, not the weather; the reclaimed
+      // fill pays for the enlarged wheel-spray tails.
+      this.dropletAcc += 56 * this.budget.rate * this.rainAmount * dt;
       let n = this.dropletAcc | 0;
       this.dropletAcc -= n;
-      if (n > 6) n = 6;
+      if (n > 5) n = 5;
       const cp = cam.position;
       cam.getWorldDirection(_v1);
       _v1.y = 0;
