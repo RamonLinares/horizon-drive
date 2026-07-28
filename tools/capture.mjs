@@ -14,8 +14,9 @@
  * always writes <out>/report.json with console output, WebGL info and timings.
  */
 import { chromium } from 'playwright';
-import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
-import { resolve, join } from 'node:path';
+import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { resolve, join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const argv = process.argv.slice(2);
 const arg = (name, def) => {
@@ -30,6 +31,72 @@ const W = parseInt(arg('width', '1920'), 10);
 const H = parseInt(arg('height', '1080'), 10);
 const WANT = arg('shots', 'all').split(',').map((s) => s.trim());
 const BOOT_TIMEOUT = parseInt(arg('bootTimeout', '90000'), 10);
+/**
+ * Circuit id to capture, e.g. `--circuit ashcombe-club`. Empty leaves the
+ * stored selection alone, which for a fresh context is the default layout —
+ * i.e. exactly the behaviour this harness had before there was a choice.
+ * Valid ids come from CIRCUITS in src/world/circuits.ts.
+ */
+const CIRCUIT = arg('circuit', '');
+/**
+ * Skip the circuit-select screen and boot straight into the world, which is
+ * what this harness did before the menu existed. Only for debugging the world
+ * in isolation — the default path goes through the real screen, because the
+ * shipped boot sequence deserves to be in the reviewed frame set.
+ */
+const SKIP_MENU = flag('skip-menu');
+
+/**
+ * KNOWN CIRCUIT IDS, READ OUT OF THE SOURCE OF TRUTH.
+ *
+ * This flag used to accept any string at all. `getCircuitId()` falls back to
+ * `CIRCUITS[0].id` for an id it does not recognise, and it does so SILENTLY —
+ * the `console.warn` lives in `setCircuitId`, which this harness bypasses by
+ * writing localStorage directly. Measured: `--circuit ashcombe-clb` (one
+ * character short) booted the Grand Prix at 10 037 m with zero console output
+ * while report.json recorded `"circuit": "ashcombe-clb"`. Every art-critic pass
+ * in this project reads report.json, and there are two circuits to run passes
+ * against, so that produces a full ten-frame GP capture filed as a Club review.
+ *
+ * Two independent guards, because either alone can be fooled:
+ *   1. this pre-flight, which costs nothing and fails on a typo BEFORE 90 s of
+ *      boot is spent on a shared dev server;
+ *   2. the post-boot assertion further down, which compares against
+ *      `window.__game.road.circuitId` — the id the world was ACTUALLY built
+ *      from — and is authoritative.
+ * The parse is best-effort: if it finds no ids (the file moved, the literal
+ * changed shape) it stays quiet and leaves the decision to guard 2, rather than
+ * blocking a valid run on a regex.
+ */
+const CIRCUIT_SRC = resolve(dirname(fileURLToPath(import.meta.url)), '../src/world/circuits.ts');
+const knownCircuitIds = (() => {
+  try {
+    const src = readFileSync(CIRCUIT_SRC, 'utf8');
+    const arr = src.match(/export const CIRCUITS[\s\S]*?\n\];/);
+    if (!arr) return [];
+    return [...arr[0].matchAll(/\bid:\s*'([^']+)'/g)].map((m) => m[1]);
+  } catch {
+    return [];
+  }
+})();
+if (CIRCUIT && knownCircuitIds.length && !knownCircuitIds.includes(CIRCUIT)) {
+  process.stdout.write(
+    `FAILED: unknown circuit id "${CIRCUIT}".\n` +
+    `  known ids: ${knownCircuitIds.join(', ')}\n` +
+    `  (an unknown id does not error at runtime — it silently boots ${knownCircuitIds[0]})\n`,
+  );
+  process.exit(2);
+}
+
+/**
+ * Did we lose the page, or did the build fail? Playwright reports a context
+ * destroyed under an `evaluate` with a message that has nothing to do with the
+ * game; treating it as a boot failure is how three GP runs were filed as
+ * circuit defects.
+ */
+const isNavigationLoss = (msg) =>
+  /Execution context was destroyed|Target (page|browser|context) closed|Target closed|frame was detached|Navigation to|because of a navigation/i
+    .test(String(msg));
 
 mkdirSync(OUT, { recursive: true });
 
@@ -618,19 +685,138 @@ async function run() {
     deviceScaleFactor: 1,
   });
 
+  // ── which circuit to capture.
+  //
+  // There is more than one now, and the choice is made BEFORE the world builds
+  // (Terrain grading, Scatter and Props are all shaped around the road
+  // corridor, so it cannot be changed at runtime) — the start screen persists
+  // it to localStorage under 'horizondrive.circuit' and RoadNetwork reads it
+  // through src/world/circuits.ts. A fresh Playwright context has empty
+  // storage, so without this the harness can only ever capture the default
+  // layout, whatever else is added.
+  //
+  // Seeding the same key the menu writes means `--circuit` exercises the real
+  // path rather than a back channel. Omitting the flag leaves storage untouched
+  // and the behaviour is exactly what it was.
+  if (CIRCUIT) {
+    await page.addInitScript((cid) => {
+      try { localStorage.setItem('horizondrive.circuit', cid); } catch { /* private mode */ }
+    }, CIRCUIT);
+  }
+
+  // ── kill vite's HMR socket for this page.
+  //
+  // This harness shares one dev server with every other agent working the tree,
+  // and a full ten-shot run is minutes long, so it reliably straddles somebody
+  // else's save. Vite answers a save with a full page reload, which destroys
+  // the execution context mid-shot; the run then dies with "Execution context
+  // was destroyed, most likely because of a navigation" and — before this — was
+  // reported as though the game had failed to boot, which is a lie about the
+  // circuit. Two of five runs died this way while reviewing the second circuit,
+  // and with two circuits to capture, every review pass costs twice the harness
+  // time and the flake rate doubles with it.
+  //
+  // `location.reload` cannot be redefined (Chrome makes it non-configurable)
+  // and stubbing `/@vite/client` means reimplementing a version-specific
+  // module. Blocking the socket is neither: with no socket the client never
+  // receives an update message, so the page keeps running the build it loaded
+  // at boot. That is also what SHOULD be captured — one coherent snapshot of
+  // the tree, not whatever it drifted into halfway through the run.
+  //
+  // Lifted verbatim from tools/probe71.mjs, where it was already doing this job.
+  await page.routeWebSocket(/vite-hmr|ws:\/\/|wss:\/\//, () => { /* never connect */ });
+
   const logs = [];
   page.on('console', (m) => logs.push({ type: m.type(), text: m.text() }));
   page.on('pageerror', (e) => logs.push({ type: 'pageerror', text: String(e && e.stack || e) }));
 
-  const report = { url: URL_, width: W, height: H, shots: [], logs, ok: false };
+  const report = {
+    url: URL_, width: W, height: H,
+    /** What was ASKED for. `circuitBuilt` below is what the world was made of. */
+    circuit: CIRCUIT || '(stored default)',
+    circuitRequested: CIRCUIT || null,
+    circuitBuilt: null,
+    shots: [], logs, ok: false,
+  };
 
   try {
-    await page.goto(URL_, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    // ── THE MAIN SCREEN IS PART OF THE CAPTURE, AND SO IS THE HANDOVER.
+    //
+    // The circuit menu skips itself under `navigator.webdriver`, which is the
+    // right call — it keeps this harness and the other fifty probes working —
+    // but the consequence was that everything except one hand-run probe
+    // exercised a code path NO PLAYER EVER TAKES, and no art-critic pass could
+    // ever see the first screen of the game. `--circuit` and `?circuit=` route
+    // around the menu too, so even the per-circuit captures skipped it.
+    //
+    // So the run now goes THROUGH it: `?menu=1` forces the real screen, the
+    // circuit is picked with real key events, and Enter hands over. That also
+    // puts the sequence that actually ships — menu → onExit cross-fade →
+    // hadUserGesture() → audio.resume() at boot — under the standing gate.
+    // `--skip-menu` restores the old straight-to-world path.
+    const menuURL = SKIP_MENU
+      ? URL_
+      : URL_ + (URL_.includes('?') ? '&' : '?') + 'menu=1';
+    await page.goto(menuURL, { waitUntil: 'domcontentloaded', timeout: 30000 });
+
+    if (!SKIP_MENU) {
+      await page.waitForFunction('!!window.__menu', null, { timeout: 30000, polling: 100 });
+      // entry stagger (max 690ms) + the open trace (430 + 1100ms) + settle
+      await page.waitForTimeout(2400);
+      const ids = await page.evaluate(() => window.__menu.ids);
+      const want = CIRCUIT && ids.includes(CIRCUIT)
+        ? CIRCUIT
+        : await page.evaluate(() => window.__menu.selected);
+      const target = Math.max(0, ids.indexOf(want));
+      await page.keyboard.press('Home');
+      for (let i = 0; i < target; i++) {
+        await page.keyboard.press('ArrowRight');
+        await page.waitForTimeout(140);
+      }
+      // let the newly selected card finish tracing before the frame is taken
+      await page.waitForTimeout(1500);
+      const menuFile = join(OUT, '00-main-menu.png');
+      await page.screenshot({ path: menuFile, type: 'png' });
+      report.shots.push({
+        name: '00-main-menu',
+        caption:
+          'Circuit select — the first screen of the game, driven with real key ' +
+          'events and handed over with Enter.',
+        file: menuFile,
+        selected: await page.evaluate(() => window.__menu.selected),
+      });
+      await page.keyboard.press('Enter');
+    }
 
     // Wait for boot to publish the context.
     await page.waitForFunction('!!window.__game', null, { timeout: BOOT_TIMEOUT, polling: 250 });
     // Let shaders finish compiling and the first frames settle.
     await page.waitForFunction('window.__game.frame > 40', null, { timeout: 60000, polling: 100 });
+
+    // ── WHICH CIRCUIT DID WE ACTUALLY BUILD?
+    //
+    // The authoritative answer, read off the built road rather than inferred
+    // from what was requested. Nothing else in this report recorded it:
+    // `roadInfo()` returns lateral/onRoad/kmh/drift/env and no circuit
+    // identity, so a stale or typo'd id produced a full ten-frame capture of
+    // the wrong layout under the right label. Both numbers go into report.json
+    // so a critic reading the file can see them agree.
+    report.circuitBuilt = await page.evaluate(() => ({
+      id: window.__game.road.circuitId,
+      lengthM: Math.round(window.__game.road.length),
+    }));
+    if (CIRCUIT && report.circuitBuilt.id !== CIRCUIT) {
+      throw new Error(
+        `CIRCUIT MISMATCH: asked for "${CIRCUIT}", the world was built from ` +
+        `"${report.circuitBuilt.id}" (${report.circuitBuilt.lengthM} m). ` +
+        `An unrecognised id falls back to the default layout without a word — ` +
+        `known ids: ${knownCircuitIds.join(', ') || '(could not read circuits.ts)'}.`,
+      );
+    }
+    process.stdout.write(
+      `  circuit: ${report.circuitBuilt.id}  ${(report.circuitBuilt.lengthM / 1000).toFixed(3)} km` +
+      `${CIRCUIT ? ' (requested, and confirmed against the built road)' : ' (stored default)'}\n`,
+    );
 
     report.gl = await page.evaluate(() => {
       const c = document.createElement('canvas');
@@ -703,14 +889,31 @@ async function run() {
           (info.env.rain > 0 ? `  rain=${info.env.rain} fog=${info.env.fog}` : '') + `\n`,
         );
       } catch (e) {
-        report.shots.push({ name: shot.name, error: String(e && e.message || e) });
-        process.stdout.write(`  ✗ ${shot.name}: ${e && e.message}\n`);
+        const msg = String(e && e.message || e);
+        report.shots.push({ name: shot.name, error: msg, lostToNavigation: isNavigationLoss(msg) });
+        process.stdout.write(`  ${isNavigationLoss(msg) ? '↻' : '✗'} ${shot.name}: ${msg}\n`);
       }
     }
     report.ok = report.shots.some((s) => !s.error);
   } catch (e) {
+    const msg = String(e && e.message || e);
     report.fatal = String(e && e.stack || e);
-    process.stdout.write(`FATAL: ${e && e.message}\n`);
+    // ── "the page went away under us" is not "the game is broken".
+    //
+    // These two used to print the same word. A vite reload triggered by another
+    // agent's save kills the execution context mid-run, and the harness said
+    // FATAL and exited non-zero exactly as it does for a genuinely broken
+    // build — so a lost run was indistinguishable from a circuit defect, and
+    // was filed as one. The HMR socket is blocked above, which should stop this
+    // happening at all; this branch is what says so honestly if it still does.
+    report.lostToNavigation = isNavigationLoss(msg);
+    process.stdout.write(
+      report.lostToNavigation
+        ? `LOST: the page navigated out from under the harness (${msg}).\n` +
+          `      This is the harness losing its page, NOT the game failing to boot ` +
+          `and NOT a defect in the circuit. Re-run.\n`
+        : `FATAL: ${msg}\n`,
+    );
   } finally {
     await browser.close();
     writeFileSync(join(OUT, 'report.json'), JSON.stringify(report, null, 2));
@@ -718,11 +921,16 @@ async function run() {
 
   const errs = logs.filter((l) => l.type === 'error' || l.type === 'pageerror');
   process.stdout.write(
-    `\n${report.ok ? 'OK' : 'FAILED'}  gl=${report.gl && report.gl.renderer}  fps=${report.fps}  ` +
+    `\n${report.ok ? 'OK' : (report.lostToNavigation ? 'LOST (re-run)' : 'FAILED')}  ` +
+    `circuit=${(report.circuitBuilt && report.circuitBuilt.id) || 'unknown'}  ` +
+    `gl=${report.gl && report.gl.renderer}  fps=${report.fps}  ` +
     `draws=${report.gl && report.gl.drawCalls}  tris=${report.gl && report.gl.triangles}  errors=${errs.length}\n`,
   );
   for (const e of errs.slice(0, 12)) process.stdout.write(`  [${e.type}] ${e.text.slice(0, 300)}\n`);
-  process.exit(report.ok && errs.length === 0 ? 0 : 1);
+  // 3 = "we lost the page", distinct from 1 = "the build is bad" and 2 = "bad
+  // arguments", so a CI step or a wrapper script can retry the one that is
+  // worth retrying without treating a real failure as flake.
+  process.exit(report.ok && errs.length === 0 ? 0 : (report.lostToNavigation ? 3 : 1));
 }
 
 run();

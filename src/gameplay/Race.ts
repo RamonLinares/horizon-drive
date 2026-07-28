@@ -58,6 +58,7 @@ import * as THREE from 'three';
 import type { GameContext, IRace, RaceState, RacerProgress, RoadSample } from '../core/types';
 import { clamp, damp, lerp } from '../core/types';
 import { gridBack, gridSlot, PLAYER_GRID_SLOT } from './Traffic';
+import { getCircuitInfo } from '../world/circuits';
 
 /**
  * The frozen `RaceState` plus a few extras this system can prove. Anything
@@ -216,6 +217,28 @@ export class Race implements IRace {
     this.lapCpTimes = new Float64Array(this.cpCount + 1);
     this.bestCpTimes = new Float64Array(this.cpCount + 1);
     this.state.standings.push(this.me);
+
+    // ── HOW LONG IS A RACE? THE CIRCUIT DECIDES, NOT THIS FILE.
+    //
+    // `totalLaps` was the literal 3 in the state initialiser above and nothing
+    // ever called `setLaps`, so once there was a second circuit a race was
+    // three laps of whatever length that circuit happened to be: 14.31 km on
+    // the 4.77 km Club against 30.11 km on the 10.04 km Grand Prix, four and a
+    // half minutes against seven, on the layout the menu marks as the harder
+    // of the two. Nobody wrote that rule; it was the absence of one.
+    //
+    // The lap count now comes from `CircuitInfo.laps`, which is authored beside
+    // `lengthKm` and `corners` and documented there — including WHY it is
+    // scaled by race duration rather than by distance. Read once, here, because
+    // the circuit cannot change without rebuilding the world (Terrain, Scatter
+    // and Props are all shaped around the road corridor), so there is no later
+    // moment at which this could become stale.
+    //
+    // `getCircuitInfo()` with no argument returns the current selection — the
+    // same selection `RoadNetwork` read in its own constructor a few lines
+    // earlier in main's boot order — and it always returns a valid entry, so
+    // there is no failure mode here beyond the clamp inside `setLaps`.
+    this.setLaps(getCircuitInfo().laps);
   }
 
   // ══════════════════════════════════════════════════ public control
@@ -313,6 +336,12 @@ export class Race implements IRace {
     this.restart();
   }
 
+  /**
+   * Set the race distance in laps. Called from the constructor with the
+   * selected circuit's own figure — see the block there. Kept public because a
+   * session type (a quick race, a longer one) is a legitimate future caller;
+   * it stopped being dead code the moment there was a second circuit.
+   */
   setLaps(n: number): void {
     this.state.totalLaps = Math.max(1, Math.round(n));
   }

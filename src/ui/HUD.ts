@@ -56,6 +56,7 @@ import type {
 } from '../core/types';
 import { SurfaceType, clamp, damp, TAU } from '../core/types';
 import { C, FONT_NUM, GAUGE, HUD_SS, MAP_SIZE, injectHudStyles, rootUnit } from './hudStyles';
+import { getCircuitInfo } from '../world/circuits';
 
 // ─────────────────────────────────────────────────────────── tuning
 
@@ -717,7 +718,26 @@ export class HUD implements IHUD {
     // instead of titling it — an audit read the widget as "a panel called
     // REMAINING whose actual content is unlabelled", which it was.
     const mh = mk('div', 'hd-map-head hd-head', map);
-    mk('div', 'hd-lab', mh, 'Circuit');
+    // …and now that there is more than one circuit, the title NAMES it. The
+    // static word "Circuit" was true of a game with one layout; with two it was
+    // the only screen in the product that could not tell you which one you were
+    // driving — the menu distinguishes them, the shape in this very panel
+    // distinguishes them, and the label above it did not.
+    //
+    // `getCircuitInfo()` with NO ARGUMENT, deliberately. `ctx.road.circuitId`
+    // exists on the RoadNetwork class but not on `IRoadNetwork` in the frozen
+    // contract, so reading it here would not typecheck without a cast; the
+    // no-argument form returns the current selection, which is the same
+    // accessor `RoadNetwork`'s own constructor read a few lines earlier in
+    // main.ts's boot order and cannot change without rebuilding the world.
+    // `Race.ts` takes its lap count the same way, for the same reason.
+    //
+    // `layout` ("Grand Prix" / "Club"), not `name` ("Ashcombe Grand Prix"):
+    // `.hd-lab` is `white-space: nowrap` and this head has no width cap, so a
+    // long string would widen the whole minimap panel and move the HUD. The
+    // venue is constant across layouts and is stated on the circuit screen,
+    // exactly as the menu cards do it.
+    mk('div', 'hd-lab', mh, getCircuitInfo().layout);
     const mc = mk('div', 'hd-map-c', map);
     this.mapStatic = mk('canvas', '', mc);
     this.mapLive = mk('canvas', '', mc);

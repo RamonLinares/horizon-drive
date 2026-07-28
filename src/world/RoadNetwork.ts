@@ -36,12 +36,18 @@
  *
  * ── How the circuit is built ───────────────────────────────────────────────
  * 1. LAYOUT is authored as a list of highway-design elements (straights and
- *    turns with clothoid transitions) in `CIRCUIT`. Integrating that schema at
- *    a fixed step gives a plan-view polyline whose *curvature* is continuous —
- *    real roads never step from straight to constant-radius, and neither does
- *    this one. The schema's signed turn angles sum to exactly 360°, so the
- *    heading closes; the residual *position* error is nulled exactly by solving
- *    a 2×2 system for the length of the two straights marked `free`.
+ *    turns with clothoid transitions). THE SCHEMA AND THE LAYOUTS THEMSELVES
+ *    LIVE IN `./circuits.ts` — there is more than one circuit now, and a second
+ *    circuit is a second element list rather than new machinery. This file
+ *    fetches the selected list through `getCircuitElements()` in
+ *    `designCircuit` and is otherwise entirely layout-agnostic. Integrating
+ *    that schema at a fixed step gives a plan-view polyline whose *curvature*
+ *    is continuous — real roads never step from straight to constant-radius,
+ *    and neither does this one. The schema's signed turn angles sum to exactly
+ *    ±360°, so the heading closes; the residual *position* error is nulled
+ *    exactly by solving a 2×2 system for the length of the two straights marked
+ *    `free`. The nine ways that closure can fail SILENTLY, and the assertion
+ *    that catches them, are documented at the top of `circuits.ts`.
  * 2. ELEVATION is the terrain's own profile, low-pass filtered (a road cuts and
  *    fills, it does not follow every bump), plus an authored profile of climbs,
  *    descents and two blind crests. The result is then projected onto the HARD
@@ -104,106 +110,38 @@ import * as THREE from 'three';
 import type { GameContext, IRoadNetwork, RoadSample } from '../core/types';
 import { clamp, lerp, smoothstep } from '../core/types';
 import { createRoadMaterials, type RoadMaterials } from './roadMaterial';
-
-const DEG = Math.PI / 180;
-
-// ───────────────────────────────────────────────── authored circuit layout
-
-export interface Element {
-  name: string;
-  /** Straight length, metres (before SCALE). Mutually exclusive with `angle`. */
-  straight?: number;
-  /**
-   * Signed turn angle in degrees, as a HEADING increment: it is added straight
-   * onto θ = atan2(x', z') by `integrateLayout`.
-   *
-   * Heading increases from +Z toward +X, and +X is the driver's LEFT (see the
-   * HANDEDNESS block at the top of this file), so a POSITIVE `angle` is a turn
-   * to the driver's LEFT and produces a NEGATIVE `curvature`. The layout is
-   * authored as-is and is not being changed — this comment used to say
-   * "positive = right", which was the same left-handed error as everything else
-   * in this file and is the only thing about it that was wrong.
-   */
-  angle?: number;
-  /** Turn radius, metres (before SCALE). */
-  radius?: number;
-  /** Clothoid transition length at each end of the turn, metres (before SCALE). */
-  spiral?: number;
-  /**
-   * Tarmac half-width reached at the END of this element, metres. 3.2…4.3.
-   *
-   * These are *rural two-lane* numbers: a 3.2 m lane plus a 0.3 m edge strip
-   * gives a 6.4–7.0 m carriageway on the technical section and 8.5 m on the
-   * start/finish straight (a deliberate pit-apron width, not the default).
-   * Hard-capped by MAX_HALF_WIDTH below.
-   *
-   * These came down ~8 % from the previous pass, and the shoulder and verge came
-   * down with them — pass 03 was read by four of six critics as "a 20 m+ 4-lane
-   * motorway apron". The number they were reacting to is not `hw`: it is the
-   * total GREY width of tarmac + sealed shoulder + hardcore verge, which stood
-   * at 9.2 + 2×1.05 + 2×3.6 = 18.7 m, all of it in the same mid-grey. That total
-   * is now 8.5 + 2×0.85 + 2×2.9 = 16.0 m, and the outer 5.8 m of it is authored
-   * as soil and vegetation rather than sealed grey (see `makeVerge`). Nothing on
-   * this circuit may exceed MAX_HALF_WIDTH, because a road that fills 70 % of
-   * the frame destroys the scale of everything on it.
-   */
-  hw?: number;
-  /** Authored elevation change across the element, metres. */
-  rise?: number;
-  /** Raised-cosine crest peaking at the element midpoint, metres. */
-  crest?: number;
-  /** Length of that crest bump, metres. Shorter = blinder. */
-  crestLen?: number;
-  /** The closure solver is allowed to adjust this straight's length. */
-  free?: boolean;
-}
+import { getCircuitElements, getCircuitId, integrateLayout, layoutClosure } from './circuits';
 
 /**
- * Sum of signed angles is exactly +360°, so the heading closes on itself.
- * Radii/lengths are pre-SCALE; SCALE is tuned for a ~9.6 km lap that fits the
- * playfield with room for scenery.
+ * THE CIRCUIT SCHEMA AND THE AUTHORED LAYOUTS NOW LIVE IN `./circuits.ts`.
  *
- * The lengths and radii were solved offline (see `layoutClosure`) so that the
- * plan view very nearly closes; the two `free` straights — which are ~85° apart
- * in heading, so the 2×2 solve is well conditioned — take up the last few
- * metres exactly at boot.
+ * A second circuit is a second ELEMENT LIST, not new machinery, so the element
+ * schema — `Element`, `SCALE`, `DESIGN_DS`, `turnCurvature`, `integrateLayout`,
+ * `layoutClosure` — moved next to the data it describes. All of it is pure
+ * maths with no Three.js dependency, which is also what lets the main menu read
+ * the circuit list before the world exists.
+ *
+ * The move is structural, not cosmetic: the menu must know the selection before
+ * `RoadNetwork` is constructed (Terrain grading, Scatter and Props are all
+ * shaped around the road corridor and are built after it), and if `circuits.ts`
+ * imported a value back from this file the cycle would be real and would bite
+ * at module-evaluation time. It does not — the dependency runs one way.
+ *
+ * THERE IS NO RE-EXPORT SHIM HERE, DELIBERATELY. There was one — eleven names
+ * plus three types, forwarded "so any tooling that imported it from RoadNetwork
+ * keeps working" — and no such tooling existed: `src/ui/MainScreen.ts` imports
+ * from `./circuits` directly and `tools/probe71.mjs` imports
+ * `/src/world/circuits.ts` directly. In a repo whose whole history is a handful
+ * of commits, that was a compatibility layer for callers that have never
+ * existed, and its real effect was to make every one of those names reachable
+ * by two paths, which is how a schema starts to drift. Import from
+ * `./circuits`.
+ *
+ * `designCircuit` below calls `getCircuitElements()` exactly once. Nothing else
+ * in this file reads the selection.
  */
-export const CIRCUIT: Element[] = [
-  // ── WEST SIDE, running north: the blast. Gently downhill so the car is light
-  //    and fast into the braking zone. Widest tarmac on the lap.
-  { name: 'Start/Finish Straight', straight: 1150, hw: 4.25, rise: -18, free: true },
-  { name: 'T1 Gateway', radius: 185, angle: 85, spiral: 60, hw: 3.75, rise: -4 },
-  { name: 'T1 Exit', straight: 120, hw: 3.75 },
-  // ── NORTH SIDE, running east: the climb. Two long sweepers in opposition
-  //    gaining ~45 m and cresting blind at the top of the second one.
-  { name: 'T2 Long Ascent', radius: 520, angle: 55, spiral: 80, hw: 3.8, rise: 26 },
-  { name: 'T3 Skyline', radius: 560, angle: -55, spiral: 80, hw: 3.8, rise: 20, crest: 5, crestLen: 300 },
-  { name: 'Ridge Run', straight: 260, hw: 3.75, rise: -3 },
-  { name: 'T4 Cascade', radius: 240, angle: 95, spiral: 70, hw: 3.7, rise: -22 },
-  // ── EAST SIDE, running south: fast. A downhill straight, then a pair of
-  //    high-speed sweepers, the second one cresting mid-corner.
-  { name: 'Back Straight', straight: 380, hw: 3.85, rise: -16 },
-  { name: 'T5 Eagle', radius: 430, angle: 40, spiral: 70, hw: 3.8, rise: 8 },
-  { name: 'T6 Blind Crest', radius: 430, angle: -40, spiral: 70, hw: 3.8, rise: 18, crest: 5.5, crestLen: 340 },
-  // ── SOUTH-EAST: the technical section. Downhill hairpin, tight left, short
-  //    right — 150° − 100° + 40° nets the 90° the circuit needs, and none of it
-  //    is fast. Narrowest tarmac on the lap.
-  { name: 'T7 Hairpin', radius: 46, angle: 150, spiral: 26, hw: 3.40, rise: -12 },
-  { name: 'Hairpin Link', straight: 80, hw: 3.30 },
-  { name: 'T8 Corkscrew', radius: 58, angle: -100, spiral: 26, hw: 3.25, rise: 5 },
-  { name: 'Technical Link', straight: 70, hw: 3.35 },
-  { name: 'T9 Loop Exit', radius: 95, angle: 40, spiral: 30, hw: 3.50, rise: 6 },
-  // ── SOUTH SIDE, running west: long, open, quick. Two big opposed kinks.
-  { name: 'South Straight', straight: 430, hw: 3.80, rise: -14, free: true },
-  { name: 'T10 Rivage', radius: 320, angle: -40, spiral: 70, hw: 3.85, rise: 12 },
-  { name: 'T11 Rivage Two', radius: 320, angle: 40, spiral: 70, hw: 3.85, rise: -8 },
-  { name: 'T12 Final Corner', radius: 190, angle: 90, spiral: 55, hw: 3.75, rise: 2 },
-];
 
-/** Global size multiplier applied to all authored lengths and radii. */
-const SCALE = 1.42;
-/** Spacing of the design polyline / spline control points, metres. */
-const DESIGN_DS = 8;
+const DEG = Math.PI / 180;
 
 // Elevation shaping constants. These are road-engineering numbers, not taste:
 /**
@@ -268,8 +206,9 @@ const MAX_BANK = 7 * DEG;
 const BANK_GAIN = 12.5;
 /**
  * Hard bounds on tarmac half-width, metres. The authored `hw` field is clamped
- * to this in `RoadPath` after smoothing, so no amount of later editing of
- * CIRCUIT can put an eight-car-wide apron back on a rural circuit. 4.3 m is an
+ * to this in `RoadPath` after smoothing, so no amount of later editing of an
+ * element list in `circuits.ts` — nor the addition of a new circuit — can put
+ * an eight-car-wide apron back on a rural circuit. 4.3 m is an
  * 8.6 m carriageway — a wide two-lane road with a hard strip, and the widest
  * thing this world is allowed to contain. 3.15 m is a 6.3 m carriageway, which
  * is the tightest a road can be and still let two cars pass.
@@ -493,129 +432,43 @@ interface Design {
   y: Float64Array;
   z: Float64Array;
   hw: Float64Array;
+  /**
+   * RAW, UNGRADED ground height under each design point.
+   *
+   * Kept because `designCircuit` runs BEFORE `gradeTerrain()`, so this is the
+   * only moment the true earthworks depth can be measured. Ten kilobytes, and
+   * it saves `layoutStats()` from having to re-run the whole elevation solver
+   * against terrain that has since been flattened under the road — which is
+   * exactly the measurement error that makes a second layout look cheaper to
+   * build than it is.
+   */
+  raw: Float64Array;
+  /** Which layout this was built from. */
+  circuitId: string;
   /** Diagnostics only. */
   closure: number;
   freeAdjust: [number, number];
-}
-
-/** Curvature profile of one turn element: smoothstep clothoid in, hold, out. */
-function turnCurvature(u: number, len: number, spiral: number, kMax: number): number {
-  if (spiral <= 0) return kMax;
-  if (u < spiral) return kMax * smoothstep(0, 1, u / spiral);
-  if (u > len - spiral) return kMax * smoothstep(0, 1, (len - u) / spiral);
-  return kMax;
-}
-
-export interface IntegrateOut {
-  x: number[];
-  z: number[];
-  hw: number[];
-  /** authored elevation increment per sample, metres */
-  dy: number[];
-  /** where the lap ends up — should be (0,0) with heading 2π */
-  end: { x: number; z: number; heading: number };
-  /** unit direction of each free straight */
-  freeDir: { x: number; z: number }[];
-}
-
-/** Integrate the element schema into a plan-view polyline. */
-export function integrateLayout(circuit: Element[], freeLen: number[], collect: boolean): IntegrateOut {
-  const out: IntegrateOut = {
-    x: [], z: [], hw: [], dy: [],
-    end: { x: 0, z: 0, heading: 0 },
-    freeDir: [],
-  };
-  let x = 0, z = 0, heading = 0;
-  let hwPrev = circuit[circuit.length - 1].hw ?? 8;
-  let freeIdx = 0;
-
-  for (const e of circuit) {
-    const isTurn = e.angle !== undefined;
-    const A = (e.angle ?? 0) * DEG;
-    const R = (e.radius ?? 0) * SCALE;
-    const spiral = (e.spiral ?? 0) * SCALE;
-    let len: number;
-    let kMax = 0;
-    if (isTurn) {
-      // total heading = kMax * (arc + spiral), so len = R|A| + spiral
-      len = R * Math.abs(A) + spiral;
-      kMax = Math.sign(A) / R;
-    } else {
-      len = (e.free ? freeLen[freeIdx] : (e.straight ?? 0) * SCALE);
-    }
-    if (e.free && !isTurn) {
-      out.freeDir.push({ x: Math.sin(heading), z: Math.cos(heading) });
-      freeIdx++;
-    }
-
-    const steps = Math.max(1, Math.round(len / DESIGN_DS));
-    const du = len / steps;
-    const hwTarget = e.hw ?? hwPrev;
-    const crest = e.crest ?? 0;
-    const crestLen = Math.min(len, e.crestLen ?? 380);
-    const crestS0 = (len - crestLen) * 0.5;
-
-    for (let s = 0; s < steps; s++) {
-      const u = s * du;
-      if (collect) {
-        out.x.push(x);
-        out.z.push(z);
-        out.hw.push(lerp(hwPrev, hwTarget, (u + du) / len));
-        // authored elevation: constant grade over the element plus a crest bump
-        let d = ((e.rise ?? 0) * du) / len;
-        if (crest > 0) {
-          const c0 = clamp((u - crestS0) / crestLen, 0, 1);
-          const c1 = clamp((u + du - crestS0) / crestLen, 0, 1);
-          const bump = (p: number) => crest * 0.5 * (1 - Math.cos(Math.PI * 2 * p));
-          d += bump(c1) - bump(c0);
-        }
-        out.dy.push(d);
-      }
-      // midpoint integration of the heading/position ODE
-      const kMid = isTurn ? turnCurvature(u + du * 0.5, len, spiral, kMax) : 0;
-      const hMid = heading + kMid * du * 0.5;
-      x += Math.sin(hMid) * du;
-      z += Math.cos(hMid) * du;
-      heading += kMid * du;
-    }
-    hwPrev = hwTarget;
-  }
-  out.end.x = x; out.end.z = z; out.end.heading = heading;
-  return out;
+  /** Conditioning of the 2×2 closure solve; see circuits.ts limit 3. */
+  det: number;
+  /** Solved lengths of the two `free` straights, metres. */
+  freeLens: number[];
 }
 
 /**
- * Solve the two `free` straights so the lap closes exactly. Position closure is
- * *linear* in those lengths (the headings are fixed by the curvature schedule
- * and are independent of how long the straights are), so a single 2×2 solve is
- * exact — no iteration, no drift at the seam.
- */
-export function layoutClosure(circuit: Element[]): { lens: number[]; residual: number; adjust: number[] } {
-  const nominal: number[] = [];
-  for (const e of circuit) if (e.free && e.angle === undefined) nominal.push((e.straight ?? 0) * SCALE);
-  const probe = integrateLayout(circuit, nominal, false);
-  const d0 = probe.freeDir[0], d1 = probe.freeDir[1];
-  const det = d0 && d1 ? d0.x * d1.z - d0.z * d1.x : 0;
-  let a0 = 0, a1 = 0;
-  if (Math.abs(det) > 1e-3) {
-    const rx = -probe.end.x, rz = -probe.end.z;
-    a0 = (rx * d1.z - rz * d1.x) / det;
-    a1 = (rz * d0.x - rx * d0.z) / det;
-  }
-  return {
-    lens: [Math.max(80, nominal[0] + a0), Math.max(80, nominal[1] + a1)],
-    residual: Math.hypot(probe.end.x, probe.end.z),
-    adjust: [a0, a1],
-  };
-}
-
-/**
- * Build the design polyline: integrate the schema, close it, then shape the
- * elevation profile against the terrain.
+ * Build the design polyline: fetch the SELECTED circuit's element list,
+ * integrate the schema, close it, then shape the elevation profile against the
+ * terrain.
+ *
+ * `getCircuitElements()` is the one and only read of the circuit selection in
+ * this file. Everything downstream — the spline, the frame table, the
+ * checkpoints, the corridor grading, the ribbons — is derived from the design
+ * it returns and is entirely layout-agnostic.
  */
 export function designCircuit(sampleHeight: (x: number, z: number) => number): Design {
-  const cl = layoutClosure(CIRCUIT);
-  const path = integrateLayout(CIRCUIT, cl.lens, true);
+  const circuitId = getCircuitId();
+  const circuit = getCircuitElements(circuitId);
+  const cl = layoutClosure(circuit);
+  const path = integrateLayout(circuit, cl.lens, true);
   const n = path.x.length;
 
   const x = new Float64Array(n), z = new Float64Array(n), hw = new Float64Array(n);
@@ -681,9 +534,11 @@ export function designCircuit(sampleHeight: (x: number, z: number) => number): D
   limitGrade(ys, seglen, MAX_GRADE, 4000);
 
   return {
-    n, x, y: ys, z, hw,
+    n, x, y: ys, z, hw, raw, circuitId,
     closure: cl.residual,
     freeAdjust: [cl.adjust[0] ?? 0, cl.adjust[1] ?? 0],
+    det: cl.det,
+    freeLens: cl.lens,
   };
 }
 
@@ -1610,8 +1465,11 @@ export class RoadNetwork implements IRoadNetwork {
   readonly object = new THREE.Group();
   readonly checkpoints: number[] = [];
   readonly length: number;
+  /** Which layout this world was built from. Diagnostics and the HUD-free UI. */
+  readonly circuitId: string;
 
   private path: RoadPath;
+  private design: Design;
   private mats: RoadMaterials;
   private geoms: THREE.BufferGeometry[] = [];
   private wet = 0;
@@ -1625,6 +1483,8 @@ export class RoadNetwork implements IRoadNetwork {
 
   constructor(private ctx: GameContext) {
     const design = designCircuit((x, z) => ctx.terrain.sampleHeight(x, z));
+    this.design = design;
+    this.circuitId = design.circuitId;
     this.path = new RoadPath(design);
     this.length = this.path.length;
 
@@ -1818,13 +1678,134 @@ export class RoadNetwork implements IRoadNetwork {
 
   // ── diagnostics (used by the offline layout validator) ───────────────────
   get pathRef(): RoadPath { return this.path; }
+
+  /**
+   * Everything `tools/probe71.mjs` needs to accept or reject a layout, measured
+   * on the circuit that was ACTUALLY BUILT.
+   *
+   * This exists instead of calling `circuitReport()` from a probe for one
+   * reason: `circuitReport` re-runs `designCircuit`, which samples
+   * `terrain.sampleHeight` — and by the time anything can reach the game from
+   * outside, `gradeTerrain()` has already flattened a 20 m corridor under the
+   * road. Cut and fill measured that way is measured against ground the road
+   * itself levelled, so it reads far shallower than it is. The raw profile
+   * retained on the `Design` is the pre-grading truth, and it is free.
+   *
+   * On demand, never at boot: the self-approach search is O(n²) in the frame
+   * count and nothing in the game needs it.
+   */
+  layoutStats(): Record<string, number | string> {
+    const p = this.path, d = this.design;
+    const n = p.count, ds = p.ds;
+
+    let minR = Infinity, maxGrade = 0, maxKv = 0;
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    let minY = Infinity, maxY = -Infinity;
+    let maxBankDeg = 0, kerbMetres = 0, bothKerbMetres = 0, minHW = Infinity, maxHW = 0;
+    for (let i = 0; i < n; i++) {
+      const k = Math.abs(p.cur[i]);
+      if (k > 1e-6) minR = Math.min(minR, 1 / k);
+      maxGrade = Math.max(maxGrade, Math.abs(p.tan[i * 3 + 1]));
+      const j = (i + 1) % n;
+      maxKv = Math.max(maxKv, Math.abs(p.tan[j * 3 + 1] - p.tan[i * 3 + 1]) / ds);
+      const x = p.pos[i * 3], y = p.pos[i * 3 + 1], z = p.pos[i * 3 + 2];
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      maxBankDeg = Math.max(maxBankDeg, (Math.abs(p.bnk[i]) * 180) / Math.PI);
+      if (p.kbL[i] > 0.02 || p.kbR[i] > 0.02) kerbMetres += ds;
+      if (p.kbL[i] > 0.02 && p.kbR[i] > 0.02) bothKerbMetres += ds;
+      minHW = Math.min(minHW, p.wid[i]); maxHW = Math.max(maxHW, p.wid[i]);
+    }
+
+    // Earthworks against the RAW ground, sampled before the corridor grading.
+    let maxCut = 0, sumCut = 0;
+    for (let i = 0; i < d.n; i++) {
+      const c = Math.abs(d.y[i] - d.raw[i]);
+      sumCut += c;
+      if (c > maxCut) maxCut = c;
+    }
+
+    // Closest approach between points more than 220 m apart along the lap — the
+    // self-intersection sniffer. Anything under CELL (48 m) aliases in
+    // `project()`; the design floor is 120 m.
+    let minApproach = Infinity, approachA = 0, approachB = 0;
+    const stride = Math.max(1, Math.round(6 / ds));
+    for (let i = 0; i < n; i += stride) {
+      for (let j = i + stride; j < n; j += stride) {
+        const alongGap = Math.min((j - i) * ds, p.length - (j - i) * ds);
+        if (alongGap < 220) continue;
+        const d2 = (p.pos[i * 3] - p.pos[j * 3]) ** 2 + (p.pos[i * 3 + 2] - p.pos[j * 3 + 2]) ** 2;
+        if (d2 < minApproach) { minApproach = d2; approachA = i * ds; approachB = j * ds; }
+      }
+    }
+
+    // Half-width at the start grid, which spans s ∈ [−45, 0]. Traffic's
+    // `gridSlot` needs ≥ 2.92 m here or cars are placed off the tarmac.
+    let gridMinHW = Infinity, gridMaxCurv = 0;
+    for (let s = -45; s <= 0; s += 3) {
+      const idx = ((Math.round(p.wrap(s) / ds) % n) + n) % n;
+      gridMinHW = Math.min(gridMinHW, p.wid[idx]);
+      gridMaxCurv = Math.max(gridMaxCurv, Math.abs(p.cur[idx]));
+    }
+
+    return {
+      circuitId: d.circuitId,
+      lengthKm: p.length / 1000,
+      frames: n,
+      designPoints: d.n,
+      closureResidualPreSolve: d.closure,
+      closureDet: d.det,
+      freeLen0: d.freeLens[0] ?? 0,
+      freeLen1: d.freeLens[1] ?? 0,
+      freeAdjust0: d.freeAdjust[0],
+      freeAdjust1: d.freeAdjust[1],
+      seamCurvatureStep: Math.abs(p.cur[0] - p.cur[n - 1]),
+      minRadius: minR,
+      maxGradePct: maxGrade * 100,
+      maxVerticalCurvature: maxKv,
+      maxCutFill: maxCut,
+      meanCutFill: sumCut / d.n,
+      elevationRange: maxY - minY,
+      extentX: maxX - minX,
+      extentZ: maxZ - minZ,
+      boundsMaxAbsX: Math.max(Math.abs(minX), Math.abs(maxX)),
+      boundsMaxAbsZ: Math.max(Math.abs(minZ), Math.abs(maxZ)),
+      minSelfApproach: Math.sqrt(minApproach),
+      selfApproachAtA: approachA,
+      selfApproachAtB: approachB,
+      maxBankDeg,
+      kerbMetres,
+      bothSidesKerbMetres: bothKerbMetres,
+      minHalfWidth: minHW,
+      maxHalfWidth: maxHW,
+      gridMinHalfWidth: gridMinHW,
+      gridMaxCurvature: gridMaxCurv,
+      gradedWith: this.gradedWith,
+    };
+  }
 }
 
 /**
  * Offline layout report — not used by the game, but keeps the authored circuit
  * honest. Returns length, extents, tightest radius, steepest grade, worst
  * vertical curvature, earthworks depth and the closest non-adjacent approach
- * (a self-intersection sniffer).
+ * (a self-intersection sniffer). It reports whichever circuit is SELECTED, and
+ * additionally estimates the triangle and draw-call budget, which is why it is
+ * kept alongside `RoadNetwork.layoutStats()` rather than replaced by it.
+ *
+ * TWO CAVEATS, both of which have misled a measurement before.
+ *
+ *  · `closureResidual` is the PRE-SOLVE residual. It is a diagnostic, not a
+ *    closure check — a layout whose free straights are near-parallel, or whose
+ *    solve lands under the 80 m clamp, reports a small residual and still does
+ *    not close. `validateCircuit()` in circuits.ts is the real check.
+ *  · This re-runs `designCircuit`, so `maxCutFill` is measured against whatever
+ *    `sampleHeight` returns NOW. Called from anywhere the game is already
+ *    running, that is terrain the road has itself flattened, and the earthworks
+ *    read far shallower than they are. Use `RoadNetwork.layoutStats()` for a
+ *    cut/fill number — it measures against the raw profile captured before
+ *    `gradeTerrain()` ran.
  */
 export function circuitReport(sampleHeight: (x: number, z: number) => number): Record<string, number> {
   const d = designCircuit(sampleHeight);

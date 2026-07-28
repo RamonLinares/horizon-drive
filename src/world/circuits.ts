@@ -1,0 +1,1218 @@
+/**
+ * circuits.ts — the circuit SCHEMA, the authored LAYOUTS, and the selection.
+ *
+ * ── Why this file exists, and why the schema lives HERE rather than in
+ *    RoadNetwork.ts ────────────────────────────────────────────────────────
+ *
+ * A second circuit is a second ELEMENT LIST. It is authored data, not new
+ * machinery: `integrateLayout` turns a list of highway-design elements into a
+ * plan-view polyline and `layoutClosure` solves the two `free` straights so the
+ * lap closes exactly. Both are pure maths with no Three.js dependency, so they
+ * are the *schema*, and the schema belongs next to the data it describes.
+ *
+ * Putting them here is also the structural fix for an import cycle. The main
+ * menu must read the circuit list and the current selection BEFORE the world is
+ * built, and RoadNetwork must read the selection while building it. If this
+ * module imported a value back from RoadNetwork.ts the cycle would be real and
+ * would bite at module-evaluation time. It does not: `RoadNetwork.ts` imports
+ * from here and re-exports the schema unchanged so older tooling keeps working,
+ * and nothing here imports anything at all.
+ *
+ * That last point is deliberate. This module has ZERO imports — not even
+ * `../core/types` for `clamp`/`lerp`/`smoothstep`, which are three lines each
+ * and are copied below. `core/types.ts` imports THREE; the offline props-LOD
+ * harness (`tools/lodharness/run.mjs`) runs under plain Node with no dev
+ * server, no GL, no `window` and no `localStorage`, and it constructs
+ * `RoadNetwork` directly. Keeping this file dependency-free, and guarding every
+ * storage access on `typeof window`, is what lets the same circuit lookup serve
+ * the browser, the harness and the offline validator in `tools/probe71.mjs`.
+ *
+ * ── The nine limits a layout must respect ─────────────────────────────────
+ *
+ * All of these fail SILENTLY — they produce a plausible-looking road with a
+ * several-hundred-metre kink at s=0, or an erased crest, rather than an error.
+ * `validateCircuit()` at the bottom of this file checks the first five at
+ * module load; the rest are measured by `circuitReport()` and `probe71`.
+ *
+ *  1. Σ angle must be exactly ±360, or the heading does not close and the
+ *     periodic spline joins two mismatched tangents at s=0.
+ *  2. EXACTLY TWO elements with `free && angle === undefined`. Fewer and
+ *     `freeDir[1]` is undefined → det = 0 → no adjustment → the lap does not
+ *     close. More and the third onwards are silently ignored.
+ *  3. The two free straights must not be near-parallel. `layoutClosure` guards
+ *     at |det| > 1e-3; the design floor here is 0.35.
+ *  4. Both SOLVED free lengths must clear the `Math.max(80, …)` clamp, which
+ *     otherwise absorbs a negative solve and the lap does not close. Design
+ *     floor: 150 m.
+ *  5. radius·|angle|·π/180 ≥ spiral. `turnCurvature` tests the ramp-in branch
+ *     first, so a spiral longer than the arc means the ramp-out never runs and
+ *     the element delivers the wrong total heading — which breaks limit 1
+ *     without breaking the Σ angle arithmetic, i.e. invisibly.
+ *  6. Crest amplitude ≤ 0.0032·(crestLen/2π)², or `limitVerticalCurvature`
+ *     flattens it away. Anything under ~190 m of `crestLen` is erased.
+ *  7. Minimum non-adjacent self-approach ≥ 120 m. `RoadPath.project` searches a
+ *     3×3 box of 48 m cells and takes the globally nearest frame with no
+ *     along-track continuity check, so two runs closer than that alias and
+ *     progress, off-track detection and every AI query snap to the wrong
+ *     branch.
+ *  8. Recentred plan max(|x|,|z|) + the 26 m batter < 1690 m, because
+ *     Terrain's far-field cross-fade uses the CHEBYSHEV radius, not hypot.
+ *  9. ≥ 60 m of near-straight tarmac at s ∈ [−45, 0] with hw ≥ 3.0, for the
+ *     start grid, the keep-clear volume and the pit wall.
+ *
+ * ── One property of the schema that is not obvious ────────────────────────
+ *
+ * THE SOLVED LENGTHS OF THE TWO `free` STRAIGHTS ARE INVARIANT TO THEIR OWN
+ * AUTHORED `straight` VALUES. `layoutClosure` integrates with the nominals,
+ * then solves the adjustment so `nominal + a` closes — so perturbing a nominal
+ * by δ changes the residual by δ·dir and changes `a` by exactly −δ. The two
+ * free straights' real lengths are determined ENTIRELY by the other elements.
+ *
+ * The Grand Prix layout's `Start/Finish Straight` is authored 1150 (= 1633 m
+ * after SCALE) and ships at 2137 m. You cannot author a main-straight length;
+ * you can only author WHERE THE START/FINISH LINE SITS INSIDE IT, by putting a
+ * fixed straight immediately before the seam. That is what the Club layout's
+ * `Approach` element is for, and it is why the Club grid sits on true straight
+ * where the GP grid sits on T12's exit clothoid.
+ */
+
+// ───────────────────────────────────────────────── local maths
+//
+// Copies of core/types.ts's helpers, verbatim. See the header for why this
+// module must not import anything.
+
+const DEG = Math.PI / 180;
+const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+const smoothstep = (e0: number, e1: number, x: number) => {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+
+// ───────────────────────────────────────────────── the element schema
+
+export interface Element {
+  name: string;
+  /** Straight length, metres (before SCALE). Mutually exclusive with `angle`. */
+  straight?: number;
+  /**
+   * Signed turn angle in degrees, as a HEADING increment: it is added straight
+   * onto θ = atan2(x', z') by `integrateLayout`.
+   *
+   * Heading increases from +Z toward +X, and +X is the driver's LEFT (see the
+   * HANDEDNESS block at the top of RoadNetwork.ts), so a POSITIVE `angle` is a
+   * turn to the driver's LEFT and produces a NEGATIVE `curvature`.
+   */
+  angle?: number;
+  /** Turn radius, metres (before SCALE). */
+  radius?: number;
+  /** Clothoid transition length at each end of the turn, metres (before SCALE). */
+  spiral?: number;
+  /**
+   * Tarmac half-width reached at the END of this element, metres. 3.2…4.3.
+   *
+   * These are *rural two-lane* numbers: a 3.2 m lane plus a 0.3 m edge strip
+   * gives a 6.4–7.0 m carriageway on the technical section and 8.5 m on the
+   * start/finish straight (a deliberate pit-apron width, not the default).
+   * Hard-capped by MAX_HALF_WIDTH in RoadNetwork.ts, so no amount of editing
+   * here can put an eight-car-wide apron back on a rural circuit.
+   */
+  hw?: number;
+  /** Authored elevation change across the element, metres. */
+  rise?: number;
+  /** Raised-cosine crest peaking at the element midpoint, metres. */
+  crest?: number;
+  /** Length of that crest bump, metres. Shorter = blinder — but see limit 6. */
+  crestLen?: number;
+  /** The closure solver is allowed to adjust this straight's length. */
+  free?: boolean;
+}
+
+/** Global size multiplier applied to all authored lengths and radii. */
+export const SCALE = 1.42;
+/** Spacing of the design polyline / spline control points, metres. */
+export const DESIGN_DS = 8;
+
+/**
+ * Curvature profile of one turn element: smoothstep clothoid in, hold, out.
+ *
+ * The two ramps each deliver exactly half of kMax·spiral (∫₀¹ 3t²−2t³ dt = ½),
+ * so the element's total heading change is kMax·(len − spiral) = kMax·R·|A| = A
+ * EXACTLY, with no quadrature error. That exactness is what lets limit 1 be an
+ * equality rather than a tolerance — and why limit 5 matters: if spiral > arc
+ * the ramp-in test wins on the whole element and the identity breaks.
+ */
+export function turnCurvature(u: number, len: number, spiral: number, kMax: number): number {
+  if (spiral <= 0) return kMax;
+  if (u < spiral) return kMax * smoothstep(0, 1, u / spiral);
+  if (u > len - spiral) return kMax * smoothstep(0, 1, (len - u) / spiral);
+  return kMax;
+}
+
+export interface IntegrateOut {
+  x: number[];
+  z: number[];
+  hw: number[];
+  /** authored elevation increment per sample, metres */
+  dy: number[];
+  /** where the lap ends up — should be (0,0) with heading ±2π */
+  end: { x: number; z: number; heading: number };
+  /** unit direction of each free straight */
+  freeDir: { x: number; z: number }[];
+}
+
+/** Integrate the element schema into a plan-view polyline. */
+export function integrateLayout(circuit: Element[], freeLen: number[], collect: boolean): IntegrateOut {
+  const out: IntegrateOut = {
+    x: [], z: [], hw: [], dy: [],
+    end: { x: 0, z: 0, heading: 0 },
+    freeDir: [],
+  };
+  let x = 0, z = 0, heading = 0;
+  let hwPrev = circuit[circuit.length - 1].hw ?? 8;
+  let freeIdx = 0;
+
+  for (const e of circuit) {
+    const isTurn = e.angle !== undefined;
+    const A = (e.angle ?? 0) * DEG;
+    const R = (e.radius ?? 0) * SCALE;
+    const spiral = (e.spiral ?? 0) * SCALE;
+    let len: number;
+    let kMax = 0;
+    if (isTurn) {
+      // total heading = kMax * (arc + spiral), so len = R|A| + spiral
+      len = R * Math.abs(A) + spiral;
+      kMax = Math.sign(A) / R;
+    } else {
+      len = (e.free ? freeLen[freeIdx] : (e.straight ?? 0) * SCALE);
+    }
+    if (e.free && !isTurn) {
+      out.freeDir.push({ x: Math.sin(heading), z: Math.cos(heading) });
+      freeIdx++;
+    }
+
+    const steps = Math.max(1, Math.round(len / DESIGN_DS));
+    const du = len / steps;
+    const hwTarget = e.hw ?? hwPrev;
+    const crest = e.crest ?? 0;
+    const crestLen = Math.min(len, e.crestLen ?? 380);
+    const crestS0 = (len - crestLen) * 0.5;
+
+    for (let s = 0; s < steps; s++) {
+      const u = s * du;
+      if (collect) {
+        out.x.push(x);
+        out.z.push(z);
+        out.hw.push(lerp(hwPrev, hwTarget, (u + du) / len));
+        // authored elevation: constant grade over the element plus a crest bump
+        let d = ((e.rise ?? 0) * du) / len;
+        if (crest > 0) {
+          const c0 = clamp((u - crestS0) / crestLen, 0, 1);
+          const c1 = clamp((u + du - crestS0) / crestLen, 0, 1);
+          const bump = (p: number) => crest * 0.5 * (1 - Math.cos(Math.PI * 2 * p));
+          d += bump(c1) - bump(c0);
+        }
+        out.dy.push(d);
+      }
+      // midpoint integration of the heading/position ODE
+      const kMid = isTurn ? turnCurvature(u + du * 0.5, len, spiral, kMax) : 0;
+      const hMid = heading + kMid * du * 0.5;
+      x += Math.sin(hMid) * du;
+      z += Math.cos(hMid) * du;
+      heading += kMid * du;
+    }
+    hwPrev = hwTarget;
+  }
+  out.end.x = x; out.end.z = z; out.end.heading = heading;
+  return out;
+}
+
+/**
+ * Solve the two `free` straights so the lap closes exactly. Position closure is
+ * *linear* in those lengths (the headings are fixed by the curvature schedule
+ * and are independent of how long the straights are), so a single 2×2 solve is
+ * exact — no iteration, no drift at the seam.
+ *
+ * NOTE the `residual` this returns is the PRE-SOLVE error. It is a diagnostic,
+ * not a closure check — a layout whose free straights are near-parallel, or
+ * whose solve lands under the 80 m clamp, reports a small residual and still
+ * does not close. `validateCircuit()` is the real check.
+ */
+export function layoutClosure(circuit: Element[]): {
+  lens: number[]; residual: number; adjust: number[]; det: number; nominal: number[];
+} {
+  const nominal: number[] = [];
+  for (const e of circuit) if (e.free && e.angle === undefined) nominal.push((e.straight ?? 0) * SCALE);
+  const probe = integrateLayout(circuit, nominal, false);
+  const d0 = probe.freeDir[0], d1 = probe.freeDir[1];
+  const det = d0 && d1 ? d0.x * d1.z - d0.z * d1.x : 0;
+  let a0 = 0, a1 = 0;
+  if (Math.abs(det) > 1e-3) {
+    const rx = -probe.end.x, rz = -probe.end.z;
+    a0 = (rx * d1.z - rz * d1.x) / det;
+    a1 = (rz * d0.x - rx * d0.z) / det;
+  }
+  return {
+    lens: [Math.max(80, nominal[0] + a0), Math.max(80, nominal[1] + a1)],
+    residual: Math.hypot(probe.end.x, probe.end.z),
+    adjust: [a0, a1],
+    det,
+    nominal,
+  };
+}
+
+// ───────────────────────────────────────────────── layout 1: Ashcombe GP
+
+/**
+ * ASHCOMBE GRAND PRIX — the original circuit, unchanged.
+ *
+ * 19 elements, 12 turns, Σangle = +360 (ANTICLOCKWISE). 9.959 km in plan and
+ * 10.037 km as built — the relief is what makes up the difference. Tightest
+ * radius 65 m, 222 m of road relief, 2737 × 2778 m of playfield. Measured
+ * character: 71 % of the lap at v-max, one heavy braking zone in ten
+ * kilometres, only 5 % of the lap kerbed. A flat-out alpine grand-prix circuit
+ * — the drama is elevation and commitment, not brakes.
+ *
+ * Its authored elevation is largely *overwritten*: the 16 % grade cap is
+ * saturated across 41 % of the lap, so on this layout the terrain, not the
+ * author, decides the profile.
+ */
+const CIRCUIT_GP: Element[] = [
+  // ── WEST SIDE, running north: the blast. Gently downhill so the car is light
+  //    and fast into the braking zone. Widest tarmac on the lap.
+  { name: 'Start/Finish Straight', straight: 1150, hw: 4.25, rise: -18, free: true },
+  { name: 'T1 Gateway', radius: 185, angle: 85, spiral: 60, hw: 3.75, rise: -4 },
+  { name: 'T1 Exit', straight: 120, hw: 3.75 },
+  // ── NORTH SIDE, running east: the climb. Two long sweepers in opposition
+  //    gaining ~45 m and cresting blind at the top of the second one.
+  { name: 'T2 Long Ascent', radius: 520, angle: 55, spiral: 80, hw: 3.8, rise: 26 },
+  { name: 'T3 Skyline', radius: 560, angle: -55, spiral: 80, hw: 3.8, rise: 20, crest: 5, crestLen: 300 },
+  { name: 'Ridge Run', straight: 260, hw: 3.75, rise: -3 },
+  { name: 'T4 Cascade', radius: 240, angle: 95, spiral: 70, hw: 3.7, rise: -22 },
+  // ── EAST SIDE, running south: fast. A downhill straight, then a pair of
+  //    high-speed sweepers, the second one cresting mid-corner.
+  { name: 'Back Straight', straight: 380, hw: 3.85, rise: -16 },
+  { name: 'T5 Eagle', radius: 430, angle: 40, spiral: 70, hw: 3.8, rise: 8 },
+  { name: 'T6 Blind Crest', radius: 430, angle: -40, spiral: 70, hw: 3.8, rise: 18, crest: 5.5, crestLen: 340 },
+  // ── SOUTH-EAST: the technical section. Downhill hairpin, tight left, short
+  //    right — 150° − 100° + 40° nets the 90° the circuit needs, and none of it
+  //    is fast. Narrowest tarmac on the lap.
+  { name: 'T7 Hairpin', radius: 46, angle: 150, spiral: 26, hw: 3.40, rise: -12 },
+  { name: 'Hairpin Link', straight: 80, hw: 3.30 },
+  { name: 'T8 Corkscrew', radius: 58, angle: -100, spiral: 26, hw: 3.25, rise: 5 },
+  { name: 'Technical Link', straight: 70, hw: 3.35 },
+  { name: 'T9 Loop Exit', radius: 95, angle: 40, spiral: 30, hw: 3.50, rise: 6 },
+  // ── SOUTH SIDE, running west: long, open, quick. Two big opposed kinks.
+  { name: 'South Straight', straight: 430, hw: 3.80, rise: -14, free: true },
+  { name: 'T10 Rivage', radius: 320, angle: -40, spiral: 70, hw: 3.85, rise: 12 },
+  { name: 'T11 Rivage Two', radius: 320, angle: 40, spiral: 70, hw: 3.85, rise: -8 },
+  { name: 'T12 Final Corner', radius: 190, angle: 90, spiral: 55, hw: 3.75, rise: 2 },
+];
+
+// ───────────────────────────────────────────────── layout 2: Ashcombe Club
+
+/**
+ * ASHCOMBE CLUB — a second LAYOUT OF THE SAME VENUE.
+ *
+ * Both circuits sit on one heightfield, and Props bakes "ASHCOMBE CIRCUIT" into
+ * the gantry banner and the trackside sign, so these are deliberately two
+ * layouts of one venue — which is what real circuits do (Silverstone GP /
+ * National), costs nothing, and means no one has to edit Props.ts.
+ *
+ * The Club layout is the deliberate INVERSE of the GP on every axis that
+ * changes how you drive it: half the length, four times the corner rate
+ * (`countCorners`: 11 in 4.77 km against 6 in 10.04 km), opposite rotation,
+ * three times the braking density, one third the relief but three times the
+ * local grade, four times the kerbing. Σangle = −360 (CLOCKWISE), which also
+ * exercises the mirrored-handedness paths in Traffic's racing-line builder for
+ * the first time — that code re-derives handedness empirically by summing
+ * right × tangent over the whole circuit, so it is handled by construction, but
+ * this is the first layout that actually tests it.
+ *
+ * The result that matters artistically: the GP saturates the 16 % grade cap
+ * across 41 % of its lap, so the terrain overwrites the author. On the Club the
+ * cap never binds, so the authored elevation is most of what you actually
+ * drive.
+ *
+ * BE CAREFUL WHICH STATISTIC IS QUOTED FOR THAT, because the obvious one is a
+ * coincidence. This block used to read "MEASURED max grade 10.0 %, exactly the
+ * authored figure at T6 — so the authored elevation is what you actually
+ * drive". Both halves are wrong: the built maximum is 9.99 % and T6's authored
+ * grade is −19 m over 186 m = 10.2 %, so the two are near each other by luck,
+ * and in any case a single extremum says nothing about whether the profile in
+ * between is the author's. The honest statistic is the CORRELATION between the
+ * authored profile and the built one over the whole lap: MEASURED r = +0.923
+ * (R² 0.852) on the Club against r = −0.586 on the GP, where the solver has
+ * inverted the author outright. That is the claim, and it is a claim about
+ * 4.8 km of road rather than about one number agreeing with another number.
+ * `tools/probe71.mjs` computes both every run, so neither figure can drift from
+ * the road it describes.
+ *
+ * It is also a cheaper road to build: mean cut/fill 8.8 m against the GP's
+ * 19.9 m, worst 18.3 m against 79.2 m.
+ *
+ * As built: 4.771 km, 12 turn ELEMENTS (11 corners a driver would count — see
+ * `countCorners`), R_min 57 m, 49 m of relief, 1303 × 1576 m of playfield
+ * (Chebyshev radius 788 m against a 1690 m wall), 1050 m of kerbing.
+ *
+ * ── THE VALLEY FLOOR IS THE IDENTITY, AND IT IS A DECISION, NOT AN OVERSIGHT
+ *
+ * This layout never leaves the valley. Its built elevation occupies a 49 m band
+ * (roughly y = 4 to 53) in a world whose terrain runs about −20 to 262 m; the
+ * GP's road spans 222 m of relief. Chebyshev radius 788 m against the GP's
+ * 1389 m inside a 1690 m far-field wall, so the Club occupies about 15 % of the
+ * plan area (1303 × 1576 m against 2737 × 2778 m). The visible
+ * cost is real and was measured: driven frames at s = 2385, 2464 and 3145 show
+ * distant low mountains and cut slopes and nothing else — never a ridge, never
+ * a view down onto another part of the lap.
+ *
+ * WHAT IS NOT A COST, THOUGH, IS TRACKSIDE CONTENT, and this was very nearly
+ * recorded the other way round. The raw figure — 1187 prop instances per km
+ * against the GP's 1622, i.e. 27 % fewer — reads as a second circuit shipping
+ * visibly cheaper than the first. It is not. `tools/probe71.mjs` now diffs the
+ * built scene by mesh name across every layout, and the result is that NOTHING
+ * declines to place: every named structure exists on both. The whole gap is
+ * safety furniture —
+ *
+ *     guardrail + delineators + guide posts    GP 1444/km    Club  793/km
+ *     everything else                          GP  177/km    Club  394/km
+ *
+ * — so once the barriers are set aside the Club carries 2.2× the GP's trackside
+ * content per kilometre, and the barrier count is not an art decision at all:
+ * guardrail follows the drop, and this layout's mean cut/fill is 8.8 m against
+ * the GP's 19.9 m. There is less to fall off, so there is less to fall off it
+ * into. (One structure genuinely is absent by construction: a road that hugs
+ * the floor never builds a 40 m span whose mean embankment clears
+ * `buildValleyBridge`'s 2.2 m threshold. That is inferred from the gate, not
+ * measured — the bridge shares a material batch and has no name of its own in
+ * the diff.)
+ *
+ * That is accepted deliberately, and here is what it buys, because the trade is
+ * not one-sided: staying on the floor is precisely WHY 85 % of this layout's
+ * built profile is authored rather than inherited (r = +0.920 above), why its
+ * mean cut/fill is 8.8 m against 19.9 m, and why the grade cap never binds. Put
+ * the same 4.8 km up a flank and the solver takes the profile back — that is
+ * exactly what happened to the GP, whose authored elevation the terrain
+ * inverts. A designed circuit and a scenic one are, on this heightfield, close
+ * to mutually exclusive at this length.
+ *
+ * So: the Grand Prix is the layout you drive for the view, and the Club is the
+ * layout you drive for the road. If a future edit wants vistas here, the thing
+ * to change is the LENGTH — a longer Club could afford to climb — not the
+ * elevation band of this one.
+ *
+ * Element-by-element intent (real metres are after SCALE = 1.42; vmax is the
+ * quasi-static √(1.35 g R) limit):
+ *
+ *   Pit Straight  448 m  free — SOLVED, not authored (see the header). With
+ *                 `Approach` it makes 647 m of continuous straight and the
+ *                 start/finish line sits 199 m into it. A quarter of the GP's
+ *                 main straight: the speedo peaks but never plateaus.
+ *   T1 Cutting    361 m  R170  171 km/h — the first hard stop, 275→171. A long
+ *                 48 m spiral so the entry is progressive, not a wall.
+ *   T2 Snap        96 m  R107  135 km/h — an immediate counter-flick out of T1:
+ *                 a direction change while still shedding speed, which is the
+ *                 one thing the GP layout never asks for.
+ *   T3 Millpond   162 m  R57    99 km/h — 135° hairpin, the tightest radius on
+ *                 either circuit, kerbed both sides, full 7° bank. Authored WIDE
+ *                 (3.80) despite that, because it is the lap's best overtaking
+ *                 spot — see "the passing places" below.
+ *   T4 Weir       427 m  R327  237 km/h — long opening left, uphill; full
+ *                 throttle from 99 km/h all the way through.
+ *   T5 Crown      328 m  R270  215 km/h — fast left, authored with a 2.0 m
+ *                 raised cosine across 190 m. READ THE NEXT PARAGRAPH BEFORE
+ *                 COPYING THIS ELEMENT: the crest it authors is not the crest
+ *                 you drive.
+ *   T6 The Plunge 186 m  R74   113 km/h — THE SIGNATURE. 120° right, and −19 m
+ *                 in 186 m = −10.2 % grade, three times the GP's steepest
+ *                 authored grade. You brake over a crest into a corner whose
+ *                 exit you cannot see, downhill.
+ *   T7 Sluice     360 m  R483  288 km/h — the one flat-out corner, so the Kiln
+ *                 Straight is entered carrying speed.
+ *   Kiln Straight 386 m  free — SOLVED. Climbs +20 m out of the low point; the
+ *                 only long uphill on the lap.
+ *   T8/T9 Quarry  219 + 111 m  R142 then R111, 156 → 138 km/h — a double apex
+ *                 that TIGHTENS: same direction, no straight between, entered
+ *                 blind over the crest of the climb. Gets later the harder you
+ *                 push. Compare T11/T12, which is the opening version.
+ *   T10 Gate      187 m  R99   131 km/h — 85° LEFT, the lap's only big
+ *                 counter-rotation. Full bank, kerbs both sides.
+ *   T11 Parade    163 m  R156  164 km/h — the entry to the lap's second double
+ *                 apex, and the tighter of its two…
+ *   T12 Mill House 248 m R178  175 km/h — …which OPENS into this one, so you
+ *                 unwind and get on the power. The corner that sets your top
+ *                 speed, and now the corner that lets you use it.
+ *   Approach      199 m  FIXED, and this is the point of it: it is what puts
+ *                 the grid, gantry, pit wall and grandstand on true straight.
+ *                 s = 0 is the seam between `Approach` and `Pit Straight`, the
+ *                 grid occupies s ∈ [−45, 0], and a 199 m element holds its
+ *                 authored `hw` through RoadNetwork's ±26 m double box blur.
+ *
+ * ── WHERE THE BLIND CREST ACTUALLY IS, AND WHY THIS BLOCK USED TO LIE ABOUT IT
+ *
+ * The paragraph that used to sit on T5 Crown read: "2.0 m across 190 m: 68 % of
+ * the MAX_VCURV ceiling, i.e. the blindest crest the elevation solver permits.
+ * If a future edit ever needs this blinder, LENGTHEN crestLen — raising `crest`
+ * against a fixed crestLen just gets flattened away, silently." Every clause
+ * after the arithmetic is false, and this is the block a future author of a
+ * third circuit will read as the spec, so:
+ *
+ *  1. 68 % is right and the conclusion from it is not. A raised cosine of
+ *     amplitude a over length L peaks at |y''| = (a/2)(2π/L)², so 2.0 m over
+ *     190 m gives 1.09e-3 against MAX_VCURV = 1.6e-3 — 68 % OF the ceiling.
+ *     `validateCircuit`'s own limit-6 check, forty lines below, computes the
+ *     ceiling at that length as 2·0.0016·(190/2π)² = 2.93 m. So 2.0 m is not
+ *     the blindest the solver permits; 2.9 m is, and it would pass.
+ *  2. The advice is backwards. To make a crest BLINDER you raise `crest` toward
+ *     that 2.93 m ceiling, or you SHORTEN `crestLen` — curvature goes as 1/L²
+ *     — which is exactly what `Element.crestLen` says two hundred lines up
+ *     ("Shorter = blinder"). LENGTHENING crestLen makes it gentler. (The two
+ *     levers move together: the ceiling also falls as L², and at L = 157 m an
+ *     amplitude of 2.0 m IS the ceiling.)
+ *  3. NEITHER LEVER WOULD HELP HERE, which is the part that matters. T5 Crown
+ *     runs s = 2049…2377 and produces no crest at all on the built centreline:
+ *     the road climbs across the whole of it, still climbing at +2.8 % and
+ *     +1.9 % through the last eighty metres, and does not start falling until
+ *     s ≈ 2360 — which is T6's own entry, not T5's midpoint. The road FLATTENS
+ *     across the authored crest; it never falls. The 2.0 m bump survives only
+ *     as a curvature signature superimposed on a terrain climb steeper than its
+ *     own descending flank. Raising the amplitude to the 2.93 m ceiling adds
+ *     0.9 m against a climb that gains roughly nine metres over the same
+ *     ground; the base grade is what would have to come down, and that grade is
+ *     the TERRAIN's, not the author's.
+ *  4. The restriction that actually blinds T6 is at T6's own entry, where the
+ *     terrain puts a hilltop. Crest sight distance (AASHTO geometry, eye
+ *     1.08 m, object 0.60 m, measured on the built centreline) collapses
+ *     through the approach — 140 m at s = 2239, then 120, 100, 80, 68, and a
+ *     minimum of 64 m at s = 2327 — and snaps back to the 400 m measurement
+ *     cap at s = 2379 once you are over the top and pointing down the plunge.
+ *     That is a textbook blind crest and it is entirely a property of Terrain's
+ *     noise seed. It is real, it is what makes the corner work, and until
+ *     `tools/probe71.mjs` grew a sight-distance gate (SIGHT_SIGNATURES) nothing
+ *     asserted it — so a terrain edit could have deleted this circuit's
+ *     headline feature with all 32 of the probe's other checks still green.
+ *     The gate now requires 55–120 m somewhere in that window, and prints the
+ *     whole profile above so a failure says which metre moved.
+ *
+ * The authored crest is kept because it is what bends the alignment's curvature
+ * through T5 and it costs nothing, but the element list does not get the credit
+ * for the blind crest, and any future layout that needs one must ASSERT it off
+ * the built road rather than author it and assume.
+ *
+ * ── THE PASSING PLACES ARE THE WIDE POINTS, NOT THE NARROW ONES
+ *
+ * `hw` is a target the road only approximately reaches: `integrateLayout` ramps
+ * the width LINEARLY across each element from the previous element's figure to
+ * this one's, and `RoadPath` then runs a ±26 m double box blur over the result
+ * and clamps it to [3.15, 4.30]. So an element's authored figure is neither its
+ * minimum nor its mid-corner value, and the built minimum usually lands at the
+ * SEAM with the next element rather than at the apex.
+ *
+ * Measured on the built road, the three corners that terminate this layout's
+ * braking zones — i.e. its three overtaking spots — were also its narrowest
+ * points, and T3 Millpond was the worst of them at 3.44 m half-width: a 6.9 m
+ * carriageway, and since two cars are about 2.0 m wide, roughly 1.4 m of margin
+ * per car at the best passing place on the lap (234 → 99 km/h at the end of a
+ * 312 m straight). Side-by-side racing is the entire argument for this layout
+ * existing, so that was the wrong corner to make the tightest thing on the
+ * circuit.
+ *
+ * T3 Millpond is therefore authored at 3.80 rather than 3.35, which measures
+ * 3.75 m minimum / 3.78 m mean as built. It is still the tightest RADIUS on
+ * either circuit and still the slowest point on the lap; it is no longer also
+ * the narrowest. That title moves to T6 The Plunge (3.37 m built), which is
+ * correct: nobody overtakes into a blind downhill 120° right, and a narrow road
+ * is exactly what should make you commit there.
+ *
+ * The other two measure 3.83 m (T1 Cutting) and 3.58 m (T8 Quarry In) minimum.
+ * T8's minimum is DELIBERATE and is not a passing place: it falls at the seam
+ * into T9 Quarry Out, i.e. at the second apex of the Quarry double, where the
+ * corner is meant to be tightening and closing down. You arrive at T8 off the
+ * Kiln Straight on 3.95 m and its mean through the braking zone is 3.75 m.
+ *
+ * `tools/probe71.mjs` prints the built half-width of every corner in order, so
+ * all of this stays checkable rather than remembered — and note that authored
+ * `hw` and built `hw` are different quantities, so the check has to be run
+ * rather than reasoned about.
+ *
+ * ── AND THE RUN HOME NO LONGER REPEATS ITSELF
+ *
+ * `T8 Quarry In` → `T9 Quarry Out` and `T11 Parade` → `T12 Mill House` were
+ * structurally the same corner twice, 520 m apart on a 4.77 km lap: a
+ * same-direction right-hand double apex, tightening, with no straight between
+ * the two elements. The comment block sold them as different intents and the
+ * geometry was one idea used twice.
+ *
+ * T11/T12 is now the OPENING version — R110 then R125, so 164 → 175 km/h,
+ * against the Quarry's R142 → R111 and 156 → 138 km/h. You are still committing
+ * to a double apex, but you get on the power through the second one instead of
+ * having to give it back, which also makes T12 do what its own line claims and
+ * set the top speed onto the pit straight.
+ *
+ * That change is almost free geometrically, which is why these radii and not
+ * some others: measured against the real module, plan lap length moves from
+ * 4.766 km to 4.767 km, |det| is unchanged at 0.819, the minimum self-approach
+ * stays at 141 m, and the Chebyshev radius goes 784 → 788 m against a 1690 m
+ * wall. The closure solver absorbs the difference by moving Pit Straight from
+ * 475 m to 448 m and Kiln Straight from 373 m to 386 m — both far above the
+ * 150 m design floor.
+ *
+ * ONE THING WAS LOOKED AT AND DELIBERATELY NOT CHANGED: of the last seven
+ * corners only T10 Gate turns left, against the first five corners' proper
+ * alternation (−105, +35, −135, +65, +60). Fixing that means flipping a
+ * corner's sign, and Σangle is an EQUALITY constraint (limit 1), so a 45° right
+ * becoming a 45° left has to be paid for with 90° of compensation somewhere
+ * else — which re-plans the whole final third and moves every station on the
+ * lap. The directional flatness of the run home is a real observation and it is
+ * the next thing to fix if this layout is revisited; it is not something to
+ * change in a review pass with a measured performance baseline attached to it.
+ */
+const CIRCUIT_CLUB: Element[] = [
+  // ── the start complex: 199 m of Approach before the line, 475 m after it.
+  { name: 'Pit Straight', straight: 430, hw: 4.25, rise: -6, free: true },
+  { name: 'T1 Cutting', radius: 120, angle: -105, spiral: 34, hw: 3.85, rise: -7 },
+  { name: 'T2 Snap', radius: 75, angle: 35, spiral: 22, hw: 3.65, rise: -3 },
+  { name: 'Mill Straight', straight: 215, hw: 3.75, rise: -5 },
+  // ── the slow corner. Tightest radius on either circuit, and — see the
+  //    passing-places note above — the WIDEST of the three braking-zone exits,
+  //    because it is where the overtake happens.
+  { name: 'T3 Millpond', radius: 40, angle: -135, spiral: 20, hw: 3.80, rise: -2 },
+  { name: 'T4 Weir', radius: 230, angle: 65, spiral: 40, hw: 3.70, rise: 7 },
+  { name: 'Bank Rise', straight: 175, hw: 3.70, rise: 11 },
+  // ── the crest, and the blind downhill corner behind it.
+  { name: 'T5 Crown', radius: 190, angle: 60, spiral: 32, hw: 3.60, rise: 6, crest: 2.0, crestLen: 190 },
+  { name: 'T6 The Plunge', radius: 52, angle: -120, spiral: 22, hw: 3.35, rise: -19 },
+  { name: 'Culvert', straight: 105, hw: 3.50, rise: -7 },
+  // ── out of the valley floor and back up.
+  { name: 'T7 Sluice', radius: 340, angle: -35, spiral: 46, hw: 3.85, rise: -3 },
+  { name: 'Kiln Straight', straight: 300, hw: 3.95, rise: 20, free: true },
+  { name: 'T8 Quarry In', radius: 100, angle: -70, spiral: 32, hw: 3.60, rise: 9 },
+  { name: 'T9 Quarry Out', radius: 78, angle: -40, spiral: 24, hw: 3.45, rise: 3 },
+  { name: 'Paddock Link', straight: 145, hw: 3.70, rise: -4 },
+  // ── the run home. T11→T12 is the lap's second same-direction double apex and
+  //    it OPENS (R110 → R125, 164 → 175 km/h) where the Quarry pair TIGHTENS
+  //    (R142 → R111, 156 → 138 km/h). See the note above: they used to be the
+  //    same gesture twice, 520 m apart.
+  { name: 'T10 Gate', radius: 70, angle: 85, spiral: 28, hw: 3.80, rise: -3 },
+  { name: 'T11 Parade', radius: 110, angle: -45, spiral: 36, hw: 3.90, rise: 2 },
+  { name: 'T12 Mill House', radius: 125, angle: -55, spiral: 30, hw: 4.05, rise: 1 },
+  { name: 'Approach', straight: 140, hw: 4.25, rise: 0 },
+];
+
+// ───────────────────────────────────────────────── the catalogue
+
+/**
+ * A CORNER is not an element.
+ *
+ * The menu used to print `turns: 12` for both layouts because both element
+ * lists happen to contain twelve records with an `angle`. That is an authoring
+ * artefact, not a driving fact: adjacent same-sign elements are one corner to
+ * the driver (the Club's T8/T9 Quarry double-apex is authored as two), and a
+ * 520 m-radius "turn" taken flat is not a corner at all. Printed side by side
+ * on a comparison screen, the one stat most relevant to the choice showed NO
+ * DIFFERENCE between a 0.60-corners-per-km circuit and a 2.31-corners-per-km
+ * one.
+ *
+ * So the figure is DERIVED, and this is the stated threshold: a corner is a
+ * contiguous run of design polyline with |curvature| > 1/CORNER_MIN_RADIUS and
+ * a constant sign, at least CORNER_MIN_LEN metres long. Runs of the same sign
+ * separated by less than that merge; a direction change always splits.
+ *
+ * 450 m is where the threshold stops moving: the counts are (GP 6, Club 11) at
+ * 350, 400 and 450 m, and only at 500 m does the GP's 520 m T2/T3 pair start to
+ * register. Measured against the live module, the two layouts come out at 6 and
+ * 11 corners — 0.60 and 2.31 per kilometre.
+ */
+export const CORNER_MIN_RADIUS = 450;
+const CORNER_MIN_LEN = 20;
+
+/**
+ * Merge the design polyline's curvature into corners a driver would count.
+ *
+ * Works on the integrated polyline rather than the element list precisely so
+ * that authoring choices (splitting one corner across two records, or spending
+ * a record on a spiral) cannot move the number.
+ */
+export function countCorners(circuit: Element[]): number {
+  const cl = layoutClosure(circuit);
+  const p = integrateLayout(circuit, cl.lens, true);
+  const n = p.x.length;
+  if (n < 8) return 0;
+  const thr = 1 / CORNER_MIN_RADIUS;
+  let count = 0;
+  let sign = 0;
+  let runLen = 0;
+  // One extra step wraps the closed lap, so a corner straddling s=0 is counted
+  // once rather than as two part-corners.
+  for (let i = 0; i <= n; i++) {
+    const a = (i - 1 + n) % n;
+    const b = i % n;
+    const c = (i + 1) % n;
+    const h0 = Math.atan2(p.x[b] - p.x[a], p.z[b] - p.z[a]);
+    const h1 = Math.atan2(p.x[c] - p.x[b], p.z[c] - p.z[b]);
+    let d = h1 - h0;
+    if (d > Math.PI) d -= 2 * Math.PI;
+    if (d < -Math.PI) d += 2 * Math.PI;
+    const ds = Math.hypot(p.x[c] - p.x[b], p.z[c] - p.z[b]);
+    const k = ds > 1e-6 ? d / ds : 0;
+    const s = Math.abs(k) > thr ? Math.sign(k) : 0;
+    if (s !== 0 && s === sign) {
+      runLen += ds;
+    } else {
+      if (sign !== 0 && runLen >= CORNER_MIN_LEN) count++;
+      sign = s;
+      runLen = s !== 0 ? ds : 0;
+    }
+  }
+  return count;
+}
+
+export interface CircuitInfo {
+  /** Stable id — used for persistence. Never rename an existing one. */
+  readonly id: string;
+  /**
+   * The full name — "Ashcombe Grand Prix". Used by screen readers, the HUD and
+   * anything that needs to name the circuit on its own.
+   *
+   * The MENU does not print this. Both names open with the same nine
+   * characters, so a card row set in them reads "ASHCOMBE / ASHCOMBE" at a
+   * glance and the venue/layout split the naming implies is never expressed.
+   * The screen sets `venue` once as the row header and each card carries only
+   * `layout`.
+   */
+  readonly name: string;
+  /** The place. Identical for every layout of one circuit. */
+  readonly venue: string;
+  /** What distinguishes this layout at the venue — "Grand Prix", "Club". */
+  readonly layout: string;
+  /** ONE short line for the menu. */
+  readonly blurb: string;
+  /**
+   * Lap length for the menu, km — the THREE-DIMENSIONAL arc length of the built
+   * spline, i.e. `RoadNetwork.length`, not the plan-view polyline.
+   *
+   * The two differ, and the difference is not noise: the Grand Prix layout's
+   * plan view measures 9.959 km while the road you actually drive is 10.037 km,
+   * because 222 m of relief and the spline's bulge through its control points
+   * both add length the plan cannot see. (The Club layout has a sixth of that
+   * relief, so its two figures agree to 0.1 %.) The menu must quote the lap the
+   * player drives and the HUD counts down, so these are the built numbers.
+   * `tools/probe71.mjs` asserts them against the live road to within 1 %.
+   */
+  readonly lengthKm: number;
+  /**
+   * Corners a driver would count, DERIVED — see `countCorners`. Never author
+   * this by hand: the whole point is that it cannot drift from the element list
+   * it describes.
+   */
+  readonly corners: number;
+  /**
+   * HOW MANY LAPS A RACE ON THIS LAYOUT IS.
+   *
+   * `Race` hard-coded `totalLaps: 3` for every circuit, and `setLaps()` — which
+   * has existed all along — was never called by anything: `grep -rn setLaps
+   * src/ tools/` returned only its own declaration. So the second circuit
+   * shipped a race of 3 × 4.770 = 14.31 km against the first's 3 × 10.037 =
+   * 30.11 km, on the layout the menu labels HARDER. Both builders noticed and
+   * neither owned `Race.ts`, so it fell straight down the seam the feature
+   * created; the fix is one field here and one line there.
+   *
+   * SCALED BY TIME, NOT BY DISTANCE, and that distinction changes the answer.
+   * Equal-distance would give the Club 6 laps (30 km / 4.77 km), but the Club's
+   * corner rate is four times the GP's and its quasi-static ideal lap is 90.9 s
+   * against the GP's 137.4 s, so six laps would be a 9:05 race against the GP's
+   * 6:52 — overshooting in the other direction by as much as three laps
+   * undershot. Five laps is 7:35. A player experiences a race in minutes, so
+   * minutes is what is matched:
+   *
+   *     GP    3 × 137.4 s = 6:52   (unchanged — nobody's existing race moves)
+   *     Club  5 ×  90.9 s = 7:35   (was 3 × 90.9 = 4:32)
+   *
+   * `tools/probe71.mjs` gates this: it already simulates a quasi-static ideal
+   * lap for every layout, so it multiplies by `laps` and fails if any circuit's
+   * race falls outside RACE_TARGET_SECONDS ± 25 %. Author a new layout with a
+   * silly lap count and the probe says so, rather than a player finding out.
+   */
+  readonly laps: number;
+  readonly difficulty: 1 | 2 | 3;
+}
+
+/**
+ * Nominal race duration, seconds — the yardstick `laps` is chosen against and
+ * the one `probe71` gates on. 7 minutes is the GP's shipped 3-lap race, so this
+ * is calibrated to what already existed rather than to a fresh opinion.
+ */
+export const RACE_TARGET_SECONDS = 420;
+
+/**
+ * CIRCUITS[0] is the Grand Prix layout, so a player with no stored selection —
+ * i.e. everyone who played before this existed — gets exactly what they had.
+ *
+ * `corners` is computed from the element lists above at module load (about
+ * 0.4 ms each, and `validateCircuit` integrates them anyway), so the copy and
+ * the stat strip cannot disagree with the road.
+ */
+export const CIRCUITS: readonly CircuitInfo[] = [
+  {
+    id: 'ashcombe-gp',
+    name: 'Ashcombe Grand Prix',
+    venue: 'Ashcombe',
+    layout: 'Grand Prix',
+    blurb: 'Ten kilometres of mountain sweepers. Flat out most of the way.',
+    lengthKm: 10.04,
+    corners: countCorners(CIRCUIT_GP),
+    laps: 3,
+    difficulty: 2,
+  },
+  {
+    id: 'ashcombe-club',
+    name: 'Ashcombe Club',
+    venue: 'Ashcombe',
+    layout: 'Club',
+    // Measured, not asserted: 11 corners in 4.77 km against 6 in 10.04 km is
+    // 2.31 per km against 0.60 — near enough four times the rate, and the stat
+    // strip beneath prints the two counts the claim is made of. The line used
+    // to read "twice the corner rate", which was the ratio of the two ELEMENT
+    // counts (12/4.77 vs 12/10.04) and described nothing on the road.
+    blurb: 'Half the length, four times the corner rate — kerbs, brakes and one blind plunge.',
+    lengthKm: 4.77,
+    corners: countCorners(CIRCUIT_CLUB),
+    laps: 5,
+    difficulty: 3,
+  },
+];
+
+const LAYOUTS: Record<string, Element[]> = {
+  'ashcombe-gp': CIRCUIT_GP,
+  'ashcombe-club': CIRCUIT_CLUB,
+};
+
+// There is deliberately no `export const CIRCUIT = CIRCUIT_GP` alias here. It
+// existed to feed RoadNetwork's re-export shim, its own comment already
+// conceded "nothing in src/ imports it any more", and the shim it fed had no
+// callers either. Use `getCircuitElements()`, which takes the selection into
+// account; a bare alias to one layout is exactly the kind of second path by
+// which "the circuit" and "the selected circuit" drift apart.
+
+// ───────────────────────────────────────────────── the selection
+
+/**
+ * Namespaced to match HUD's `ASSIST_KEY = 'horizondrive.assist'`.
+ *
+ * The circuit choice MUST be known before `RoadNetwork` is constructed, because
+ * Terrain grading, Scatter and Props are all shaped around the road corridor
+ * and are built after it. That is why the selection lives in storage plus an
+ * in-memory override rather than being rebuilt at runtime: a start screen shown
+ * before the world builds is the correct design and is far less risky.
+ */
+const STORAGE_KEY = 'horizondrive.circuit';
+
+/**
+ * Set by `setCircuitId` and preferred over storage. This is what makes the
+ * accessor work in environments with no `localStorage` at all — the offline LOD
+ * harness, a unit test, a server-side render.
+ */
+let override: string | null = null;
+
+function isValidId(id: string | null | undefined): id is string {
+  if (!id) return false;
+  for (const c of CIRCUITS) if (c.id === id) return true;
+  return false;
+}
+
+/**
+ * Storage access, guarded twice: `typeof window` for the plain-Node harnesses
+ * that stub `document` but not `window`, and try/catch for Safari private mode
+ * and any browser where storage is disabled or full.
+ */
+function storageGet(): string | null {
+  try {
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return null;
+    return localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function storageSet(id: string): void {
+  try {
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+    localStorage.setItem(STORAGE_KEY, id);
+  } catch {
+    /* storage disabled or full — the in-memory override still holds for this session */
+  }
+}
+
+/**
+ * The current selection. ALWAYS returns a valid id: empty storage, corrupt
+ * storage, a stale id from a removed layout and a missing `localStorage` all
+ * fall back to `CIRCUITS[0].id`.
+ */
+export function getCircuitId(): string {
+  if (isValidId(override)) return override;
+  const stored = storageGet();
+  if (isValidId(stored)) return stored;
+  return CIRCUITS[0].id;
+}
+
+/**
+ * Choose the circuit. Safe to call before boot — indeed it must be, since
+ * `RoadNetwork` reads the selection in its constructor and the world is shaped
+ * around the result. An unknown id is ignored (with a warning) rather than
+ * allowed to poison the lookup.
+ */
+export function setCircuitId(id: string): void {
+  if (!isValidId(id)) {
+    console.warn(`[circuits] ignoring unknown circuit id "${id}"`);
+    return;
+  }
+  override = id;
+  storageSet(id);
+}
+
+/**
+ * Choose the circuit FOR THIS PAGE SESSION ONLY — the in-memory override moves,
+ * storage does not.
+ *
+ * This is what `?circuit=` must use. `setCircuitId` writes localStorage, so a
+ * shared or bookmarked `?circuit=ashcombe-club` link silently rewrote the
+ * player's default for every future visit to the bare URL: they follow a link
+ * once and the game quietly changes what it opens with forever. A URL is a
+ * request for this visit, not a preference.
+ *
+ * Returns whether the id was accepted, so the caller can tell "the URL chose a
+ * circuit" from "the URL contained a typo" — the difference between skipping
+ * the menu and showing it.
+ */
+export function setSessionCircuitId(id: string): boolean {
+  if (!isValidId(id)) {
+    console.warn(`[circuits] ignoring unknown circuit id "${id}"`);
+    return false;
+  }
+  override = id;
+  return true;
+}
+
+/**
+ * The element list for a circuit, defaulting to the current selection.
+ *
+ * This is the ONLY thing `RoadNetwork.designCircuit` calls here, and the only
+ * place in that file that reads the selection — everything downstream of the
+ * design polyline is layout-agnostic.
+ *
+ * Returns the module's own array, not a copy: it is authored data and callers
+ * READ it. An explicitly-passed id that is not a known circuit falls back to
+ * the current selection rather than throwing, which is deliberate — a stale id
+ * in a URL or a saved state should put a player on a real circuit, not a blank
+ * screen.
+ */
+export function getCircuitElements(id?: string): Element[] {
+  const key = id !== undefined && isValidId(id) ? id : getCircuitId();
+  return LAYOUTS[key] ?? CIRCUIT_GP;
+}
+
+/** Metadata for a circuit id, defaulting to the current selection. */
+export function getCircuitInfo(id?: string): CircuitInfo {
+  const key = id !== undefined && isValidId(id) ? id : getCircuitId();
+  for (const c of CIRCUITS) if (c.id === key) return c;
+  return CIRCUITS[0];
+}
+
+// ───────────────────────────────────────────────── menu outline (UI only)
+
+export interface CircuitOutline {
+  /** 2·samples values, normalised to [0,1], ASPECT PRESERVED and letterboxed. */
+  pts: Float32Array;
+  /** Start/finish position in the same normalised space. */
+  startX: number;
+  startY: number;
+  /** Unit normal to the centreline at s=0, for drawing the start/finish tick. */
+  startNX: number;
+  startNY: number;
+  /**
+   * The WORLD-METRE size this normalised box represents: max(bboxW, bboxH).
+   *
+   * Without it every circuit renders at the same size and the hero graphic
+   * states the opposite of the length printed beneath it — a 10.04 km lap and a
+   * 4.77 km lap drawn identically. The menu scales each plan by
+   * `span / max(span)` so the two silhouettes share ONE world scale: Ashcombe
+   * GP measures 2778 m across, the Club 1568 m, so the Club draws at 56.4 % of
+   * the GP's box. That is a fact about the two circuits, and it is now the
+   * first thing the screen says.
+   */
+  span: number;
+  /**
+   * Unit vector from the plan's centroid toward the start/finish point.
+   *
+   * The start marker used to be drawn symmetrically across the centreline,
+   * which reads as a crosshair rather than a start line. Drawn on ONE side —
+   * the outboard side, away from the middle of the circuit — it reads as a
+   * marker post. This is the sign the menu resolves that against.
+   */
+  outX: number;
+  outY: number;
+  /** Unit direction of travel at s = 0, in the same normalised space. */
+  dirX: number;
+  dirY: number;
+}
+
+const outlineCache = new Map<string, CircuitOutline>();
+
+/**
+ * Plan-view outline of a circuit for the menu. MENU ONLY — the game reads its
+ * geometry from `RoadNetwork`, never from here.
+ *
+ * The world→canvas mapping is deliberately identical to HUD's
+ * `buildMinimapPoints`: world x → canvas x, world z → canvas y, bounding box
+ * fitted with `1/max(w,h)` and letterboxed so the padding is equal on all four
+ * sides. That is what makes the menu silhouette and the in-game minimap the
+ * same shape the same way round — if this used its own mapping the two would
+ * differ by a reflection and nobody would notice until a player did.
+ *
+ * The outline is taken from the design polyline rather than the baked spline.
+ * The polyline is the spline's own control points at DESIGN_DS = 8 m, so at
+ * menu scale the two are indistinguishable, and taking it from here means the
+ * menu needs neither Three.js nor the terrain.
+ *
+ * Memoised per id: this runs once per circuit per session.
+ */
+export function circuitOutline(id: string, samples = 320): CircuitOutline {
+  const key = `${id}:${samples}`;
+  const hit = outlineCache.get(key);
+  if (hit) return hit;
+
+  const circuit = getCircuitElements(id);
+  const cl = layoutClosure(circuit);
+  const p = integrateLayout(circuit, cl.lens, true);
+  const n = p.x.length;
+
+  // Cumulative arc length round the closed polyline.
+  const cum = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    cum[i + 1] = cum[i] + Math.hypot(p.x[j] - p.x[i], p.z[j] - p.z[i]);
+  }
+  const total = cum[n] || 1;
+
+  // Resample at uniform arc length, then bbox-fit. Doing it in this order means
+  // `samples` controls smoothness without changing the framing.
+  const rawX = new Float64Array(samples);
+  const rawZ = new Float64Array(samples);
+  let cursor = 0;
+  for (let k = 0; k < samples; k++) {
+    const target = (k / samples) * total;
+    while (cursor < n - 1 && cum[cursor + 1] < target) cursor++;
+    const seg = cum[cursor + 1] - cum[cursor];
+    const f = seg > 1e-9 ? (target - cum[cursor]) / seg : 0;
+    const j = (cursor + 1) % n;
+    rawX[k] = lerp(p.x[cursor], p.x[j], f);
+    rawZ[k] = lerp(p.z[cursor], p.z[j], f);
+  }
+
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let k = 0; k < samples; k++) {
+    if (rawX[k] < minX) minX = rawX[k];
+    if (rawX[k] > maxX) maxX = rawX[k];
+    if (rawZ[k] < minZ) minZ = rawZ[k];
+    if (rawZ[k] > maxZ) maxZ = rawZ[k];
+  }
+  const w = Math.max(1e-3, maxX - minX);
+  const h = Math.max(1e-3, maxZ - minZ);
+  const sc = 1 / Math.max(w, h);
+  const ox = (1 - w * sc) * 0.5;
+  const oz = (1 - h * sc) * 0.5;
+
+  const pts = new Float32Array(samples * 2);
+  for (let k = 0; k < samples; k++) {
+    pts[k * 2] = (rawX[k] - minX) * sc + ox;
+    pts[k * 2 + 1] = (rawZ[k] - minZ) * sc + oz;
+  }
+
+  // s = 0 is design point 0, i.e. the start of the first element — which is
+  // also where `RoadNetwork.checkpoints[0]` and therefore Props' whole start
+  // complex sits. The tick is perpendicular to the tangent there.
+  const tx = pts[2] - pts[0];
+  const ty = pts[3] - pts[1];
+  const tl = Math.hypot(tx, ty) || 1;
+
+  // Centroid of the resampled outline: the points are uniform in arc length, so
+  // the plain mean is the length-weighted centroid and needs no area integral.
+  let cx = 0;
+  let cy = 0;
+  for (let k = 0; k < samples; k++) {
+    cx += pts[k * 2];
+    cy += pts[k * 2 + 1];
+  }
+  cx /= samples;
+  cy /= samples;
+  const dx = pts[0] - cx;
+  const dy = pts[1] - cy;
+  const dl = Math.hypot(dx, dy) || 1;
+
+  const out: CircuitOutline = {
+    pts,
+    startX: pts[0],
+    startY: pts[1],
+    startNX: -ty / tl,
+    startNY: tx / tl,
+    span: Math.max(w, h),
+    outX: dx / dl,
+    outY: dy / dl,
+    dirX: tx / tl,
+    dirY: ty / tl,
+  };
+  outlineCache.set(key, out);
+  return out;
+}
+
+// ───────────────────────────────────────────────── validation
+
+export interface CircuitValidation {
+  id: string;
+  ok: boolean;
+  errors: string[];
+  angleSum: number;
+  freeCount: number;
+  det: number;
+  residual: number;
+  solved: number[];
+  /** Plan-view lap length in metres (polyline; the spline is within ~0.1 %). */
+  planLength: number;
+}
+
+/**
+ * Check the five limits that fail SILENTLY, in the order they bite.
+ *
+ * A layout that violates any of these still *builds*. It produces a road with a
+ * several-hundred-metre discontinuity at s=0, or an element that delivers the
+ * wrong heading, and everything downstream — progress, the AI line, the grid,
+ * the minimap — inherits it looking entirely plausible. There is no other
+ * check: `circuitReport().closureResidual` is the PRE-solve residual and proves
+ * nothing.
+ */
+export function validateCircuit(id: string): CircuitValidation {
+  const circuit = getCircuitElements(id);
+  const errors: string[] = [];
+
+  // 1. heading closure
+  let angleSum = 0;
+  for (const e of circuit) angleSum += e.angle ?? 0;
+  if (Math.abs(Math.abs(angleSum) - 360) > 1e-9) {
+    errors.push(`Σangle = ${angleSum}°, must be exactly ±360`);
+  }
+
+  // 5. spiral must fit inside the arc, or turnCurvature's ramp-out never runs
+  for (const e of circuit) {
+    if (e.angle === undefined) continue;
+    const arc = (e.radius ?? 0) * Math.abs(e.angle) * DEG;
+    const sp = e.spiral ?? 0;
+    if (arc < sp) {
+      errors.push(`${e.name}: spiral ${sp} exceeds arc ${arc.toFixed(1)} — heading will be wrong`);
+    }
+  }
+
+  // 2. exactly two free straights
+  let freeCount = 0;
+  for (const e of circuit) if (e.free && e.angle === undefined) freeCount++;
+  if (freeCount !== 2) {
+    errors.push(`${freeCount} free straights, must be exactly 2`);
+  }
+
+  const cl = layoutClosure(circuit);
+
+  // 3. conditioning of the 2×2 solve
+  if (freeCount === 2 && Math.abs(cl.det) < 0.35) {
+    errors.push(`|det| = ${Math.abs(cl.det).toFixed(3)} — free straights too near parallel (floor 0.35)`);
+  }
+
+  // 4. the solved lengths must clear the Math.max(80, …) clamp with margin
+  for (let i = 0; i < cl.lens.length; i++) {
+    if (cl.lens[i] < 150) {
+      errors.push(`free straight ${i} solves to ${cl.lens[i].toFixed(0)} m — under the 150 m floor`);
+    }
+  }
+
+  // 6. crests that the vertical-curvature limiter would erase.
+  //
+  //    MAX_VCURV = 0.0016. A raised cosine of amplitude a over length L is
+  //    a/2·(1 − cos(2πu/L)), whose peak |y''| is a/2·(2π/L)², so the ceiling is
+  //    a ≤ 2·0.0016·(L/2π)². Anything over it is silently flattened away by
+  //    `limitVerticalCurvature`, which is the trap: the element still exists,
+  //    the road still builds, and the blind crest the corner behind it depends
+  //    on simply is not there.
+  //
+  //    The EFFECTIVE length is min(element length, crestLen) — `integrateLayout`
+  //    clamps the bump to the element it sits on. Note the asymmetry that makes
+  //    this easy to get wrong: the element length is in SCALED metres while
+  //    `crestLen` is used unscaled, so they are compared in real metres and
+  //    `crestLen` is already a real-world figure.
+  //
+  //    A `free` straight's real length is the SOLVED one, not the authored one
+  //    (see the header), so take it from the solve — a crest authored on a free
+  //    straight whose solve came in short would otherwise pass a check made
+  //    against a length the road never has.
+  let freeIdx = 0;
+  for (const e of circuit) {
+    const isFree = !!e.free && e.angle === undefined;
+    const elemLen = e.angle !== undefined
+      ? (e.radius ?? 0) * SCALE * Math.abs(e.angle) * DEG + (e.spiral ?? 0) * SCALE
+      : (isFree ? (cl.lens[freeIdx] ?? 0) : (e.straight ?? 0) * SCALE);
+    if (isFree) freeIdx++;
+    const a = e.crest ?? 0;
+    if (a <= 0) continue;
+    const L = Math.min(elemLen, e.crestLen ?? 380);
+    const maxA = 2 * 0.0016 * (L / (2 * Math.PI)) ** 2;
+    if (a > maxA) {
+      errors.push(`${e.name}: crest ${a} m over an effective ${L.toFixed(0)} m exceeds ` +
+        `${maxA.toFixed(1)} m — the vertical-curvature limiter will flatten it away. ` +
+        `Lengthen crestLen; raising crest against a fixed length does nothing.`);
+    }
+  }
+
+  const p = integrateLayout(circuit, cl.lens, true);
+  let planLength = 0;
+  for (let i = 0; i < p.x.length; i++) {
+    const j = (i + 1) % p.x.length;
+    planLength += Math.hypot(p.x[j] - p.x[i], p.z[j] - p.z[i]);
+  }
+
+  return {
+    id,
+    ok: errors.length === 0,
+    errors,
+    angleSum,
+    freeCount,
+    det: cl.det,
+    residual: cl.residual,
+    solved: cl.lens,
+    planLength,
+  };
+}
+
+/**
+ * Every layout is validated at module load — in dev, in production, in the
+ * offline harness and in the capture probe alike. It costs about a millisecond
+ * (two integrations of ~600 design points) and it is the only thing standing
+ * between a one-character edit to an element list and a circuit that looks fine
+ * in a screenshot but has a 500 m tear in it.
+ *
+ * It logs rather than throws: a data typo should fail loudly in every console
+ * and in `tools/capture.mjs`'s console-error gate, not white-screen the game.
+ *
+ * THE TRY/CATCH IS THE POINT, and it was missing. `validateCircuit` promises
+ * not to throw but it cannot keep that promise on arbitrary data:
+ * `integrateLayout` dereferences `circuit[circuit.length - 1].hw`, so an
+ * element list edited down to empty throws a TypeError HERE, at module scope,
+ * before `main()` is ever called — the module graph fails to evaluate, no
+ * script runs, and the page is blank. The one construct standing between a data
+ * typo and a plausible-looking road would have been the thing that white-screens
+ * the game it exists to protect.
+ */
+for (const c of CIRCUITS) {
+  try {
+    const v = validateCircuit(c.id);
+    if (!v.ok) console.error(`[circuits] "${c.id}" is invalid:\n  ${v.errors.join('\n  ')}`);
+  } catch (err) {
+    console.error(`[circuits] "${c.id}" could not be validated`, err);
+  }
+}

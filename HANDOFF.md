@@ -240,6 +240,45 @@ not close it. Expect "a genuinely good-looking browser racer", not parity.
    Three owners blamed three different subsystems for one artefact before someone
    rasterised the car's silhouette into the screenshot and proved no geometry
    landed there. Encourage agents to rule themselves out with measurement.
+8. **A green `tsc --noEmit` means nothing while another agent's file is mid-edit.**
+   `tsc` drops *all* semantic diagnostics when any file in the tree fails to
+   PARSE. During the circuit/menu feature one agent's in-flight
+   `mainScreenStyles.ts` had a syntax error, so a second agent's typecheck
+   reported clean while their own code carried two undefined identifiers. If you
+   are one of several agents in the tree, `npx tsc --noEmit` is only evidence
+   when it is clean *and* nobody else has saved since — re-run it as the last
+   thing you do, and read the first line of output rather than only the exit
+   code.
+9. **A feature that spans subsystems needs the ownership rule relaxed
+   EXPLICITLY, not worked around.** The circuit/menu feature genuinely cannot be
+   built without touching `src/main.ts` (the boot order decides the circuit
+   before `RoadNetwork` exists) and `index.html` (the boot overlay has to
+   cross-fade with the start screen). Hard rule 1 forbids both, so they were
+   edited anyway — 27 lines and 18 lines — plus 28 lines of the shared
+   `tools/capture.mjs` by a circuit agent. Nothing about the change was wrong;
+   the *process* was, and the cost was lesson 8 above. When a task needs a file
+   it does not own, the integrator should hand over that file for the task or
+   take the edit themselves. **Those `main.ts` / `index.html` edits are still
+   awaiting an integrator sign-off.**
+10. **Launch Chromium ONCE per probe process; use contexts for isolation.**
+    A per-arm `chromium.launch()` gets a GPU only for the first browser: every
+    later launch in the same Node process comes up software-only, hangs at
+    "creating renderer" and times out. It looks exactly like the thing under
+    test being broken — probe75's first run reported "ashcombe-club timed out
+    waiting for the game to boot" in both orderings while the same circuit
+    booted standalone in 5.7 s. `browser.newContext()` gives the same
+    `localStorage` isolation, and it is the better measurement anyway: both arms
+    then share one GPU process instead of two differently warmed ones.
+11. **Measure with the perf governor PINNED, or you are measuring a feedback
+    loop.** `PerfGovernor` drops the render scale 0.1 every 2.5 s below 48 fps
+    to a floor of 0.62, so the more expensive of two builds quietly renders
+    fewer pixels and the two frame times converge on whatever it decided.
+    Measured: comparing the two circuits at 960×540 unpinned put the arms on
+    960×540 and 816×459 and made the delta meaningless. `probe75` shadows
+    `renderer.setPixelRatio` the instant `__game` appears and FAILS the run if
+    the two arms' drawing buffers differ. (In the shipped game the governor is
+    live, so extra cost reaches the player partly as a softer image rather than
+    as frame time — say which of the two you are quoting.)
 
 ---
 

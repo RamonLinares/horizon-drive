@@ -19,11 +19,26 @@ import { CameraRig } from './vehicle/CameraRig';
 import { Race } from './gameplay/Race';
 import { Traffic } from './gameplay/Traffic';
 import { HUD } from './ui/HUD';
+import { showMainScreen, hadUserGesture } from './ui/MainScreen';
 import { Audio } from './audio/Audio';
 
 const bootEl = document.getElementById('boot')!;
 const bootBar = document.getElementById('boot-bar')!;
 const bootStatus = document.getElementById('boot-status')!;
+/**
+ * Hand the viewport back to the boot overlay.
+ *
+ * MODULE SCOPE, not a closure inside `main()`, because the failure handler at
+ * the bottom of this file has to be able to call it: every boot failure before
+ * the circuit screen resolved used to paint its message into an overlay that
+ * was still hidden, and the player got a black page with a console entry they
+ * would never see. The overlay now starts visible (see index.html), so this is
+ * belt-and-braces — but the two must not be able to drift apart again.
+ */
+const revealBoot = (): void => {
+  bootEl.classList.add('up');
+  bootEl.removeAttribute('aria-hidden');
+};
 const status = (msg: string, pct: number) => {
   bootStatus.textContent = msg;
   bootBar.style.width = `${Math.round(pct * 100)}%`;
@@ -31,6 +46,28 @@ const status = (msg: string, pct: number) => {
 };
 
 async function main() {
+  // ── circuit select ────────────────────────────────────────────────────
+  //
+  // BEFORE ANYTHING ELSE, including initTextures(). Terrain, Scatter and Props
+  // are all shaped around the road corridor and are built after RoadNetwork, so
+  // the circuit has to be chosen before RoadNetwork is constructed — and
+  // initTextures() blocks the main thread for hundreds of ms, which would
+  // freeze any animation still on screen.
+  //
+  // `onExit` fires when the menu STARTS its fade, so the boot overlay is back
+  // in the a11y tree while the menu is still fading over the top of it. The
+  // screen resolves only after it has removed itself from the DOM; it skips
+  // itself entirely under automation, so tools/ is unaffected.
+  //
+  // NOTHING IS PERSISTED HERE. `showMainScreen` writes the choice the moment
+  // the player makes it, and only then; a default nobody picked, or a
+  // `?circuit=` in a shared link, is honoured for this session and left out of
+  // storage. Writing it here made "the player has chosen" and "the game has
+  // booted once" indistinguishable — a bare-URL boot with empty storage left
+  // `horizondrive.circuit` set.
+  await showMainScreen({ onExit: revealBoot });
+  revealBoot();
+
   const host = document.getElementById('app')!;
   const uiHost = document.getElementById('ui')!;
   const quality = detectQuality();
@@ -105,6 +142,11 @@ async function main() {
   ctx.input = input;
   const audio = new Audio(ctx);
   ctx.audio = audio;
+  // If the player operated the circuit screen, a user gesture has already
+  // happened in this page session, so audio can start now rather than waiting
+  // for a first click inside the world. The `unlock` listeners below stay as
+  // the fallback for the skip path, where no gesture has occurred.
+  if (hadUserGesture()) void audio.resume();
 
   const hud = new HUD(ctx);
   uiHost.appendChild(hud.element);
@@ -283,6 +325,12 @@ async function main() {
 
 main().catch((err) => {
   console.error(err);
+  // REVEAL FIRST, THEN WRITE. A failure inside `showMainScreen` happens before
+  // anything else has touched the overlay, and if the menu is still mounted it
+  // is sitting on top of it at z-index 200.
+  revealBoot();
+  document.querySelector('.ms-root')?.remove();
+  document.getElementById('ms-style')?.remove();
   bootStatus.textContent = 'failed to start — see console';
   bootStatus.style.color = '#ff6b6b';
 });
