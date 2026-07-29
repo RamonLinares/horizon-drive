@@ -387,3 +387,108 @@ node tools/capture.mjs --out shots/passNN --shots all
   here: four of them were faults the automated critic panels are structurally
   incapable of finding, because the panels judge **still frames** and those bugs
   only exist in motion or interaction.
+
+---
+
+# Session log — 2026-07-27/29
+
+Six commits, `a329218..c2017ef`. Read this before starting anything; several of
+the traps below cost most of a day each.
+
+## What shipped
+
+| commit | what |
+|---|---|
+| `4ec6c7b` | terrain LOD geomorph; pass 09/10 review cycle; probes 26–51 |
+| `1d29c01` | contact-AO grazing-angle fix (the dark rungs on the distant road) |
+| `2211ef8` | Novice assist level, menu pause, faster steering response |
+| `36a9623` | Novice commanded-yaw layer — the drivability fix |
+| `d549ba1` | second circuit (Ashcombe Club) + main screen to choose circuits |
+| `c2017ef` | two F1-style circuits incl. a night one; capture-harness blockers |
+
+**Review scores.** The six-critic art panel: pass 01 2.83 → pass 02 3.42 →
+pass 03 3.25 → pass 09 3.33 → **pass 10 4.17** (largest jump so far, first 5
+awarded). The four-lens circuits/menu review scored **5.5/10**, 52 findings,
+3 blockers. Neither is AAA and the standing assessment in §5 still holds: the
+remaining gap is authored art content.
+
+## In flight when this session ended
+
+`Workflow wpj8eod1x` — turning the two F1 circuits into real motorsport venues
+(grandstands, continuous barriers + debris fencing, gravel/sand run-off, pit
+complex, per-circuit venue style). Split into a run-off/terrain engineer and a
+track-furniture engineer on disjoint files, then two art directors iterating.
+If it did not finish, resume from its script under `workflows/scripts/`.
+
+## What is missing, in priority order
+
+1. **Venue infrastructure** (in flight above). The player's words: "the f1
+   circuit scenery looks like the previous circuits, I was expecting something
+   like Montmeló, Suzuka, Silverstone". The layouts are F1-shaped; the venue is
+   not. THE GROUND MATTERS MOST — Terrain grades embankments hard against the
+   tarmac, which is why it reads as a road however much furniture is added.
+2. **Main screen is 4/10** — "a form, not a front end". It has no hero; an empty
+   right half where the car should be. The strongest fix is rendering the actual
+   car on a turntable with the real renderer.
+3. **52 findings** from the circuits/menu review are unactioned. In the workflow
+   result for task `w263r5g9b`.
+4. **Novice cannot slide** — slide peak fell 19.9° → 5.4° with the low-speed
+   lock trim. Matches the level's design, but push back if it should keep some.
+5. **Art score 4.17/10.** Loudest unfixed themes: material identity collapses
+   within ~20 m; the FX layer is thin; the world reads as generated.
+
+## Facts about this codebase that are not obvious
+
+**The circuit Element schema has nine hard limits** (documented in
+RoadNetwork.ts by the circuits work). The two that bite: exactly TWO elements may
+be `free` straights, and **a free straight's solved length is invariant to its
+own authored value** — it is set entirely by the other elements. Ashcombe GP's
+main straight is authored 1633 m and ships at 2137 m. `circuitReport()
+.closureResidual` is the PRE-solve residual and is NOT a closure check.
+
+**Novice is not a tune, it is a different model.** Our stability system clamps
+its own target yaw by available grip (`gripCap = MU_Y*G*1.05/speed`), so when the
+driver asks for more than the tyres can give, the assists agree with the tyres
+and the car washes wide. Novice adds a commanded-yaw layer (modelled on
+`/Users/ramonlinarespallares/Documents/Velocity-Horizon/app/handling.mjs`, which
+is drivable because it does not simulate tyre saturation at all). `arcadeYaw` is
+1 on Novice and 0 elsewhere; the other three levels are proven bit-identical by
+no-op'ing the layer on the prototype and diffing full integrator state.
+
+## Measurement traps — the expensive lesson of this session
+
+**Three wrong conclusions were drawn from metrics that could not repeat.** The
+pattern each time: a plausible number, a confident diagnosis, a fix that measured
+as a no-op, and a revert. What actually found two of the three root causes was a
+fresh agent READING THE CODE with no metric at all, and the third was the player
+saying "it corrects the wrong way".
+
+- **Verify the instrument before the hypothesis.** A metric that says "no change"
+  may simply be unable to see the thing. Prove it can, on a known-positive case.
+- **A readback can manufacture the artifact.** Drawing a 1600×900 canvas into a
+  1000×562 bitmap with `imageSmoothingEnabled = false` is nearest-neighbour
+  downsampling and invents banding. Capture 1:1; only ever upscale.
+- **`probe73`'s lap score is deterministic but CHAOTIC** — bimodal, not
+  monotonic; one barrier snag decides it; provably-unchanged Casual stalls on it.
+  Use `verify74 --tests=SWEEP` (8 positions × 6 driver qualities) as the gate.
+- **The capture harness reported `ok` on a parked car.** Its shot stations were
+  authored for a 10 km circuit; on the 4.8 km one they wrapped and six of ten
+  frames photographed a stationary car 8.7 m off the road. Fixed, but assume any
+  pre-`c2017ef` art review of the Club was scored on junk frames.
+- **Changing `camera.near` at runtime desynchronises the post chain.**
+  `postprocessing` copies camera settings on assignment only, never per frame, so
+  the effects' `cameraNear` goes stale and every decoded depth is wrong. A
+  near-plane sweep looked like proof of depth precision and was measuring
+  miscalibration. Do not "fix" anything by moving the near plane.
+- **`window.__post` now exists** (main.ts). Before it, no probe could reach any
+  Effect inside the composer, which is how "not shadows, not AO" was concluded
+  three times while a full-strength contact-AO term painted bands on the road.
+- **Never `git stash` while the user is playing.** The dev server hot-reloads the
+  stashed build and it looks exactly like a regression.
+
+## Two inverted-sign bugs, both caught by the player
+
+USER_BUGS #1 (reversed controls) and the lane-keeping assist, which corrected
+*away* from the centreline. Both were derived from the HANDEDNESS block rather
+than measured. **Establish any lateral sign empirically** — park the car a known
+distance off centre, print the sign, confirm the offset shrinks.
