@@ -854,12 +854,19 @@ export class RoadPath {
     //
     //  So a circuit takes its threshold from its own venue profile — the same
     //  `cornerR` that decides what gets run-off — and everything the driver
-    //  would call a corner is kerbed. `bothR` is deliberately generous: a
-    //  circuit's exit kerb is as characteristic as its apex kerb.
+    //  would call a corner is kerbed.
+    //
+    //  BOTH SIDES, and on the same threshold. The first version of this kerbed
+    //  the apex at 500 m but only kerbed the exit under 240 m, which left the
+    //  three fast corners on Marchbank (263, 270 and 341 m) with an inside kerb
+    //  and a bare outside — and the player spotted it immediately. A corner has
+    //  two edges and a circuit paints both: the entry and exit kerbs are as
+    //  characteristic as the apex, and drivers use them just as hard. Copse and
+    //  Blanchimont are 400 m-class and kerbed on both sides.
     const kerbVenue = getCircuitVenue();
     const kerbCircuit = kerbVenue.style === 'circuit';
     const kerbR = kerbCircuit ? Math.max(120, kerbVenue.cornerR) : 165;
-    const kerbBothR = kerbCircuit ? 240 : 95;
+    const kerbBothR = kerbCircuit ? kerbR : 95;
     for (let i = 0; i < n; i++) {
       const k = Math.abs(cur[i]);
       rubRaw[i] = clamp(k * 250, 0, 1);
