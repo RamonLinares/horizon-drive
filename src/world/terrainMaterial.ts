@@ -968,7 +968,15 @@ void terrainShade() {
     // Porous surfaces (dirt, sand, gravel) darken much more than rock.
     float porous = clamp( b[ 1 ] + b[ 3 ] + b[ 4 ], 0.0, bsum ) / bsum;
     col *= mix( 1.0, mix( 0.72, 0.52, porous ), wet );
-    rough = mix( rough, rough * 0.42, wet );
+    // 0.42 -> 0.60. Wet soil darkens and glosses, and the darkening above is
+    // right, but a roughness this low on a kilometre of hillside turns the whole
+    // overcast dome into a broad sheen that follows the contours: the review
+    // measured the hillside's p50 at 194 against a sky of 126 and read the frame
+    // as a snowfield with "a hard-edged scalloped white patch with internal
+    // striping". Ground cannot out-luminate the deck that is its only light
+    // source. (The other half of that defect was the aerial in-scatter using the
+    // clear-sky LUT under cloud — see aerialSky in Sky.ts. Both were needed.)
+    rough = mix( rough, rough * 0.60, wet );
 
     float puddle = smoothstep( 0.14, 0.55, bowl ) * ( 1.0 - smoothstep( 0.05, 0.17, slope ) )
                  * smoothstep( uTerrainWet.z, uTerrainWet.z + 0.35, wet );

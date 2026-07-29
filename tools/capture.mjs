@@ -10,8 +10,12 @@
  *   node tools/capture.mjs --out shots/pass01 --shots all
  *   node tools/capture.mjs --out shots/x --shots chase,cockpit --width 1920
  *
- * Exits non-zero if the game failed to boot or logged a console error, and
- * always writes <out>/report.json with console output, WebGL info and timings.
+ * Exits non-zero if the game failed to boot, logged a console error, or produced
+ * a frame that does not show what that shot exists to show — every shot declares
+ * `expect: 'moving' | 'static'` and the car is checked against the road at the
+ * moment of capture. `report.ok` is true only when EVERY requested frame is
+ * usable; `report.invalid` names the ones that are not. Always writes
+ * <out>/report.json with console output, WebGL info and timings.
  */
 import { chromium } from 'playwright';
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
@@ -45,6 +49,163 @@ const CIRCUIT = arg('circuit', '');
  * shipped boot sequence deserves to be in the reviewed frame set.
  */
 const SKIP_MENU = flag('skip-menu');
+/**
+ * How many times a shot that FAILS ITS VALIDITY GATE is re-run before the run
+ * is failed. A gate failure is usually transient — a low frame rate on a
+ * contended machine let the car run wide once — so retrying is what turns a
+ * flaky run into a usable capture. It is not a way to make a broken build pass:
+ * the retries are recorded per shot and the run still fails if the last attempt
+ * is invalid.
+ */
+const RETRIES = parseInt(arg('retries', '2'), 10);
+/**
+ * `--selftest-gate` INVERTS every shot's declared intent, so a moving shot is
+ * judged as though it should be parked and vice versa. Every gate must then
+ * fail and the run must exit non-zero.
+ *
+ * This exists because an assertion nobody has watched fail is not an assertion.
+ * The gate this flag tests is the one thing standing between an art-critic pass
+ * and another six frames of a parked car in a field; if it silently stopped
+ * matching — a renamed field in roadInfo(), an `expect` typo'd in a shot — the
+ * harness would go back to reporting ok on junk and nothing would say so. One
+ * run of `--selftest-gate --shots 01-hero,08-car-detail` proves it still bites.
+ */
+const SELFTEST_GATE = flag('selftest-gate');
+/**
+ * Hold `renderer.setPixelRatio` at 1.0 for the whole run.
+ *
+ * MEASURED: every frame of the round-1 review set was rendered at 1632x918 and
+ * stretched to 1920x1080. PerfGovernor drops the render scale 0.1 every 2.5 s
+ * below 48 fps and Renderer's floor for a 1x display is 0.85, so at the 21-27
+ * fps this harness actually achieves the ratio pinned at 0.85 one second in and
+ * never recovered. That is 72 % of the advertised pixel count on every edge in
+ * the set, and it is why a chase-locked hero car with near-zero relative
+ * velocity had no hard edge anywhere. Critics were scoring an upscaler.
+ *
+ * Default ON for captures: a beauty shot is not a frame-rate measurement, and
+ * `fps` in the report still records what the frame really costs at that
+ * resolution. `--no-pin-dpr` restores the governed behaviour.
+ */
+const PIN_DPR = !flag('no-pin-dpr');
+
+// ── WHAT MAKES A CAPTURED FRAME VALID ────────────────────────────────────────
+//
+// pass09 on the Club shipped SIX OF TEN frames of a STATIONARY car 8.7 m off
+// the road, and `report.ok` was true throughout, because `ok` was
+// `shots.some(s => !s.error)` — one shot that did not throw made the whole run
+// a success — and nothing anywhere compared the car against the road. Six art
+// critiques were then written about frames that show a parked car in a field.
+//
+// So every shot now declares what it is FOR, and the run fails if the frame
+// does not show it. The two properties below are the ones that were violated;
+// they are deliberately loose, because a gate that fires on a good frame is
+// worse than no gate at all.
+/** A shot that exists to show motion must be doing at least this. */
+const MIN_MOVING_KMH = 40;
+/** A shot that exists to be sharp and still must be under this. */
+const MAX_STATIC_KMH = 2;
+/**
+ * A shot that exists to show a slide must show one, in DEGREES OF DRIFT MEASURED
+ * IN THE CAPTURED FRAME.
+ *
+ * This is a soft gate: it is retried like a hard one, but if the retries are
+ * exhausted it downgrades to a warning rather than failing the run, because
+ * whether the physics will hold a slide at all is not the harness's to decide.
+ * It exists because the report used to print `drift LIVE` from a flag set by
+ * `attemptDrift` several seconds earlier — a full ten-shot GP run passed with
+ * that flag true and `driftDeg: 0` in the very same record, i.e. the harness
+ * asserted a slide and photographed a car driving straight.
+ */
+const MIN_DRIFT_DEG = 12;
+
+/**
+ * Judge one captured frame. Returns a list of human-readable problems; empty
+ * means the frame is usable.
+ *
+ * `before` is the car's state at the end of the shot script, `at` is its state
+ * read back immediately AFTER the screenshot. Both are checked, because the two
+ * are not the same instant and the frame lies between them: the old harness
+ * only had `before`, which is why it recorded a car on the road for a frame in
+ * which it had already left it.
+ */
+function gateShot(shot, before, at) {
+  const problems = [];
+  const want = SELFTEST_GATE
+    ? (shot.expect === 'moving' ? 'static' : shot.expect === 'static' ? 'moving' : null)
+    : (shot.expect || null);
+
+  // ── on the tarmac. `isOnRoad` is |lateral| <= halfWidth at that station, so
+  //    this is the road's own definition and not a second opinion about it.
+  for (const [when, st] of [['at the end of the script', before], ['at the moment of capture', at]]) {
+    if (!st.onRoad) {
+      problems.push(
+        `off the tarmac ${when}: lateral ${st.lateral} m against a ${st.halfWidth} m ` +
+        `half-width (${st.latN}× the carriageway)`);
+    }
+  }
+
+  if (want === 'moving') {
+    // Judged at the moment of capture: a car that was doing 180 km/h when the
+    // script ended and 0 when the shutter opened has hit something, and the
+    // frame is of the wreck.
+    if (at.kmh < MIN_MOVING_KMH) {
+      problems.push(
+        `stationary at the moment of capture: ${at.kmh} km/h, and this shot exists ` +
+        `to show motion (needs >= ${MIN_MOVING_KMH})` +
+        (at.fps !== null && at.fps !== undefined ? ` — measured ${at.fps} fps during the shot` : ''));
+    }
+  } else if (want === 'drifting') {
+    if (at.kmh < MIN_MOVING_KMH) {
+      problems.push(
+        `stationary at the moment of capture: ${at.kmh} km/h, and this shot exists ` +
+        `to show motion (needs >= ${MIN_MOVING_KMH})`);
+    }
+  } else if (want === 'static') {
+    // The opposite failure, and just as damaging: these are the texel-density
+    // and paint-detail frames, and motion blur over them is what they must not
+    // have.
+    if (at.kmh > MAX_STATIC_KMH) {
+      problems.push(
+        `still rolling at ${at.kmh} km/h, and this shot exists to be sharp and ` +
+        `still (needs <= ${MAX_STATIC_KMH})`);
+    }
+  }
+  return problems;
+}
+
+/**
+ * Rank one attempt against another so a retry can never make the capture worse.
+ *
+ * The retry loop originally kept whatever the LAST attempt produced. Measured on
+ * the Club: attempt 1 of the drift shot was a perfectly good on-road frame at
+ * 107 km/h that failed only the soft "no visible slide" test, attempt 2 was
+ * 73 km/h, and attempt 3 — the one that was kept, and the one that failed the
+ * run — was 26 km/h. Retrying for a soft problem threw away a valid frame and
+ * replaced it with an invalid one. Higher is better; hard validity dominates.
+ */
+function scoreAttempt(problems, soft, at) {
+  return (problems.length === 0 ? 1e9 : 0)
+       + (soft.length === 0 ? 1e6 : 0)
+       + (at.driftDeg || 0) * 1000
+       + (at.kmh || 0);
+}
+
+/**
+ * Retryable-but-not-fatal problems, judged the same way: from the frame.
+ * Returns [] when there is nothing to say.
+ */
+function softGateShot(shot, before, at) {
+  if ((shot.expect || null) !== 'drifting') return [];
+  const deg = Math.max(before.driftDeg || 0, at.driftDeg || 0);
+  if (deg >= MIN_DRIFT_DEG) return [];
+  return [
+    `no slide in the captured frame: ${deg}° of drift (wants >= ${MIN_DRIFT_DEG}°)` +
+    (before.drift && before.drift.drifting
+      ? ` — a sustained slide WAS produced during the entry, and then decayed before ` +
+        `the shutter; the frame shows a car under power, not a drift`
+      : ` — the entry never produced a slide in ${before.drift ? before.drift.attempts : '?'} attempt(s)`),
+  ];
+}
 
 /**
  * KNOWN CIRCUIT IDS, READ OUT OF THE SOURCE OF TRUTH.
@@ -103,45 +264,71 @@ mkdirSync(OUT, { recursive: true });
 /**
  * A shot = a deterministic world/camera/vehicle state plus a settle time.
  * `setup` runs in the page. It receives the live game context.
+ *
+ * ── STATIONS ARE FRACTIONS OF THE LAP, NEVER METRES ──────────────────────────
+ *
+ * These used to be absolute arc-lengths — spawn(5200), spawn(6800), spawn(8200),
+ * spawn(9200) — authored against the 10 037 m Grand Prix. There is a second
+ * circuit now: `sampleAt` wraps, so on the 4 771 m Club those four became 429,
+ * 2 029, 3 429 and 4 429 m. Nothing errored and nothing warned; the shots simply
+ * stopped being the ten places on the lap they were chosen to be, three of them
+ * landed inside a hundred metres of another shot, and the frame set that six art
+ * critics scored had no relationship to the layout it claimed to review.
+ *
+ * A fraction is the same place on any circuit, and it degrades gracefully when a
+ * third one is added. The values below are the old GP metres divided by that
+ * circuit's length, so the Grand Prix frame set is unchanged to within 0.5 %.
+ *
+ * `expect` is the frame's REASON TO EXIST, and it is enforced — see the gate
+ * above MIN_MOVING_KMH.
  */
 const SHOTS = [
   {
     name: '01-hero-chase-golden',
     caption: 'Chase cam, golden hour, car mid-corner at speed — the money shot.',
+    expect: 'moving',
     setup: `
       hud(true);
-      env.setTimeOfDay(17.6); env.setWeather(0.35, 0);
-      await spawn(1500);
+      // The money shot stays at golden hour on a daylight venue - that is the
+      // lens it exists for - but a floodlit circuit photographed in sunlight is
+      // simply a lie about the product, so there it takes its own declared hour.
+      if (!(circuitFloodlit() && venue())) { env.setTimeOfDay(17.6); env.setWeather(0.35, 0); }
+      await spawnAt(0.15);
       cam(0);
       await autopilot({ seconds: 26, kmh: 185, offset: -1.5 });`,
   },
   {
     name: '02-cockpit-interior',
     caption: 'Cockpit / driver view — interior modelling, dash, wheel, mirror.',
+    expect: 'moving',
     setup: `
       hud(true);
       env.setTimeOfDay(15.0); env.setWeather(0.3, 0);
-      await spawn(3100);
+      await spawnAt(0.31);
       cam(2);
       await autopilot({ seconds: 14, kmh: 150 });`,
   },
   {
     name: '03-noon-hard-light',
     caption: 'Midday sun — the harshest test of material response and shadowing.',
+    expect: 'moving',
     setup: `
       hud(true);
       env.setTimeOfDay(12.4); env.setWeather(0.15, 0);
-      await spawn(5200);
+      await spawnAt(0.52);
       cam(0);
       await autopilot({ seconds: 16, kmh: 200 });`,
   },
   {
     name: '04-night-headlights',
     caption: 'Night — headlights, tail lights, emissive falloff, exposure.',
+    expect: 'moving',
     setup: `
       hud(true);
-      env.setTimeOfDay(21.9); env.setWeather(0.4, 0);
-      await spawn(6800);
+      // A floodlit venue keeps its own hour here; every other circuit gets the
+      // harness's night. venue() returns null on a build without the hook.
+      if (!(circuitFloodlit() && venue())) { env.setTimeOfDay(21.9); env.setWeather(0.4, 0); }
+      await spawnAt(0.68);
       cam(0);
       await autopilot({ seconds: 16, kmh: 150 });`,
   },
@@ -154,10 +341,11 @@ const SHOTS = [
     // not drowned in fog scatter, and report env state so critics can tell
     // "wrong preset" from "rain renders wrong" (the shot info now carries
     // rain/fog/cloud).
+    expect: 'moving',
     setup: `
       hud(true);
       env.setTimeOfDay(14.0); env.setWeather(0.8, 1);
-      await spawn(8200);
+      await spawnAt(0.82);
       cam(0);
       await autopilot({ seconds: 30, kmh: 150 });`,
   },
@@ -174,6 +362,11 @@ const SHOTS = [
       env.setTimeOfDay(16.8); env.setWeather(0.3, 0);
       cam(0);
       await driftShot({ entryKmh: 95 });`,
+    // A frame of a parked car proves nothing about drift FX either. Being on the
+    // tarmac and moving is not optional; the slide itself is a SOFT gate (it is
+    // retried, then warned about) because whether the physics will hold one is
+    // not this harness's call to make.
+    expect: 'drifting',
     settle: 10,
   },
   {
@@ -182,13 +375,14 @@ const SHOTS = [
     setup: `
       hud(false);
       env.setTimeOfDay(6.4); env.setWeather(0.5, 0);
-      await spawn(2400);
+      await spawnAt(0.24);
       cam(0);
       await autopilot({ seconds: 22, kmh: 150 });
       await halt();
       // pitch slightly UP: at -0.16 the frame was all ground and contained no sky,
       // which defeats the entire point of a vista shot.
       cam(5); orbit({ distance: 30, height: 11, azimuth: 2.3, pitch: 0.07 });`,
+    expect: 'static',
     settle: 40,
   },
   {
@@ -196,12 +390,13 @@ const SHOTS = [
     caption: 'Static 3/4 hero framing, close — paint, panel gaps, glass, wheels, badges.',
     setup: `
       hud(false);
-      env.setTimeOfDay(17.2); env.setWeather(0.3, 0);
-      await spawn(4300);
+      venue();
+      await spawnAt(0.43);
       cam(0);
       await autopilot({ seconds: 15, kmh: 120 });
       await halt();
       cam(5); orbit({ distance: 7.2, height: 1.7, azimuth: 2.5, pitch: -0.06 });`,
+    expect: 'static',
     settle: 40,
   },
   {
@@ -210,11 +405,12 @@ const SHOTS = [
     setup: `
       hud(false);
       env.setTimeOfDay(10.5); env.setWeather(0.35, 0);
-      await spawn(7100);
+      await spawnAt(0.71);
       cam(0);
       await autopilot({ seconds: 15, kmh: 120 });
       await halt();
       cam(5); orbit({ distance: 5.4, height: 0.55, azimuth: 1.1, pitch: 0.02 });`,
+    expect: 'static',
     settle: 40,
   },
   {
@@ -222,10 +418,11 @@ const SHOTS = [
     caption: 'Gameplay frame with full HUD — the actual playing experience.',
     setup: `
       hud(true);
-      env.setTimeOfDay(16.2); env.setWeather(0.3, 0);
-      await spawn(9200);
+      venue();
+      await spawnAt(0.92);
       cam(0);
       await autopilot({ seconds: 22, kmh: 210 });`,
+    expect: 'moving',
   },
 ];
 
@@ -247,6 +444,8 @@ window.__harness = (() => {
 
   // Deterministic input override: we bypass the keyboard entirely.
   const ov = { steer: 0, throttle: 0, brake: 0, handbrake: 0 };
+  /** The pace the last autopilot() call was asked for, so holdLine can continue it. */
+  const lastPace = { kmh: 140, offset: 0 };
   const inp = ctx.input;
   if (!inp.__patched) {
     const origUpdate = inp.update.bind(inp);
@@ -260,6 +459,54 @@ window.__harness = (() => {
       }
     };
     inp.__patched = true;
+  }
+
+  // ── A RESET FROM OUTSIDE THE FIXED STEP IS SILENTLY UNDONE ─────────────────
+  //
+  // main.ts keeps the last authoritative transform for its render interpolation
+  // and restores it at the top of every fixed step:
+  //
+  //     if (haveAuth) { physics.position.copy(authPos); ... }
+  //     prevPos.copy(physics.position);
+  //     input.update(dt); physics.step(dt, input.state);
+  //     authPos.copy(physics.position);
+  //
+  // so a physics.reset() called between two steps — which is every reset this
+  // harness has ever made — is overwritten by authPos before the next step ever
+  // sees it. Measured (tools/probe89.mjs): reset to s = 1506 m lands EXACTLY
+  // (0.5 m from target on the frame it happens) and the car is back at
+  // s = 10 007 m, the starting grid, on the very next frame, with no second
+  // reset() call from anyone. Same at 2409 m and 5219 m.
+  //
+  // The consequence is larger than the bug this harness was sent to fix. It is
+  // not that the stations wrapped on the shorter circuit; it is that NO station
+  // was ever honoured on EITHER circuit, and every beauty shot in every pass has
+  // been taken in the first kilometre after the starting grid whatever the shot
+  // asked for. The GP report from this run had shots 07/08/09 at lap fractions
+  // 0.982 / 0.016 / 0.050 against the 0.24 / 0.43 / 0.71 they requested.
+  //
+  // THE ROOT CAUSE IS IN main.ts, WHICH THIS AGENT DOES NOT OWN (AGENT_BRIEF
+  // rule 1, HANDOFF §6.9). The integrator's fix is to refresh authPos/prevPos
+  // when the physics transform is set externally — most simply by having
+  // reset() bump a counter that main.ts watches, or by main.ts reading the
+  // authoritative transform from physics rather than caching it.
+  //
+  // What the harness can do from its own side is put the teleport INSIDE the
+  // step, where it survives: queue it, and apply it at the top of physics.step,
+  // after main.ts has restored authPos and before it re-reads it. Same technique
+  // as the input override above, and spawnVerified() below proves it took rather
+  // than assuming it.
+  if (!ctx.physics.__spawnPatched) {
+    const origStep = ctx.physics.step.bind(ctx.physics);
+    ctx.physics.step = (dt, state) => {
+      const q = window.__pendingSpawn;
+      if (q) {
+        window.__pendingSpawn = null;
+        ctx.physics.reset(q.pos, q.heading);
+      }
+      return origStep(dt, state);
+    };
+    ctx.physics.__spawnPatched = true;
   }
 
   const waitFrames = (n) => new Promise((res) => {
@@ -289,7 +536,8 @@ window.__harness = (() => {
    * tarmac, so we close the loop: project onto the centreline, aim at a
    * speed-scaled lookahead point, and modulate throttle by upcoming curvature.
    */
-  const autopilot = async ({ seconds = 1, kmh = 160, offset = 0, handbrake = 0, untilS = -1 }) => {
+  const autopilot = async ({ seconds = 1, kmh = 160, offset = 0, handbrake = 0, untilS = -1,
+                            token = null }) => {
     // Conservative fractions of what the car can actually do (measured: 1.33 g
     // lateral, 1.36 g braking) — the autopilot must be boringly reliable, not
     // fast. At 8.0 the profile permitted exactly the corner's theoretical limit,
@@ -299,14 +547,47 @@ window.__harness = (() => {
     const A_BRAKE = 7.0;
     /** Wheelbase, for the curvature feed-forward. Matches VehiclePhysics. */
     const WHEELBASE = 2.75;
+    /**
+     * ── THE CONTROL LOOP RUNS ONCE PER RENDERED FRAME ────────────────────────
+     *
+     * That is the single fact that broke the Club capture. This loop reads the
+     * car's pose, solves a steering angle and awaits ONE frame; at 60 fps that
+     * is a 16 ms control period and the car covers 0.9 m at 200 km/h, which a
+     * pure-pursuit controller has no trouble with. On a contended machine the
+     * same loop runs at 5-17 fps: the period becomes 60-200 ms, the car covers
+     * 3.4-11 m of a road whose half-width is 3.55 m between two steering
+     * updates, and the controller is steering where the car WAS. It leaves the
+     * road, hits something, stops, and the harness photographs a parked car in
+     * a field — which is exactly what six of ten Club frames were.
+     *
+     * No gain tuning fixes that; it is a sampling limit. So the requested pace
+     * is capped at the speed this frame rate can actually be driven at:
+     * distance covered per control update stays under CTL_LANE of the local
+     * half-width. At 60 fps the cap is ~340 km/h and never binds. At 15 fps it
+     * is ~90 km/h. A slower valid frame beats a fast invalid one, and the
+     * achieved speed is reported so the difference is never silent.
+     */
+    const CTL_LANE = 0.45;
+    /**
+     * Steering filter rate, per SECOND rather than per frame. The old
+     * 'steerSmooth += (raw - steerSmooth) * 0.45' is a per-frame constant, so
+     * the filter's real time constant stretched with the frame time — at 10 fps
+     * it took 0.3 s to reach a commanded angle instead of 0.05 s, on top of the
+     * period problem above. 36 s⁻¹ reproduces 0.45 exactly at 60 fps.
+     */
+    const STEER_RATE = 36;
     const smp = mkRoadSample();
     const fwd = v3();
     const aim = v3();
     window.__harnessDriving = true;
+    lastPace.kmh = kmh; lastPace.offset = offset;
     const t0 = ctx.time;
     let steerSmooth = 0;
 
     while (ctx.time - t0 < seconds) {
+      // A detached continuation (holdLine/holdSlide) is cancelled by bumping
+      // __driftToken, so an old one cannot fight the next shot for the controls.
+      if (token !== null && window.__driftToken !== token) return;
       const p = ctx.physics.position;
       const spd = ctx.physics.telemetry.speedAbs;
       const proj = ctx.road.projectPoint(p.x, p.z);
@@ -375,7 +656,10 @@ window.__harness = (() => {
       const ffwd = Math.max(-0.6, Math.min(0.6, (WHEELBASE * kAim) / steerScale));
       const gain = 2.4 + Math.min(1.5, latN) * 2.4;
       const raw = Math.max(-1, Math.min(1, ffwd + err * gain));
-      steerSmooth += (raw - steerSmooth) * 0.45;
+      // Control period, clamped: ctx.dt is already the clamped render delta,
+      // but a boot hitch or a tab stall can still hand us a second.
+      const dt = Math.min(0.25, Math.max(1 / 240, ctx.dt || 1 / 60));
+      steerSmooth += (raw - steerSmooth) * (1 - Math.exp(-STEER_RATE * dt));
 
       // Speed profile, solved BACKWARDS from every corner within braking range.
       // A heading-difference heuristic reacts far too late: it was still asking
@@ -395,6 +679,12 @@ window.__harness = (() => {
       }
       // Off the tarmac, forget the requested pace and concentrate on getting back.
       if (offRoad) target = Math.min(target, 18);
+      // …and never ask for more than this frame rate can be steered at. See
+      // CTL_LANE above: this is the whole reason the Club frames were invalid.
+      target = Math.min(target, (hw * CTL_LANE) / dt);
+      if (window.__harnessTrace) {
+        window.__ctlCap = Math.min(window.__ctlCap ?? Infinity, (hw * CTL_LANE) / dt);
+      }
 
       ov.steer = steerSmooth;
       ov.handbrake = handbrake;
@@ -408,6 +698,10 @@ window.__harness = (() => {
           window.__traceLast = Math.floor(el / 2);
           window.__trace.push({
             t: +el.toFixed(1), kmh: Math.round(spd * 3.6), tgt: Math.round(target * 3.6),
+            // Arc-length, because a trace that cannot show WHERE the car is
+            // cannot distinguish "drove badly" from "projectPoint answered from
+            // the wrong branch of the circuit".
+            s: Math.round(proj.s), lap: +(proj.s / ctx.road.length).toFixed(3),
             wantThr: ov.throttle, gotThr: +inp.state.throttle.toFixed(2),
             gotSteer: +inp.state.steer.toFixed(2), wantSteer: +steerSmooth.toFixed(2),
             lat: +proj.lateral.toFixed(1), hw: +hw.toFixed(2),
@@ -428,11 +722,63 @@ window.__harness = (() => {
    */
   const spawn = async (s = 0, offset = 0) => {
     const smp = mkRoadSample();
-    ctx.road.sampleAt(s, smp);
+    const L = ctx.road.length;
+    const sWant = ((s % L) + L) % L;
+    ctx.road.sampleAt(sWant, smp);
     const pos = smp.position.clone().addScaledVector(smp.right, offset);
-    ctx.physics.reset(pos, Math.atan2(smp.tangent.x, smp.tangent.z));
+    const heading = Math.atan2(smp.tangent.x, smp.tangent.z);
     Object.assign(ov, { steer: 0, throttle: 0, brake: 0, handbrake: 0 });
-    await waitFrames(3);
+    window.__harnessDriving = true;      // hold the controls at zero while seating
+    // Queue it into the fixed step (see the note above waitFrames) and wait for
+    // the car to actually BE there. A spawn that quietly does nothing is the bug
+    // this whole harness pass exists to stop shipping, so it is not assumed.
+    window.__pendingSpawn = { pos, heading };
+    for (let i = 0; i < 90; i++) {
+      await waitFrames(1);
+      if (!window.__pendingSpawn && ctx.physics.position.distanceTo(pos) < 3) break;
+    }
+    await waitFrames(2);
+    const got = ctx.road.projectPoint(ctx.physics.position.x, ctx.physics.position.z);
+    const err = ctx.physics.position.distanceTo(pos);
+    if (err > 5) {
+      throw new Error(
+        'spawn did not take: asked for s=' + Math.round(sWant) + ' m, the car is at s=' +
+        Math.round(got.s) + ' m (' + err.toFixed(1) + ' m away). Something is overwriting ' +
+        'the physics transform outside the fixed step — see the note above waitFrames.');
+    }
+    return { s: sWant, gotS: got.s, errM: err };
+  };
+
+  /**
+   * Place the car at a FRACTION of the lap. Every shot uses this rather than
+   * spawn(metres) — see the note above SHOTS for what absolute stations did to
+   * the Club capture. Fractions outside [0,1) wrap, same as arc-length.
+   */
+  const spawnAt = async (frac, offset = 0) => spawn(((frac % 1) + 1) % 1 * ctx.road.length, offset);
+
+  /**
+   * DETACHED CONTINUATION FOR A MOVING SHOT — the other half of the invalid-frame
+   * bug, and the half that was invisible.
+   *
+   * The runner used to end a shot with 'window.__harnessDriving = false', which
+   * hands the controls back to a keyboard nobody is touching: throttle 0, brake
+   * 0, STEER 0. The car then coasts in a dead straight line through the settle
+   * frames and the screenshot. That is fine at 60 fps, where 14 settle frames is
+   * 0.23 s and 12 m of straight; at 8 fps it is 1.75 s and ninety metres, which
+   * is off the outside of any corner on either circuit. The car was therefore
+   * released ON the road and photographed OFF it, and the report — which sampled
+   * roadInfo() BEFORE the screenshot — recorded the moment it was still fine.
+   *
+   * So a moving shot keeps driving. This is autopilot() again, not awaited,
+   * cancelled by the token bump at the start of the next shot; roadInfo() is now
+   * also re-read AFTER the screenshot so the frame and the assertion are about
+   * the same instant.
+   */
+  const holdLine = (seconds = 12) => {
+    window.__keepInputs = true;
+    const token = (window.__driftToken = (window.__driftToken || 0) + 1);
+    void autopilot({ seconds, kmh: lastPace.kmh, offset: lastPace.offset, token });
+    return token;
   };
 
   /**
@@ -508,7 +854,7 @@ window.__harness = (() => {
     }
 
     st.v = dir * hbSteer;
-    let okFrames = 0;
+    let okSince = -1;
     const tHold = ctx.time;
     while (ctx.time - tHold < 5) {
       const s = slideControl(smp, fwd, aim, st, target);
@@ -517,8 +863,13 @@ window.__harness = (() => {
       const live = s.slide > 0.30 && s.slide < 1.2 &&
                    s.kmh >= 40 && s.kmh <= 125 &&
                    s.slipMax > 0.4 && s.lateral <= s.hw;
-      okFrames = live ? okFrames + 1 : 0;
-      if (okFrames >= 10) return true;
+      // SUSTAINED means seconds, not frames. 'okFrames >= 10' is a sixth of a
+      // second at 60 fps and two full seconds at 5 fps — the same code demanded
+      // a twelve-times longer slide on the machine least able to produce one,
+      // which is how the drift shot failed all three attempts and fell through
+      // to its "at least it is moving" branch.
+      if (live) { if (okSince < 0) okSince = ctx.time; if (ctx.time - okSince >= 0.17) return true; }
+      else okSince = -1;
       await waitFrames(1);
     }
     return false;
@@ -536,8 +887,13 @@ window.__harness = (() => {
       if (s.lateral > s.hw * 1.4) break;
       await waitFrames(1);
     }
+    // Do NOT hand back a straight-line coast. Whether the slide was held for
+    // the full duration or broke early, the car is mid-corner at speed and the
+    // screenshot has probably not been taken yet; zeroing the steer here is the
+    // same defect holdLine() exists to remove. Keep driving the line, under the
+    // same token so the next shot still cancels it.
     if (window.__driftToken === token) {
-      ov.throttle = 0.2; ov.steer = 0; ov.handbrake = 0; ov.brake = 0;
+      void autopilot({ seconds: 20, kmh: 85, token });
     }
   };
 
@@ -546,6 +902,16 @@ window.__harness = (() => {
   const findDriftCorner = () => {
     const L = ctx.road.length;
     const smp = mkRoadSample();
+    // ── the width test has to be RELATIVE to the circuit ──────────────────────
+    // 'hwMin < 4.0' was authored against the Grand Prix, whose carriageway runs
+    // 3.7-4.2 m. The Club is 3.45-4.25 m, so an absolute 4.0 m floor rejected
+    // most of it and left the search picking from a handful of candidates — the
+    // same class of bug as the hard-coded shot stations. Take the circuit's own
+    // median half-width and ask for a corner at least as wide as that.
+    const widths = [];
+    for (let s = 0; s < L; s += 25) { ctx.road.sampleAt(s, smp); widths.push(smp.halfWidth); }
+    widths.sort((a, b) => a - b);
+    const hwFloor = Math.min(4.0, widths[widths.length >> 1] * 0.98);
     let best = null;
     for (let s = 200; s < L - 100; s += 20) {
       let kSum = 0, kMin = Infinity, hwMin = Infinity;
@@ -557,7 +923,7 @@ window.__harness = (() => {
         if (smp.halfWidth < hwMin) hwMin = smp.halfWidth;
       }
       const kAvg = kSum / 5;
-      if (kAvg < 0.007 || kAvg > 0.025 || kMin < 0.004 || hwMin < 4.0) continue;
+      if (kAvg < 0.007 || kAvg > 0.025 || kMin < 0.004 || hwMin < hwFloor) continue;
       const score = hwMin + 200 * Math.min(kAvg, 0.02);
       if (!best || score > best.score) best = { s, score };
     }
@@ -589,16 +955,27 @@ window.__harness = (() => {
         result.drifting = true;
         const token = (window.__driftToken = (window.__driftToken || 0) + 1);
         window.__keepInputs = true;
-        holdSlide(token, 3.0);        // deliberately NOT awaited
+        holdSlide(token, 6.0);        // deliberately NOT awaited
         return result;
       }
     }
     // Every attempt failed (physics would not hold a slide). Leave the car
     // mid-corner under power so the frame is at least dynamic, and let
     // drifting:false in the report say the manoeuvre could not be produced.
-    await spawn(((cornerS - 120) % L + L) % L);
-    await autopilot({ seconds: 10, kmh: 85, untilS: ((cornerS + 25) % L + L) % L });
-    window.__keepInputs = true;
+    //
+    // This used to set __keepInputs and stop there, which FROZE ov at whatever
+    // the autopilot last wrote and started no continuation — so the car held one
+    // steering angle and one throttle value through the settle frames and coasted
+    // to a halt. Measured on the Club: attempt 3 of this shot captured 0 km/h.
+    // A shot whose failure mode is "photograph a stationary car" is the exact
+    // thing this harness now exists to prevent, so the fallback drives too.
+    // 300 m of run-up, not 120: spawn() leaves the car AT REST, and 120 m from a
+    // standing start into a corner the speed profile is already braking for is
+    // 34 km/h by the time the shutter opens — which is a stationary-looking frame
+    // by any standard the rest of this harness applies.
+    await spawn(((cornerS - 300) % L + L) % L);
+    await autopilot({ seconds: 22, kmh: 110, untilS: ((cornerS + 25) % L + L) % L });
+    holdLine(20);
     return result;
   };
 
@@ -617,6 +994,35 @@ window.__harness = (() => {
     Object.assign(ov, { throttle: 0, brake: 1, steer: 0, handbrake: 1 });
     window.__keepInputs = true;
     await waitFrames(4);
+  };
+
+  /**
+   * Put the light back to what the CIRCUIT declares, and report what that was.
+   *
+   * Every one of the ten stations below used to open with an unconditional
+   * env.setTimeOfDay() / env.setWeather(), so a circuit's own conditions never
+   * reached a single reviewed frame. The consequence was structural, not
+   * cosmetic: thornbury-night declares 21.6 h floodlit and was photographed at
+   * 17.6 / 15.0 / 12.4 / 21.9 / 14.0 / 16.8 / 6.4 / 17.2 / 10.5 / 16.2, so nine
+   * of its ten frames showed 104 unlit masts standing in a sunlit field, and
+   * marchbank-autodrome never once appeared at its declared 11.4 h / 0.5 cloud.
+   * Four venues were reviewed as one.
+   *
+   * Stations that carry venue:true call this INSTEAD of overriding, so the
+   * beauty set contains the venue as authored. The rest keep their fixed hours,
+   * because a lighting lens still needs a noon and a dawn frame on every
+   * circuit to compare against.
+   */
+  const circuitFloodlit = () => {
+    const e = ctx.env;
+    return !!(e && e.state && e.state.floodlit) ||
+      !!(ctx.props && ctx.props.floodlights && ctx.props.floodlights.length);
+  };
+
+  const venue = () => {
+    const e = ctx.env;
+    if (e && typeof e.restoreVenueConditions === 'function') return e.restoreVenueConditions();
+    return null;
   };
 
   const cam = (mode) => { ctx.cameraRig.mode = mode; };
@@ -645,10 +1051,32 @@ window.__harness = (() => {
       if (t.wheels[i].slipMagnitude > slipMax) slipMax = t.wheels[i].slipMagnitude;
     }
     const e = ctx.env.state;
+    const smp = mkRoadSample();
+    ctx.road.sampleAt(pr.s, smp);
+    const hw = smp.halfWidth > 0.5 ? smp.halfWidth : 4;
     return {
       lateral: Number(pr.lateral.toFixed(2)),
+      // The half-width the lateral offset has to be judged against, and their
+      // ratio. 'onRoad' alone told a critic the car was off the road but not by
+      // how much, and 0.9 m over a 3.55 m carriageway is a different defect from
+      // 8.7 m over one.
+      halfWidth: Number(hw.toFixed(2)),
+      latN: Number((Math.abs(pr.lateral) / hw).toFixed(2)),
+      s: Math.round(pr.s),
+      lapFrac: Number((pr.s / ctx.road.length).toFixed(3)),
       onRoad: ctx.road.isOnRoad(p.x, p.z),
+      // WHAT RESOLUTION THIS FRAME WAS ACTUALLY RENDERED AT.
+      //
+      // Recorded per shot so a soft pass can never again be mistaken for a soft
+      // render. The whole of round 1 was scored on 1632x918 frames presented as
+      // 1920x1080 and nothing in report.json said so.
+      pixelRatio: Number(ctx.renderer.getPixelRatio().toFixed(3)),
+      drawingBuffer: ctx.renderer.getContext().drawingBufferWidth + 'x'
+        + ctx.renderer.getContext().drawingBufferHeight,
       kmh: Math.round(t.speedAbs * 3.6),
+      // Measured over the shot, because the frame rate is what decides whether
+      // the autopilot could hold the road at all.
+      fps: window.__shotFps ?? null,
       driftDeg: Math.round(Math.abs(t.driftAngle) * 180 / Math.PI),
       slip: Number(slipMax.toFixed(2)),
       env: {
@@ -660,7 +1088,16 @@ window.__harness = (() => {
     };
   };
 
-  return { ctx, drive, autopilot, driftShot, halt, spawn, cam, orbit, hud, waitFrames, roadInfo, env: ctx.env };
+  /** Measure the achieved frame rate over 'frames' rendered frames. */
+  const measureFps = async (frames = 20) => {
+    const t0 = performance.now();
+    await waitFrames(frames);
+    window.__shotFps = Math.round((frames / (performance.now() - t0)) * 1000);
+    return window.__shotFps;
+  };
+
+  return { ctx, drive, autopilot, driftShot, halt, spawn, spawnAt, holdLine, cam, orbit, hud,
+           waitFrames, roadInfo, measureFps, env: ctx.env, venue, circuitFloodlit };
 })();
 `;
 
@@ -730,12 +1167,41 @@ async function run() {
   page.on('console', (m) => logs.push({ type: m.type(), text: m.text() }));
   page.on('pageerror', (e) => logs.push({ type: 'pageerror', text: String(e && e.stack || e) }));
 
+  // Shadow setPixelRatio the moment the renderer exists, before the governor's
+  // first cooldown expires. Shadowing the METHOD (rather than calling it once)
+  // is what makes it stick: PerfGovernor calls it again every 2.5 s.
+  if (PIN_DPR) {
+    await page.addInitScript(() => {
+      const install = () => {
+        const g = window.__game;
+        if (!g || !g.renderer) return false;
+        const r = g.renderer;
+        if (r.__dprPinned) return true;
+        r.__dprPinned = true;
+        const orig = r.setPixelRatio.bind(r);
+        r.setPixelRatio = () => orig(1);
+        orig(1);
+        return true;
+      };
+      const t = setInterval(() => { if (install()) clearInterval(t); }, 50);
+    });
+  }
+
   const report = {
     url: URL_, width: W, height: H,
+    pinnedPixelRatio: PIN_DPR,
     /** What was ASKED for. `circuitBuilt` below is what the world was made of. */
     circuit: CIRCUIT || '(stored default)',
     circuitRequested: CIRCUIT || null,
     circuitBuilt: null,
+    /**
+     * Frames that were produced but are not fit to be reviewed, with the reason.
+     * A critic pass should refuse to score a run where this is non-empty; `ok`
+     * is false whenever it is.
+     */
+    invalid: [],
+    /** Things that are wrong but do not invalidate the frame (e.g. no live drift). */
+    warnings: [],
     shots: [], logs, ok: false,
   };
 
@@ -857,44 +1323,135 @@ async function run() {
       : SHOTS.filter((s) => WANT.some((w) => s.name.includes(w)));
 
     for (const shot of shots) {
-      const t0 = Date.now();
-      try {
-        const info = await page.evaluate(
-          `(async () => {
-             const { drive, autopilot, driftShot, halt, spawn, cam, orbit, hud, env, waitFrames, roadInfo } = window.__harness;
-             window.__trace = []; window.__traceLast = -1; window.__resetCount = 0;
-             // Cancel any detached continuation from the previous shot and
-             // start this one with clean input ownership.
-             window.__driftToken = (window.__driftToken || 0) + 1;
-             window.__keepInputs = false;
-             window.__driftResult = null;
-             ${shot.setup}
-             // A shot that must be captured mid-action (live drift) or held
-             // static (brake on) sets __keepInputs; everything else releases
-             // the controls before the settle frames.
-             if (!window.__keepInputs) window.__harnessDriving = false;
-             await waitFrames(${shot.settle ?? 14});
-             return { ...roadInfo(), drift: window.__driftResult,
-                      trace: window.__trace.slice(), resets: window.__resetCount };
-           })()`,
-        );
-        const file = join(OUT, `${shot.name}.png`);
-        await page.screenshot({ path: file, type: 'png' });
-        report.shots.push({ name: shot.name, caption: shot.caption, file, ms: Date.now() - t0, ...info });
-        if (flag('trace') && info.trace) { for (const r of info.trace) process.stdout.write('      ' + JSON.stringify(r) + '\n'); }
-        process.stdout.write(
-          `  ✓ ${shot.name}  ${info.kmh} km/h  lateral=${info.lateral}m  ${info.onRoad ? 'ON ROAD' : 'OFF ROAD'}` +
-          `  drift=${info.driftDeg}°/slip=${info.slip}` +
-          (info.drift ? `  [drift ${info.drift.drifting ? 'LIVE' : 'FAILED'} after ${info.drift.attempts} attempt(s)]` : '') +
-          (info.env.rain > 0 ? `  rain=${info.env.rain} fog=${info.env.fog}` : '') + `\n`,
-        );
-      } catch (e) {
-        const msg = String(e && e.message || e);
-        report.shots.push({ name: shot.name, error: msg, lostToNavigation: isNavigationLoss(msg) });
-        process.stdout.write(`  ${isNavigationLoss(msg) ? '↻' : '✗'} ${shot.name}: ${msg}\n`);
+      // Retry loop. A shot is attempted, its frame is written, the frame is
+      // JUDGED, and only a frame that passes ends the loop.
+      let attempt = 0;
+      /** The best attempt so far: {score, rec, png}. Written to disk at the end. */
+      let best = null;
+      for (;;) {
+        attempt++;
+        const t0 = Date.now();
+        try {
+          const before = await page.evaluate(
+            `(async () => {
+               const { drive, autopilot, driftShot, halt, spawn, spawnAt, holdLine, cam, orbit,
+                       hud, env, waitFrames, roadInfo, measureFps,
+                       venue, circuitFloodlit } = window.__harness;
+               window.__trace = []; window.__traceLast = -1; window.__resetCount = 0;
+               // Cancel any detached continuation from the previous shot and
+               // start this one with clean input ownership.
+               window.__driftToken = (window.__driftToken || 0) + 1;
+               window.__keepInputs = false;
+               window.__driftResult = null;
+               window.__shotFps = null;
+               ${shot.setup}
+               // A MOVING shot keeps driving through the settle frames and the
+               // screenshot. Releasing the controls hands the car a dead-straight
+               // coast with zero steering, which at a low frame rate is tens of
+               // metres of it — see holdLine(). A drift shot has already started
+               // its own continuation, and a static shot is holding the brake.
+               if (['moving', 'drifting'].indexOf(${JSON.stringify(shot.expect || null)}) >= 0
+                   && !window.__keepInputs) holdLine(20);
+               if (!window.__keepInputs) window.__harnessDriving = false;
+               // The frame rate is measured OVER the settle frames, not before
+               // them. Measuring first added a second wait of the same length to
+               // every shot, which doubled the delay between "the state this shot
+               // wanted is now true" and the shutter — measured on the Club, that
+               // let a verified drift decay from a live slide to 1 degree before
+               // the frame was taken. Same settle as always, now instrumented.
+               await measureFps(${shot.settle ?? 14});
+               return { ...roadInfo(), drift: window.__driftResult,
+                        trace: window.__trace.slice(), resets: window.__resetCount };
+             })()`,
+          );
+          const file = join(OUT, `${shot.name}.png`);
+          // To a BUFFER, not to disk: an attempt only earns the filename by
+          // beating every attempt before it (see scoreAttempt).
+          const png = await page.screenshot({ type: 'png' });
+          // ── ASSERT AGAINST THE FRAME, NOT AGAINST A MOMENT BEFORE IT ────────
+          // roadInfo() used to be sampled inside the evaluate above and the
+          // screenshot taken afterwards, so the report described the car up to a
+          // few hundred milliseconds before the pixels were read. Read it again
+          // now and gate on BOTH: whatever the car did between the two, one of
+          // them saw it.
+          const after = await page.evaluate('window.__harness.roadInfo()');
+          const problems = gateShot(shot, before, after);
+          // Soft problems are retried exactly like hard ones, and only downgrade
+          // to a warning once the retries are gone.
+          const soft = softGateShot(shot, before, after);
+          const rec = {
+            name: shot.name, caption: shot.caption, expect: shot.expect || null, file,
+            ms: Date.now() - t0, attempt, ...before,
+            atCapture: {
+              kmh: after.kmh, lateral: after.lateral, latN: after.latN,
+              halfWidth: after.halfWidth, onRoad: after.onRoad, lapFrac: after.lapFrac,
+            },
+            valid: problems.length === 0,
+            problems,
+            warnings: soft,
+          };
+          if (flag('trace') && before.trace) { for (const r of before.trace) process.stdout.write('      ' + JSON.stringify(r) + '\n'); }
+          process.stdout.write(
+            `  ${problems.length ? '✗' : '✓'} ${shot.name}` +
+            `${attempt > 1 ? ` (attempt ${attempt})` : ''}` +
+            `  ${after.kmh} km/h  lat=${after.lateral}m/${after.halfWidth}m` +
+            `  ${after.onRoad ? 'ON ROAD' : 'OFF ROAD'}  ${after.fps ?? '?'} fps` +
+            `  drift=${before.driftDeg}°/slip=${before.slip}` +
+            (before.drift ? `  [drift ${before.drift.drifting ? 'LIVE' : 'FAILED'} after ${before.drift.attempts} attempt(s)]` : '') +
+            (before.env.rain > 0 ? `  rain=${before.env.rain} fog=${before.env.fog}` : '') + `\n`,
+          );
+          for (const pr of problems) process.stdout.write(`      INVALID: ${pr}\n`);
+          const score = scoreAttempt(problems, soft, after);
+          if (best === null || score > best.score) best = { score, rec, png };
+          const lastChance = attempt > RETRIES;
+          if (problems.length === 0 && soft.length === 0) break;
+          if (lastChance) break;
+          for (const w of soft) process.stdout.write(`      SOFT: ${w}\n`);
+          process.stdout.write(`      retrying (${attempt}/${RETRIES})\n`);
+        } catch (e) {
+          const msg = String(e && e.message || e);
+          const lost = isNavigationLoss(msg);
+          // Losing the page is not something a retry can fix, and re-running the
+          // shot would just burn the timeout again.
+          if (lost || attempt > RETRIES) {
+            // Only record the throw if no earlier attempt produced a frame —
+            // otherwise the commit below files the good one and this would file
+            // a second, duplicate record for the same shot.
+            if (best === null) {
+              report.shots.push({ name: shot.name, expect: shot.expect || null, error: msg,
+                                  attempt, valid: false, lostToNavigation: lost });
+            }
+            process.stdout.write(`  ${lost ? '↻' : '✗'} ${shot.name}: ${msg}\n`);
+            break;
+          }
+          process.stdout.write(`  ✗ ${shot.name}: ${msg}\n      retrying (${attempt}/${RETRIES})\n`);
+        }
+      }
+      // Commit the best attempt, and say so when it was not the last one.
+      if (best !== null) {
+        writeFileSync(best.rec.file, best.png);
+        if (best.rec.attempt !== attempt) {
+          process.stdout.write(`      kept attempt ${best.rec.attempt} of ${attempt} (the best one)\n`);
+        }
+        for (const w of best.rec.warnings || []) {
+          const line = `${shot.name}: ${w}`;
+          if (!report.warnings.includes(line)) report.warnings.push(line);
+          process.stdout.write(`      WARNING: ${line}\n`);
+        }
+        report.shots.push(best.rec);
       }
     }
-    report.ok = report.shots.some((s) => !s.error);
+    // ── `ok` MEANS EVERY REQUESTED FRAME IS USABLE ────────────────────────────
+    //
+    // It used to mean `shots.some(s => !s.error)`: one shot that did not throw
+    // made a run of ten frames a success, and six frames of a parked car in a
+    // field were reported ok. It now means every shot that was asked for was
+    // produced, and every one of them passed its gate.
+    const captured = report.shots.filter((s) => s.name !== '00-main-menu');
+    report.invalid = captured.filter((s) => !s.valid).map((s) => ({
+      name: s.name, problems: s.problems || [s.error || 'no frame produced'],
+    }));
+    report.ok = captured.length === shots.length && report.invalid.length === 0;
   } catch (e) {
     const msg = String(e && e.message || e);
     report.fatal = String(e && e.stack || e);
@@ -920,12 +1477,28 @@ async function run() {
   }
 
   const errs = logs.filter((l) => l.type === 'error' || l.type === 'pageerror');
+  const valid = report.shots.filter((s) => s.name !== '00-main-menu' && s.valid).length;
+  const total = report.shots.filter((s) => s.name !== '00-main-menu').length;
   process.stdout.write(
     `\n${report.ok ? 'OK' : (report.lostToNavigation ? 'LOST (re-run)' : 'FAILED')}  ` +
     `circuit=${(report.circuitBuilt && report.circuitBuilt.id) || 'unknown'}  ` +
     `gl=${report.gl && report.gl.renderer}  fps=${report.fps}  ` +
-    `draws=${report.gl && report.gl.drawCalls}  tris=${report.gl && report.gl.triangles}  errors=${errs.length}\n`,
+    `draws=${report.gl && report.gl.drawCalls}  tris=${report.gl && report.gl.triangles}  ` +
+    `errors=${errs.length}  frames ${valid}/${total} valid\n`,
   );
+  // ── SAY WHICH FRAMES ARE NOT WORTH LOOKING AT, LOUDLY ─────────────────────
+  // The whole point of the gate is that a critic pass must not be run against
+  // frames like these, and a critic pass is started by a human reading this line.
+  for (const bad of report.invalid) {
+    process.stdout.write(`  UNUSABLE  ${bad.name}\n`);
+    for (const pr of bad.problems) process.stdout.write(`              ${pr}\n`);
+  }
+  if (report.invalid.length) {
+    process.stdout.write(
+      `  → DO NOT SCORE THIS RUN. ${report.invalid.length} of ${total} frames do not show ` +
+      `what they exist to show.\n`);
+  }
+  for (const w of report.warnings) process.stdout.write(`  WARNING   ${w}\n`);
   for (const e of errs.slice(0, 12)) process.stdout.write(`  [${e.type}] ${e.text.slice(0, 300)}\n`);
   // 3 = "we lost the page", distinct from 1 = "the build is bad" and 2 = "bad
   // arguments", so a CI step or a wrapper script can retry the one that is

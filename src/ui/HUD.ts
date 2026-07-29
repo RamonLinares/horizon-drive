@@ -315,8 +315,18 @@ function fmtGap(g: number): string {
   const a = Math.abs(g);
   if (a > 600) return NO_DATA;
   const sign = g >= 0 ? '+' : '-';
-  const m = Math.floor(a / 60);
-  const s = a - m * 60;
+  // ROUND ONCE, THEN PAD ON THE ROUNDED VALUE.
+  //
+  // This used to be `(s < 10 ? '0' : '') + s.toFixed(1)`, which takes the pad
+  // decision from the UNROUNDED seconds and the digits from the rounded ones.
+  // Any gap in [9.95, 10.0) therefore printed "0" + "10.0" = "+0:010.0" — eight
+  // glyphs in a column where every other row has seven, so the whole standings
+  // block loses its alignment. ([59.95, 60.0) did the same with "060.0", and it
+  // also printed the wrong minute.) Rounding to tenths first makes the carry
+  // into the minutes field happen before either decision is taken.
+  const t = Math.round(a * 10) / 10;
+  const m = Math.floor(t / 60);
+  const s = t - m * 60;
   return sign + m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
 }
 
@@ -1375,6 +1385,15 @@ export class HUD implements IHUD {
       // eslint-disable-next-line no-console
       console.warn('[HUD] the needle hub is clipped by the gauge canvas', GAUGE.cy + GAUGE.hubR);
     }
+    // The COUNTERWEIGHT, not just the hub. The hub fitted and the tail did not,
+    // which is why nothing warned while the lobe was being cut off square by the
+    // canvas edge and reading as a stub over the speed readout.
+    if (GAUGE.cy + GAUGE.needleTail + GAUGE.needleLobe > GAUGE.h) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        '[HUD] the needle counterweight is clipped by the gauge canvas',
+        GAUGE.cy + GAUGE.needleTail + GAUGE.needleLobe, '>', GAUGE.h);
+    }
   }
 
   // ── tachometer ────────────────────────────────────────────────────────
@@ -1961,6 +1980,9 @@ export class HUD implements IHUD {
 
   // ────────────────────────────────────────────────────── update
 
+  /** Last written --hd-ev; see the block in `update`. */
+  private hudEv = 1;
+
   update(dt: number, ctx: GameContext): void {
     // toggleUI (U) is momentary and cycles full → minimal → hidden → full. It
     // is read even while hidden, so the HUD can always come back.
@@ -1980,6 +2002,19 @@ export class HUD implements IHUD {
     const mid = this.tMid >= 0.05;
     if (slow) this.tSlow = 0;
     if (mid) this.tMid = 0;
+
+    // ── grade the HUD with the shot ──────────────────────────────────────
+    // See --hd-ev in hudStyles. Only written when it actually moves: a CSS
+    // custom-property write invalidates style for the whole subtree, and this
+    // runs every frame. 1/255 is well under a display code.
+    if (slow) {
+      const day = this.ctx.env ? this.ctx.env.state.daylight : 1;
+      const ev = 0.60 + 0.40 * clamp(day, 0, 1);
+      if (Math.abs(ev - this.hudEv) > 0.004) {
+        this.hudEv = ev;
+        this.element.style.setProperty('--hd-ev', ev.toFixed(3));
+      }
+    }
 
     this.updateCluster(dt, t, mid);
     // The assist readout is permanent, so it is reconciled in every mode.

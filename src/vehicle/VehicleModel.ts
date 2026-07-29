@@ -6500,6 +6500,22 @@ export class VehicleModel implements IVehicleModel {
     const sunY = this.ctx.env ? this.ctx.env.state.sunDirection.y : 1;
     const duskLow = smoothstep(0.32, 0.08, sunY);
     const on = Math.max(night, wet * 0.6, duskLow * 0.85);
+    // ── LIT LENS FACE vs ACTUAL LIGHT SOURCE — two different states ──────────
+    //
+    // `on` above is the RUNNING-LIGHT state and is keyed on sun elevation so the
+    // lamps read as lit through golden hour, which is right and was a deliberate
+    // pass-09 fix. It was then also driving the SpotLights and the tail
+    // PointLight, and those are not the same question: measured at 17.2 h with
+    // `daylight` at 1 and the sun 11.7 degrees up, both headlight SpotLights were
+    // running at 45.5 against 110 at night — 41 % of full beam thrown onto a road
+    // already carrying tens of thousands of lux, which is where the "saturated
+    // red pool on sunlit tarmac" and the warm wash inside the car's own shadow
+    // come from. A lamp adds a few lux to a sunlit road; it cannot light it.
+    //
+    // So the emitters keep `on` and the LIGHTS get `lit`, on the same curve Props
+    // uses for its lamp heads (1 - smoothstep(0.04, 0.34, daylight)) — zero in
+    // any frame with the sun properly up, full once the world is actually dark.
+    const lit = 1 - smoothstep(0.04, 0.34, day);
 
     // Lamp levels are clamped well below the old peaks. A tail cluster driven at
     // 8× emissive does not read as a lamp under bloom, it reads as one solid
@@ -6548,12 +6564,20 @@ export class VehicleModel implements IVehicleModel {
     // Red spill onto the surrounding bodywork, tracking the same state. Scaled
     // hard by darkness: in daylight the bounce is invisible against the sun and
     // paying for it would only wash the valance pink.
-    this.tailGlow.intensity = tailLevel * (0.09 + on * 0.62);
+    // `lit`, not `on`: this is a LIGHT, and a 0.09 daytime floor on a red point
+    // light is a red wash on the valance and the tarmac behind a car standing in
+    // full sun. See the block above `lit`.
+    this.tailGlow.intensity = tailLevel * lit * 0.62;
 
     // Cabin fill tracks daylight: the windscreen is the interior's key source.
     this.cabinFill.intensity = 0.25 + day * 0.78;
 
-    const beam = on * 110;
+    // `lit`, not `on`. See the block above `lit`: at a sun 11.7 degrees up these
+    // were measured running at 45.5 of 110 and putting a real pool on sunlit
+    // tarmac. The lens, LED core and DRL blade still light on `on`, so the car
+    // keeps its running lights through golden hour — it simply stops
+    // illuminating a road the sun is already illuminating.
+    const beam = lit * 110;
     this.headlights[0].intensity = beam;
     this.headlights[1].intensity = beam;
 

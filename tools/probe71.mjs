@@ -130,6 +130,63 @@ const SIGHT_SIGNATURES = {
   // the lever is the base grade through the crest, not the crest amplitude —
   // see the long note on T5 Crown in circuits.ts.
   'ashcombe-gp': { element: 'T6 Blind Crest', before: 260, after: 120, maxSight: null, minSight: 55 },
+  // ── THE TWO NEW LAYOUTS, BOTH RECORDED RATHER THAN GATED, FOR DIFFERENT
+  //    REASONS.
+  //
+  // Thornbury authors NO crest at all — every `rise` on it is 0 — so there is
+  // nothing here to protect and inventing a threshold would be a green check
+  // that asserts nothing (the same trap the GP entry above documents). The
+  // window is put on T1 Gatehouse because that is the corner the layout IS sold
+  // on, so the number that gets recorded every run is the forward view into the
+  // biggest braking zone in the game. If it ever collapses, that is worth
+  // seeing even though it is not a failure.
+  'thornbury-night': { element: 'T1 Gatehouse', before: 260, after: 60, maxSight: null, minSight: 55 },
+  // Marchbank DOES author a crest — 1.8 m over 160 m across T5 Scythe II, at
+  // 82 % of the vertical-curvature ceiling — and the Club circuit's identical
+  // trick was measured to produce no crest at all on the built road. So this is
+  // the case the recording exists for: it prints what the terrain actually did
+  // to the authored bump, and `circuits.ts` deliberately makes no claim about
+  // blindness until it has.
+  'marchbank-autodrome': { element: 'T5 Scythe II', before: 200, after: 120, maxSight: null, minSight: 55 },
+};
+
+/**
+ * Structures that are DELIBERATELY absent from some layouts.
+ *
+ * The cross-layout prop diff at the bottom of this file exists to catch a
+ * score-gated structure that quietly found no site, because that is invisible
+ * in every aggregate — the totals just come out lower and it reads as "a
+ * smaller circuit has fewer props". A floodlight rig is the opposite case: it
+ * is absent from three of the four layouts BY DECLARATION
+ * (`conditions.floodlit`), and reporting that as an anomaly every run is how a
+ * useful warning turns into noise that everyone learns to skip.
+ *
+ * So it is exempted, by name, with the reason — and anything NOT on this list
+ * that goes missing is still a finding.
+ */
+const PROPS_EXPECTED_ABSENT = {
+  'props.i.floodHead': 'only built where CircuitInfo.conditions.floodlit is true',
+};
+
+/**
+ * Earthworks budget per layout, metres of worst-case cut or fill.
+ *
+ * NOT A UNIVERSAL NUMBER, and it never was — the Grand Prix ships a 79 m cut at
+ * the south-west massif and always has (see MAX_GRADE in RoadNetwork.ts), so
+ * gating it at a compact circuit's budget would report the incumbent as broken.
+ * Each layout is gated against what it actually costs plus a regression margin,
+ * which is the only version of this check that means anything.
+ */
+const CUT_BUDGET = {
+  'ashcombe-gp': 85,
+  'ashcombe-club': 45,
+  // MEASURED 47.1 m, and the shape of that number matters more than its size:
+  // the MEAN cut/fill on this layout is 5.4 m — the lowest of the four, better
+  // than the Club's 8.8 and a quarter of the GP's 19.9 — so the road hugs the
+  // ground almost everywhere and spends its whole earthworks budget in one
+  // place. 55 gates the regression without pretending the spike is not there.
+  'thornbury-night': 55,
+  'marchbank-autodrome': 60,
 };
 
 const num = (v, d = 1) => (typeof v === 'number' && isFinite(v) ? v.toFixed(d) : String(v));
@@ -1123,8 +1180,27 @@ if (!flag('offline')) {
         }
 
         // A lap that has stopped progressing is a failure, not a slow lap.
+        //
+        // AND IT HAS TO SAY WHY. "Did not complete, 3888 of 10037 m" is
+        // indistinguishable between a circuit the car cannot get round and a
+        // harness that cannot recover from a spin, and those two need opposite
+        // responses. The autopilot is a pure pursuit follower with no reverse
+        // gear: once the car is pointing back down the road it applies throttle
+        // to drive further the wrong way and can never turn round at 1 km/h. So
+        // record the HEADING ERROR against the road tangent at the point it gave
+        // up — past about 100° that is the diagnosis, not the circuit.
         if (travelled - lastTravel < 1) stuck++; else { stuck = 0; lastTravel = travelled; }
-        if (stuck > 900) { stuckAt = { s: proj.s, travelled, kmh, latN }; break; }
+        if (stuck > 900) {
+          ctx.road.sampleAt(proj.s, smp);
+          fwd.set(0, 0, 1).applyQuaternion(ctx.physics.quaternion);
+          const dot = fwd.x * smp.tangent.x + fwd.z * smp.tangent.z;
+          const det2 = fwd.x * smp.tangent.z - fwd.z * smp.tangent.x;
+          stuckAt = {
+            s: proj.s, travelled, kmh, latN,
+            headingErrDeg: Math.abs(Math.atan2(det2, dot)) * 180 / Math.PI,
+          };
+          break;
+        }
 
         await waitFrame();
       }
@@ -1290,7 +1366,18 @@ if (!flag('offline')) {
       console.log(`            first went off at s=${num(f.s, 0)} m doing ${num(f.kmh, 0)} km/h against a target of ${num(f.targetKmh, 0)}` +
         `; binding corner ${num(f.bindingAheadM, 0)} m ahead, R ${num(f.bindingRadius, 0)} m; hw ${num(f.hw, 2)} m`);
     }
-    if (lap.stuckAt) console.log(`            gave up (no progress for 900 frames) at s=${num(lap.stuckAt.s, 0)}, ${num(lap.stuckAt.kmh, 0)} km/h, |lat| ${num(lap.stuckAt.latN, 2)} hw`);
+    if (lap.stuckAt) {
+      const he = lap.stuckAt.headingErrDeg;
+      console.log(`            gave up (no progress for 900 frames) at s=${num(lap.stuckAt.s, 0)},` +
+        ` ${num(lap.stuckAt.kmh, 0)} km/h, |lat| ${num(lap.stuckAt.latN, 2)} hw` +
+        (typeof he === 'number' ? `, heading ${num(he, 0)}° off the road tangent` : ''));
+      if (typeof he === 'number' && he > 100) {
+        console.log('            → THE CAR IS POINTING BACK DOWN THE ROAD. This autopilot is a pure');
+        console.log('              pursuit follower with no reverse gear, so a spin is unrecoverable');
+        console.log('              by construction. That is a limit of the harness, not of the layout —');
+        console.log('              check the off-track excursion above for what the circuit did wrong.');
+      }
+    }
     console.log(`   render : ${num(lap.fps, 1)} fps   ${renderInfo.draws} draws   ${(renderInfo.tris / 1e6).toFixed(2)} M tris   ${renderInfo.programs} programs   tier ${renderInfo.tier}`);
     console.log(`   console: ${errors.length} errors, ${warnings.length} warnings`);
     for (const e of errors.slice(0, 8)) console.log(`            ERROR   ${e.slice(0, 160)}`);
@@ -1350,7 +1437,7 @@ for (const c of offline.circuits) {
   // at the new circuit's 45 m budget would report the incumbent as broken,
   // which is a bug in the test. GP is gated against its own shipped numbers so
   // a regression is still caught; the Club circuit gets the design budget.
-  const cutBudget = c.info.id === 'ashcombe-gp' ? 85 : 45;
+  const cutBudget = CUT_BUDGET[c.info.id] ?? 45;
   check(`${c.info.id}: maxGradePct ≤ 16`, s.maxGradePct <= 16.05, `${num(s.maxGradePct, 1)} %`);
   check(`${c.info.id}: maxCutFill ≤ ${cutBudget} m`, s.maxCutFill <= cutBudget,
     `${num(s.maxCutFill, 1)} m` + (c.info.id === 'ashcombe-gp' ? ' (shipped baseline 79 m)' : ''));
@@ -1401,8 +1488,25 @@ for (const c of offline.circuits) {
   check(`${c.info.id}: menu lengthKm within 1 %`,
     Math.abs(c.info.lengthKm - s.lengthKm) / s.lengthKm < 0.01,
     `menu ${c.info.lengthKm} vs real ${num(s.lengthKm, 3)}`);
+  // ── THIS CHECK IS NOT DETERMINISTIC, AND THE GRAND PRIX IS WHY.
+  //
+  // The autopilot is a pure-pursuit follower with no reverse gear (see the
+  // stuck branch above). On Ashcombe GP it arrives at T1 Gateway off a 2137 m
+  // straight at over 240 km/h, and the shipped baseline in
+  // `docs/evidence/probe71.json` records it going off there too — worst |lat|
+  // 3.37 half-widths, 1.78 % of the lap off tarmac — and recovering. Whether it
+  // recovers or ends up pointing the wrong way is a coin toss on how the
+  // excursion ends. MEASURED IN ONE SITTING, on a build whose GP road is
+  // identical to that baseline on all 22 layout statistics: one run beached at
+  // s = 3888, the next two completed 10037 / 10037 m in 3:36.
+  //
+  // So a red line here means "look at the excursion telemetry above", not "the
+  // circuit is broken". Re-run before concluding anything, and compare the
+  // stats block against the committed baseline first — if the road is the same
+  // road, the layout is not what changed.
   check(`${c.info.id}: autopilot completes a lap`, live.lap.completed,
-    `${num(live.lap.travelled, 0)} / ${num(live.lap.lapLength, 0)} m`);
+    `${num(live.lap.travelled, 0)} / ${num(live.lap.lapLength, 0)} m` +
+    (live.lap.completed ? '' : '  — NOT DETERMINISTIC, re-run; see the note in this file'));
   check(`${c.info.id}: no console errors`, live.errors.length === 0, `${live.errors.length}`);
 }
 
@@ -1434,7 +1538,9 @@ for (const c of offline.circuits) {
         return e ? padL(`${e.instances}  (${(e.instances / km(id)).toFixed(1)})`, 22) : padL('—  ABSENT', 22);
       });
       const absentOn = built.filter(([, v]) => !v.props.byName[n]).map(([id]) => id);
-      if (absentOn.length && absentOn.length < built.length) missing.push({ name: n, absentOn });
+      if (absentOn.length && absentOn.length < built.length && !PROPS_EXPECTED_ABSENT[n]) {
+        missing.push({ name: n, absentOn });
+      }
       console.log('  ' + pad(n, 34) + cells.join(''));
     }
     console.log('  ' + pad('TOTAL', 34) + built.map(([id, v]) =>
@@ -1447,7 +1553,11 @@ for (const c of offline.circuits) {
       console.log('  cheaper than the first by accident:');
       for (const m of missing) console.log(`    ${pad(m.name, 34)} absent on: ${m.absentOn.join(', ')}`);
     } else {
-      console.log('\n  Every named structure placed on every layout.');
+      console.log('\n  Every named structure placed on every layout it was meant to.');
+    }
+    for (const [n, why] of Object.entries(PROPS_EXPECTED_ABSENT)) {
+      const absentOn = built.filter(([, v]) => !v.props.byName[n]).map(([id]) => id);
+      if (absentOn.length) console.log(`    ${pad(n, 34)} absent on ${absentOn.join(', ')} — ${why}`);
     }
     report.propsDiff = missing;
   }

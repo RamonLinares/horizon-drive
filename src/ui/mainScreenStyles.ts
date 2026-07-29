@@ -203,6 +203,25 @@ export const MAIN_CSS = `
   object-fit: cover;
   image-rendering: auto;
 }
+/* ── THE HERO ──────────────────────────────────────────────────────────────
+   A second canvas, WebGL this time, holding the actual car — see the long note
+   above "HeroStage" in MainScreen.ts. It sits between the painted backdrop and
+   the two light washes on purpose: the key light, the aerial haze and the
+   vignette then grade the car and the landscape TOGETHER, which is the
+   difference between one image and a sprite pasted onto a poster.
+
+   It fades in on its own first rendered frame (".is-lit"), so the screen never
+   shows a half-built car and never shows an empty box waiting for one. Under
+   "prefers-reduced-motion" the transition collapses with everything else. */
+.ms-stage {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  display: block;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.75s var(--ease);
+}
+.ms-stage.is-lit { opacity: 1; }
 .ms-key, .ms-vig { position: absolute; inset: 0; pointer-events: none; }
 /* The key light: one source, high and to the right, exactly where the sun sits
    in the game's dawn preset and where the backdrop canvas draws its disc.
@@ -443,16 +462,37 @@ export const MAIN_CSS = `
   aspect-ratio: 6 / 5;
   border-radius: calc(var(--r) * 0.6);
 }
+/* THE NAME WRAPS. IT NEVER ELLIPSISES.
+   This sheet was written against a TWO-card row and kept white-space: nowrap
+   with text-overflow: ellipsis when the row went to four. At four cards the
+   column is ~25 % too narrow for its own content and THREE OF THE FOUR NAMES
+   were cut: "GRAND PR...", "NIGHT CIR...", "AUTODRO..." — even the nine-letter
+   "Autodrome". A title screen that cannot print the product's own content names
+   is disqualifying whatever is rendered behind it.
+   Two lines, with the height reserved either way so the plan wells, blurbs and
+   stat strips of all four cards still share their baselines. */
 .ms-name {
-  font-size: var(--t-val);
+  /* One step DOWN the ramp and half the tracking, both because of the same
+     measurement: at --t-val with 0.08em tracking, "AUTODROME" — nine letters —
+     is wider than a quarter-width card's text column, so allowing it to wrap
+     broke it as "AUTODROM / E" and forbidding the wrap ellipsised it. At
+     --t-cap with 0.04em every one of the four names fits its column outright,
+     and the two-line box below is now headroom rather than the normal case. */
+  font-size: var(--t-cap);
   font-weight: 700;
-  letter-spacing: var(--track-caps);
+  letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--ink);
-  line-height: 1.08;
+  line-height: 1.14;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  /* normal, NOT break-word: a name that somehow still does not fit should
+     wrap at a space or overflow visibly, never lose a letter to the next line. */
+  overflow-wrap: normal;
+  min-height: calc(var(--t-cap) * 2.28);
 }
 /* TWO lines, clamped, with the height reserved whether or not the second is
    used — so the stat strips of the two cards share a baseline. The blurbs run
@@ -466,7 +506,12 @@ export const MAIN_CSS = `
   line-height: 1.34;
   color: var(--label);
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  /* THREE lines, not two. At the four-card width two lines hold ~90 characters
+     and the longest blurb is 100, so the clamp fired on a string that already
+     ended in a full stop and rendered "mountain sweepers...." — a period
+     followed by a machine ellipsis, four dots, on the flagship card. The blurbs
+     in circuits.ts were also trimmed to fit; this is the belt to that braces. */
+  -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -662,7 +707,15 @@ export const MAIN_CSS = `
   .ms-title { font-size: min(8.6vmin, 9vw, 54px); }
   .ms-tr { font-size: min(8.6vmin, 9vw, 54px); height: 2px; margin-top: 0.3em; }
   .ms-sub { margin-top: calc(var(--u) * 0.7); }
-  .ms-cards { align-items: start; }
+  /* NOT "align-items: start", which is what this branch used to say.
+     The two blurbs are 63 and 71 characters, so at these widths one wraps to a
+     line the other does not — and with the row shrink-wrapping each card to its
+     own content the CLUB card stood 18 px taller than GRAND PRIX at 1280x400
+     and 844x390. Two cards in a comparison UI that do not share a bottom edge
+     read as a rendering fault, and the row is the one place on this screen
+     where the eye is being asked to compare. "stretch" is the base rule; this
+     branch simply had no business overriding it. */
+  .ms-cards { align-items: stretch; }
   .ms-card {
     display: grid;
     grid-template-columns: minmax(0, 26%) minmax(0, 1fr);
@@ -689,6 +742,9 @@ export const MAIN_CSS = `
   .ms-root { transition: opacity 0.06s linear !important; }
   .ms-root.ms-out { transform: none; }
   .ms-card, .ms-card::before, .ms-start, .ms-fade { transition: none !important; }
+  /* The hero still appears — it is content, not motion — but it arrives
+     without a fade and it renders exactly one frame. See "HeroStage.render". */
+  .ms-stage { transition: none !important; }
 }
 `;
 

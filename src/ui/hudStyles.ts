@@ -180,7 +180,19 @@ export const C = {
  */
 export const GAUGE = {
   w: 19.2,
-  h: 11.9,
+  /**
+   * 11.9 -> 12.9.
+   *
+   * The pivot is at cy = 10.6 and the counterweight reaches needleTail +
+   * needleLobe = 1.96 below it, i.e. 12.56 — 0.66 root units PAST the bottom of
+   * its own backing store. So at mid-sweep, where the tail points straight down,
+   * the ball was cut off flat by the canvas edge and what the review measured
+   * was "a needle tail extending out of the dial and across the top of the KM/H
+   * numeral": a stub with a hard square end, which is exactly what a clipped
+   * counterweight looks like. One unit of room puts the whole lobe inside the
+   * canvas with 0.34 of clearance, and `assertGaugeGeometry` now checks it.
+   */
+  h: 12.9,
   cx: 9.6,
   cy: 10.6,
   r: 7.9,
@@ -319,10 +331,22 @@ export const HUD_CSS = `
   --track-num: 0.02em;
 
   /* ── palette: semantic roles only; neutrals are alphas of ONE hue ───── */
-  --ink: #ffffff;
-  --dim: rgba(255,255,255,0.80);
-  --faint: rgba(255,255,255,0.52);
-  --label: rgba(255,255,255,0.70);
+  /* SCENE-EXPOSURE DIM. 1 in daylight, ~0.6 once the world is dark; written by
+     HUD.ts from env.state.daylight. Measured on the night capture before this
+     existed: the standings panel reached 255 with 1.0 % of its pixels white-
+     clipped while the scene it sits on had a median of 7 and a p95 of 109 — the
+     HUD was 36x the median of the image and punched a hole straight through the
+     frame. A real broadcast overlay is graded with the shot.
+
+     Expressed as alpha on the existing neutrals rather than as a filter or an
+     opacity on the root: both of those make .hd a Backdrop Root, and every
+     panel in this file is a backdrop-filter blur that would then be sampling
+     the HUD's own (empty) backdrop instead of the 3D canvas behind it. */
+  --hd-ev: 1;
+  --ink: rgba(255,255,255,var(--hd-ev));
+  --dim: rgba(255,255,255,calc(0.80 * var(--hd-ev)));
+  --faint: rgba(255,255,255,calc(0.52 * var(--hd-ev)));
+  --label: rgba(255,255,255,calc(0.70 * var(--hd-ev)));
   --accent: #4ec6ff;
   --good: #5fe0a0;
   --bad: #ff4257;
@@ -357,6 +381,10 @@ export const HUD_CSS = `
   transition: opacity 0.2s ease;
 }
 .hd, .hd *, .hd *::before, .hd *::after { box-sizing: border-box; }
+/* The tachometer and the minimap paint their own ink from the C palette in JS,
+   so the token above cannot reach them. Opacity does here: neither canvas has a
+   backdrop-filter, so no Backdrop Root is at stake. */
+.hd canvas { opacity: var(--hd-ev); }
 
 /* ── HUD VISIBILITY MODES ──────────────────────────────────────────────
    full     everything

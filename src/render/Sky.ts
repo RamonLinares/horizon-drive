@@ -149,10 +149,25 @@ export const atmosphereUniforms: Record<string, THREE.IUniform> = {
    * and real Rayleigh scattering over 2 km is a 3% effect — the cool blue
    * distance in a real landscape photograph is tens of kilometres of air. At 1.0
    * the far ridge is therefore the same hue as the foreground, which is exactly
-   * the "flat monochrome wash" every vista shot came back with. 6 makes 2 km
-   * behave like ~12 km of real air.
+   * the "flat monochrome wash" every vista shot came back with.
+   *
+   * 6 -> 3.2. At 6 the blue channel's transmittance over 4 km was 0.46, so a far
+   * ridge lost more than half its own colour and got sky in-scatter back in its
+   * place: measured, the far hills came out BOTH brighter and bluer than the
+   * near grass (B/R 1.82 against 0.85), which inverts the value ordering a
+   * landscape is read by. 3.2 puts 4 km blue transmittance at 0.66 and the
+   * ridge's total contrast retention at ~0.55 rather than ~0.38, while still
+   * making 2 km behave like ~6 km of real air — enough for the near-warm /
+   * far-cool layering this term exists for.
    */
-  uRayleighGain: { value: 6 },
+  uRayleighGain: { value: 3.2 },
+  /**
+   * Radiance of the cloud deck's underside, and how much of the sky it covers.
+   * The aerial in-scatter blends toward it, because under cloud that is what
+   * the sky IS. See `aerialSky`. Zero mix = clear sky = identity.
+   */
+  uAerialDeck: { value: new THREE.Vector3(0, 0, 0) },
+  uAerialDeckMix: { value: 0 },
   /**
    * Soft shoulder applied to the sky's own radiance (never to the sun disc, which
    * is added later at full resolution). Knee = where compression starts,
@@ -860,6 +875,8 @@ uniform float uAerialStrength;
 uniform float uAerialNear;
 uniform float uRayleighShift;
 uniform float uRayleighGain;
+uniform vec3 uAerialDeck;
+uniform float uAerialDeckMix;
 // Guarded like uSunDir above, and for the same reason: a subsystem with its own
 // injected lighting GLSL could plausibly declare the shared knee too.
 #ifndef HD_UNIFORM_SKY_KNEE
@@ -905,7 +922,26 @@ vec3 aerialSky(vec3 rd) {
   int i1 = i0 + 3;
   vec3 a = mix(uSkyLUT[i0], uSkyLUT[i0 + 1], af);
   vec3 b = mix(uSkyLUT[i1], uSkyLUT[i1 + 1], af);
-  return mix(a, b, ef);
+  vec3 clearSky = mix(a, b, ef);
+  // UNDER CLOUD, THE SKY IS THE DECK - NOT THE ATMOSPHERE ABOVE IT.
+  //
+  // uSkyLUT is filled from SkyModel.radiance, which is a pure clear-sky
+  // scattering integral with no cloud term anywhere in it. The visible sky, on
+  // the other hand, is the deck: cloudsVolumetric composites over the same
+  // integral and, at rain densities, replaces essentially all of it. So on an
+  // overcast frame the fog was in-scattering the radiance of the blue sky ABOVE
+  // the cloud while the player was looking at the grey underside of it, and
+  // fogged terrain came out BRIGHTER THAN ITS OWN LIGHT SOURCE - measured on the
+  // rain frame at 2 km, terrain 217.4 against a cloud deck of 159.9, i.e. 1.97x
+  // in linear light, which is not a physically reachable image. It is also
+  // exactly the retinal cue for snow, which is why every rain frame in the
+  // review was read as a white-out. Backing the cloud value off (0.95 -> 0.8, a
+  // previous pass) could not have fixed it: the defect is in what colour the fog
+  // is, not how much of it there is.
+  //
+  // Environment supplies the deck's own radiance and how much of the sky it
+  // covers; at cover 0 this is the identity and every clear frame is unchanged.
+  return mix(clearSky, uAerialDeck, uAerialDeckMix);
 }
 
 /** Closed-form line integral of an exponential height profile. */

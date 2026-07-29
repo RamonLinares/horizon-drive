@@ -73,7 +73,7 @@
  *         −1 = left tarmac edge, 0 = centreline, +1 = right tarmac edge, then
  *         a narrow edge-lip step and the sealed shoulder beyond that.
  *         Normalising means the shader can find the tarmac edge with the
- *         constant 1.0 even though the road breathes between 3.15 m and 4.3 m
+ *         constant 1.0 even though the road breathes between 3.15 m and 5.1 m
  *         of half-width.
  *   uv.y  arc length along the centreline in METRES (0 … length). Texture
  *         repeats are therefore physically correct and independent of the
@@ -207,14 +207,35 @@ const BANK_GAIN = 12.5;
 /**
  * Hard bounds on tarmac half-width, metres. The authored `hw` field is clamped
  * to this in `RoadPath` after smoothing, so no amount of later editing of an
- * element list in `circuits.ts` — nor the addition of a new circuit — can put
- * an eight-car-wide apron back on a rural circuit. 4.3 m is an
- * 8.6 m carriageway — a wide two-lane road with a hard strip, and the widest
- * thing this world is allowed to contain. 3.15 m is a 6.3 m carriageway, which
- * is the tightest a road can be and still let two cars pass.
+ * element list in `circuits.ts` can put an arbitrary apron on a rural road.
+ * 3.15 m is a 6.3 m carriageway, which is the tightest a road can be and still
+ * let two cars pass.
+ *
+ * ── THE CEILING WENT 4.30 → 5.10, AND HERE IS THE WHOLE ARGUMENT ──────────
+ *
+ * 4.30 m — an 8.6 m carriageway — was set when this world contained exactly one
+ * circuit and that circuit was an alpine road course; the docstring called it
+ * "the widest thing this world is allowed to contain" and was right about the
+ * world it described. The registry now also contains two layouts authored as
+ * GRAND PRIX circuits, and an 8.6 m carriageway is 4.3 car-widths. Real Formula
+ * 1 tarmac is 12–15 m, i.e. 6–7.5 car-widths, and the width is not decoration:
+ * it is why two cars can be side by side into a braking zone at all.
+ *
+ * 5.10 m is a 10.2 m carriageway, or 5.1 car-widths. That is deliberately short
+ * of the real thing rather than at it, because everything else in this world —
+ * the lanes, the hedges, the villages, the viaduct — is scaled to a rural road,
+ * and a 15 m ribbon through it would read as a runway with a hamlet beside it.
+ *
+ * THE TWO INCUMBENT LAYOUTS CANNOT MOVE, and that is provable rather than
+ * hoped for. `RoadPath` computes `clamp(blur(hw), MIN, MAX)`; the Grand Prix's
+ * largest authored `hw` is 4.25 and the Club's is 4.25, a box blur of values
+ * ≤ 4.25 is ≤ 4.25, and a clamp whose ceiling rises above a value it never
+ * reached cannot change it. So raising MAX is a no-op on every metre of both
+ * older circuits, by construction — and probe71 prints each layout's built
+ * `hw` range every run, so the claim stays checkable.
  */
 const MIN_HALF_WIDTH = 3.15;
-const MAX_HALF_WIDTH = 4.30;
+const MAX_HALF_WIDTH = 5.10;
 
 /**
  * Sealed shoulder width beyond the tarmac edge, metres.

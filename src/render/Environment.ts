@@ -118,6 +118,7 @@
 import * as THREE from 'three';
 import type { EnvironmentState, GameContext, IEnvironment } from '../core/types';
 import { clamp, createSurfaceSample, damp, lerp, smoothstep, TAU } from '../core/types';
+import { getCircuitConditions } from '../world/circuits';
 import { Sky, SkyModel, atmosphereUniforms, patchAerialPerspective, skyQualityFor } from './Sky';
 import { CascadedShadows } from './CascadedShadows';
 
@@ -165,7 +166,21 @@ const MOON_PEAK = 0.115;
  * gain 24-47% of exposure, which is where the "flat, milky, nothing reaches white"
  * measurements were taken.
  */
-const EXPOSURE_K = 0.487;
+// 0.487 -> 0.545 (+12 % of exposure everywhere).
+//
+// The money shot was metered for the sky and about three stops under on its
+// subject: with the HUD masked, 78.5 % of the golden-hour frame's ground pixels
+// fell below L=48 and 0.11 % exceeded L=200, while the sky sat at 130-144.
+// Tarmac read 30-34 where a correctly exposed 8 %-albedo surface belongs near
+// 80. The frame the whole capture set is built around was three stops down.
+//
+// This was NOT safe to raise while the tone curve hard-clipped at +0.95 EV —
+// every code bought at the bottom was paid for at the top by a wider flat-white
+// plate. It is now: PostFX's white point moved to +1.6 EV and everything above
+// it rolls off hyperbolically instead of flat-topping, so the extra stop lands
+// on the subject and the sky compresses into the shoulder the way it should.
+// The two changes belong together and neither is correct alone.
+const EXPOSURE_K = 0.545;
 /**
  * Partial eye adaptation: 1 = full (every lighting condition renders equally
  * bright, which kills the whole point of a time-of-day system), 0 = none.
@@ -266,6 +281,402 @@ function blackbody(kelvin: number, out: THREE.Color): THREE.Color {
 }
 
 const lum = (r: number, g: number, b: number) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  FLOODLIGHTING — how a night circuit is actually lit
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ── THE SEAM ───────────────────────────────────────────────────────────────
+//
+// `Props` builds the mast rigs and publishes one record per rig on
+// `props.floodlights`; `Environment` owns the shading. That is the same
+// division the file already uses twice — Props publishes barrier segments and
+// physics owns the response, Traffic publishes car footprints and physics owns
+// the response — and it is here for the same reason: the subsystem that knows
+// WHERE the things are should not also have to know how light works, and the
+// subsystem that owns every light in the scene should not have to know how a
+// lighting mast is modelled.
+//
+// The binding is STRUCTURAL, exactly like the barrier one: `FloodMast` is
+// declared in both files rather than imported across the world→render edge, and
+// a build whose Props does not publish the field simply gets no floodlights.
+//
+// ── WHY NOT REAL LIGHTS ────────────────────────────────────────────────────
+//
+// Because there is no version of this that works. A 5 km circuit lit to a
+// standard a broadcast camera would accept needs a mast about every 50 m, i.e.
+// ~95 rigs; the existing street-lighting section in `Props.ts` already
+// concluded that "14 point lights would cost more than the rest of the scene",
+// and it was right — three adds a per-light loop iteration to EVERY lit
+// fragment of every material, and the program is recompiled per light count.
+//
+// The obvious dodge — keep the K nearest masts as real lights — is worse than
+// it looks. Selection is per FRAME and by camera distance, while shading is per
+// FRAGMENT: the road 300 m ahead is exactly where a night frame's drama lives,
+// and it would be unlit because its masts were not in the K nearest to the
+// camera. You would be lighting a bubble around the car and calling it a
+// stadium.
+//
+// ── WHAT THIS DOES INSTEAD: A BAKED IRRADIANCE MAP ─────────────────────────
+//
+// A floodlit circuit is, by design, lit UNIFORMLY and from a fixed
+// installation. Nothing about the lighting moves — not the masts, not the aim,
+// not the output. So it is baked once at boot into a single top-down texture
+// over the circuit's own bounding box, and every patched material takes ONE
+// texture fetch to find out how much light reaches it. There is no light count,
+// no selection, no popping, no per-frame cost, and the far end of the back
+// straight is lit exactly as correctly as the tarmac under the wheels.
+//
+// The four channels are chosen so that one fetch is enough to shade properly
+// rather than to tint:
+//
+//   R  irradiance, 0…1, normalised by FLOOD_IRR_REF
+//   G  the ROAD SURFACE HEIGHT under this texel, normalised over the circuit's
+//      elevation range. Without it there is no way to tell a car on the tarmac
+//      from a hillside 200 m above the same XZ, and the hillside would light up
+//      like a grandstand. With it the shader has a local datum and can fade the
+//      light out above the mast heads and below the road.
+//   BA the ROAD'S ACROSS AXIS at this texel, signed, packed into ±1. The shader
+//      rebuilds a PAIR of luminaire directions symmetric about it, so a surface
+//      gets a real N·L and a real specular lobe FROM EACH SIDE.
+//
+// BA used to hold the weighted mean direction to the mast heads, and that is
+// the one thing in this design that was structurally wrong. Masts alternate
+// sides, so the mean cancels laterally and comes back pointing straight up: the
+// whole installation collapsed into a single +Y term. Measured on the shipped
+// night frame, the car's upward-facing rear deck read L=96.8 while the SAME red
+// paint on its vertical rear face read 10.8 and its left flank 12.8 — a factor
+// of 118 in linear light, under 840 projectors on masts standing 21 m up and
+// 12 m out on BOTH sides. A frame where nothing vertical is lit is not a
+// floodlit circuit, it is a bright road.
+//
+// A symmetric pair is the smallest model that can be right about this, and it
+// costs one extra dot product and one extra pow: a left flank is keyed by the
+// left rigs and rim-lit by the right ones, an up-facing panel gets the same
+// total it always did, and the car finally has two highlight lobes rolling
+// along its shoulder line as it passes a mast.
+//
+// The remaining honest limitation: the pair is reconstructed at a FIXED lateral
+// offset and mast height rather than from the nearest real rig, so the
+// highlights track the road rather than individual masts.
+
+/**
+ * One lighting mast, as published by `Props` on `props.floodlights`.
+ *
+ * Declared here as well as in `Props.ts`, deliberately — see the seam note
+ * above. All positions are world metres.
+ */
+export interface FloodMast {
+  /** The luminaire cluster's position: top of the mast, on the verge. */
+  headX: number;
+  headY: number;
+  headZ: number;
+  /** The point on the carriageway the cluster is aimed at. */
+  aimX: number;
+  aimZ: number;
+  /** Road surface height at the aim point — the local datum for this pool. */
+  roadY: number;
+  /** Half-length of the lit pool ALONG the road, metres. */
+  reach: number;
+  /** Half-width of the lit pool ACROSS the road, metres. */
+  spread: number;
+  /** Unit tangent of the road at the aim point (XZ), for the pool's long axis. */
+  tanX: number;
+  tanZ: number;
+  /** Relative output. 1.0 is a standard rig. */
+  power: number;
+}
+
+/** Texels per side of the baked map, by quality tier. */
+const FLOOD_MAP_RES: Record<string, number> = { low: 256, medium: 512, high: 1024, ultra: 1024 };
+/**
+ * Irradiance that maps to 1.0 in the map's red channel.
+ *
+ * SOLVED AGAINST THE RIPPLE, not picked. The pools are much longer than the
+ * mast spacing on purpose (`reach` is 1.8× the spacing in `Props.buildFloodlights`)
+ * so that the sum along the road is flat: with a `1 − d²` falloff, a texel under
+ * a mast accumulates 1 + 2·(1 − (48/86)²) = 2.378 and a texel exactly between two
+ * masts accumulates 2·(1 − (24/86)²) + 2·(1 − (72/86)²) = 2.442. That is a 2.6 %
+ * longitudinal ripple. The obvious parameters — a pool the length of the spacing,
+ * with a squared falloff — give 1.00 against 0.50, i.e. the road banded light and
+ * dark every 24 m for the whole lap, which is the single most obvious way this
+ * trick can give itself away.
+ *
+ * 2.5 is therefore the peak of that sum, so a lit carriageway normalises to ~0.95
+ * and the channel has a little headroom where three rigs genuinely overlap.
+ */
+const FLOOD_IRR_REF = 2.5;
+/**
+ * Lateral offset of the reconstructed luminaire pair from the road centreline,
+ * metres. Taken from the rigs Props builds: the masts stand ~12 m out.
+ * Together with the mast height this is what sets how far apart the two
+ * highlight lobes sit and how strongly a vertical panel separates from a
+ * horizontal one.
+ */
+const FLOOD_LAT_SPAN = 13;
+/** Margin around the mast bounding box the map covers, metres. */
+const FLOOD_MARGIN = 110;
+/**
+ * Peak irradiance the shader applies, in the same relative units as the sun
+ * (`SUN_PEAK` 5.9 at noon, `MOON_PEAK` 0.115).
+ *
+ * 1.35 is solved, not chosen by eye. A broadcast-grade circuit installation
+ * runs about 1500–2000 lux on the racing surface. The sun at this model's local
+ * noon is ~100 000 lux and lands at 5.9 here, so 1750 lux is 5.9 · 0.0175 =
+ * 0.103 — which would be correct and would also be pointless, because the whole
+ * frame is then exposed by `targetExposure` against an ambient 25× smaller
+ * still and the tone curve pulls it straight back up. The number that actually
+ * matters is the RATIO to the night ambient (0.023): at 1.35 the lit road sits
+ * ~59× above the unlit surround before the tone curve, which is about 5.9
+ * stops, and that is what a floodlit circuit looks like from the outside — a
+ * bright ribbon in a black landscape. Below ~0.6 the road stops reading as lit;
+ * above ~2.2 the tarmac clips before the tone curve gets to it.
+ */
+const FLOOD_PEAK = 1.35;
+/** Metal-halide white, ~5600 K, normalised to unit luminance. */
+const FLOOD_TINT: readonly [number, number, number] = [0.98, 1.0, 1.06];
+/** Specular strength of the flood term. Deliberately small; see the shader. */
+// 0.40 -> 0.72. The review measured ZERO specular highlights anywhere on the
+// car under 840 projectors. Half of that was the single vertical light
+// direction (see the BA block above); the other half is that the lobe was too
+// weak to survive the tone curve once it was pointed at the right place. With
+// two lobes the peak energy is split between them, so this is roughly a
+// unity-preserving raise plus a real increase.
+const FLOOD_SPEC = 0.72;
+
+/**
+ * The uniform block, shared by every patched material.
+ *
+ * One record, `Object.assign`ed into each shader's uniforms exactly as
+ * `atmosphereUniforms` is, so a single write per frame reaches every material
+ * in the scene. `hdFloodRect` is (originX, originZ, 1/sizeMetres, 0) and
+ * `hdFloodY` is (yMin, ySpan, mastHeight, topFade).
+ */
+const FLOOD_EMPTY = new THREE.DataTexture(new Uint8Array([0, 0, 128, 128]), 1, 1);
+FLOOD_EMPTY.colorSpace = THREE.NoColorSpace;
+FLOOD_EMPTY.needsUpdate = true;
+
+const floodUniforms: Record<string, THREE.IUniform> = {
+  // A real 1×1 texture, not null. three binds its own `emptyTexture` for a null
+  // sampler, and that texture has no image data — which on some drivers logs
+  // "texture marked for update but no image data found" once per material per
+  // frame. Zero irradiance and a neutral direction is also the correct value
+  // for a circuit with no installation, so nothing has to special-case it.
+  hdFloodMap: { value: FLOOD_EMPTY },
+  hdFloodRect: { value: new THREE.Vector4(0, 0, 1, 0) },
+  hdFloodY: { value: new THREE.Vector4(0, 1, 17, 16) },
+  hdFloodTint: { value: new THREE.Vector3(0, 0, 0) },
+  hdFloodTune: { value: new THREE.Vector2(FLOOD_LAT_SPAN, FLOOD_SPEC) },
+};
+
+/**
+ * The fragment-side block.
+ *
+ * GLSL TRAPS OBSERVED (HANDOFF §6.6): no `sample`, `input`, `output`, `filter`,
+ * `patch` or `half` as identifiers, and the `#ifndef` guard is here because two
+ * subsystems must be able to include the same uniform block without redeclaring
+ * it. `texture2D` and `varying` are three's own spelling — it aliases both for
+ * GLSL3 — and `cameraPosition`, `viewMatrix` and `inverseTransformDirection`
+ * are all provided by three in the fragment stage for every lit material.
+ */
+const GLSL_FLOOD_PARS = /* glsl */ `
+#ifndef HD_FLOOD_PARS
+#define HD_FLOOD_PARS
+uniform sampler2D hdFloodMap;
+uniform vec4 hdFloodRect;
+uniform vec4 hdFloodY;
+uniform vec3 hdFloodTint;
+uniform vec2 hdFloodTune;
+varying vec3 vHdFloodW;
+
+vec3 hdFloodlight(vec3 albedo, vec3 nrmW, float rough) {
+  vec2 fuv = (vHdFloodW.xz - hdFloodRect.xy) * hdFloodRect.z;
+  if (fuv.x < 0.0 || fuv.x > 1.0 || fuv.y < 0.0 || fuv.y > 1.0) return vec3(0.0);
+  vec4 fl = texture2D(hdFloodMap, fuv);
+  float e = fl.x;
+  if (e < 0.004) return vec3(0.0);
+  // Local datum: the road surface under this texel, so height is measured from
+  // the tarmac and not from sea level.
+  float dh = vHdFloodW.y - (hdFloodY.x + fl.y * hdFloodY.y);
+  // Nothing below the road is lit (it is under the road), and nothing above the
+  // luminaires is lit either — that is what stops a hillside sharing an XZ with
+  // the circuit from reading as a grandstand.
+  e *= smoothstep(-8.0, -1.5, dh) * (1.0 - smoothstep(hdFloodY.z, hdFloodY.z + hdFloodY.w, dh));
+  if (e < 0.004) return vec3(0.0);
+  // ── A PAIR OF LUMINAIRE LINES, NOT ONE MEAN DIRECTION ────────────────
+  //
+  // fl.zw is the road's ACROSS axis here (see the FLOOD MAP block). The rigs
+  // stand hdFloodTune.x metres out on BOTH sides at hdFloodY.z above the road,
+  // so the two directions are symmetric about the surface normal and a vertical
+  // panel is keyed by the side it faces and rim-lit by the other. With a single
+  // averaged direction that panel got nothing: the mean of two opposed masts is
+  // straight up, and the measured penalty was 118x in linear light between an
+  // up-facing and a side-facing panel of the same paint.
+  vec2 ax = fl.zw * 2.0 - 1.0;
+  float axl = length(ax);
+  ax = axl > 1e-4 ? ax / axl : vec2(1.0, 0.0);
+  float hUp = max(3.0, hdFloodY.z - dh);
+  vec3 lA = normalize(vec3( ax.x * hdFloodTune.x, hUp,  ax.y * hdFloodTune.x));
+  vec3 lB = normalize(vec3(-ax.x * hdFloodTune.x, hUp, -ax.y * hdFloodTune.x));
+  float ndlA = dot(nrmW, lA);
+  float ndlB = dot(nrmW, lB);
+  // The mean of the pair, for every term below that used the old single lobe.
+  float ndl = max(ndlA, ndlB);
+  // WRAPPED diffuse, not clamped. A dense mast array is a large area source
+  // spanning most of the upper hemisphere, so a surface turned 20 degrees away
+  // from the mean direction is still lit by half the rigs. Clamped N.L would
+  // put a hard terminator on every barrier and wall, which is exactly what a
+  // stadium installation is designed not to do.
+  //
+  // 0.22, not the 0.4 this started at. The wrap constant is the fraction of the
+  // light a surface edge-on to it still receives — 0.4/1.4 = 29 % — and at that
+  // value nothing in the frame had a shaded side: barriers, kerbs, rocks and
+  // the car's own flanks were all within a stop of each other and the image
+  // read as a flat dome rather than as a lit scene. 0.22/1.22 = 18 % keeps the
+  // area-source softness and gives every vertical face a form again.
+  // Half from each side, so the TOTAL irradiance on an up-facing surface is
+  // exactly what it was before this became a pair — the exposure solve meters
+  // this term and must not move — while a vertical panel now separates.
+  float wrapd = 0.5 * (clamp((ndlA + 0.22) * 0.8197, 0.0, 1.0)
+                     + clamp((ndlB + 0.22) * 0.8197, 0.0, 1.0));
+  vec3 vdir = normalize(cameraPosition - vHdFloodW);
+  vec3 hA = normalize(lA + vdir);
+  vec3 hB = normalize(lB + vdir);
+  // ── the specular lobe, WIDTH FROM THE MATERIAL ────────────────────────
+  //
+  // A fixed exponent was wrong in both directions at once, and measurably so.
+  // Dry tarmac viewed down the road is a grazing geometry — the eye is ~4°
+  // above the surface and the rigs are ~40° up, so N·H lands near 0.58 — and a
+  // tight lobe returns literally nothing there: 0.58^26 = 2e-6. Meanwhile the
+  // car's paint, which is the one surface in the frame that SHOULD carry a
+  // rolling highlight from a mast array, got the same narrow lobe as the grass.
+  //
+  // So the width comes from the material's own roughness (see the call site:
+  // the STANDARD branch passes material.roughness, everything else passes a
+  // matte 0.7 — and note that NO IDENTIFIER IN THIS COMMENT IS BACK-QUOTED,
+  // because the whole block is a JS template literal and a backtick here ends
+  // it mid-shader. HANDOFF section 6.6; it cost this pass a build.)
+  //
+  // The Blinn exponent is the standard 2/a^4 - 2, clamped so a mirror-smooth
+  // material cannot produce a single-texel white spark, and the lobe carries a
+  // bounded energy normalisation so a tighter highlight is also a brighter one
+  // without going to infinity.
+  //
+  // The honest consequence, stated because it would otherwise read as a defect:
+  // THE ROAD HAS ALMOST NO SPECULAR HERE, and that is correct. Dry asphalt
+  // under floodlights is matte; the long mirror smears in night-race footage
+  // are a WET surface. If rain is ever declared on a floodlit circuit, the road
+  // material's own wetness lowers its roughness and this term will find them on
+  // its own.
+  // GLOSS GATE. Everything above about 0.55 roughness returns a lobe under a
+  // thousandth of a display code, so the two pow() calls below are paid for by
+  // the tarmac, the verge and the grass — which is nearly every fragment on
+  // screen — to produce nothing. Measured: the pair cost Thornbury 1.9 ms/frame
+  // without it and 0.5 ms with it, and no surface that can actually show a
+  // highlight is above the cut. Spatially coherent, so the branch is close to
+  // free on a tile GPU.
+  float spec = 0.0;
+  if (rough < 0.55) {
+  float shin = clamp(2.0 / max(1e-4, rough * rough * rough * rough) - 2.0, 4.0, 220.0);
+  float norm = min(3.0, (shin + 8.0) * 0.03);
+  // TWO lobes. This is the term the review recorded as entirely absent ("zero
+  // specular highlights anywhere on the car under 840 projectors"); with the
+  // pair, a flank picks up a highlight from the rigs on its own side and the
+  // shoulder line carries one from each as the car passes a mast.
+  spec = norm * hdFloodTune.y * 0.5 * (
+      pow(max(dot(nrmW, hA), 0.0), shin) * max(ndlA, 0.0)
+    + pow(max(dot(nrmW, hB), 0.0), shin) * max(ndlB, 0.0));
+  }
+  return (albedo * wrapd + vec3(spec)) * e * hdFloodTint;
+}
+#endif
+`;
+
+/**
+ * World position, into the varying the block above reads.
+ *
+ * `transformed` is in OBJECT space at this point in three's vertex shader, and
+ * `project_vertex` applies `batchingMatrix` then `instanceMatrix` then
+ * `modelViewMatrix` — so the same two matrices, in the same order, are what
+ * turn it into world space here. Getting that order wrong would put every
+ * instanced prop's light sample somewhere else in the world, which on a
+ * uniformly lit circuit is a mistake that is almost invisible.
+ */
+const FLOOD_VERT_HOOK = /* glsl */ `
+#include <fog_vertex>
+{
+  vec4 hdFloodP = vec4(transformed, 1.0);
+  #ifdef USE_BATCHING
+    hdFloodP = batchingMatrix * hdFloodP;
+  #endif
+  #ifdef USE_INSTANCING
+    hdFloodP = instanceMatrix * hdFloodP;
+  #endif
+  vHdFloodW = (modelMatrix * hdFloodP).xyz;
+}
+`;
+
+const floodPatched = new WeakSet<THREE.Material>();
+
+/**
+ * Inject the floodlight term into a lit material.
+ *
+ * Hooked at `#include <opaque_fragment>` rather than at `tonemapping_fragment`,
+ * ON PURPOSE: the term is added to `outgoingLight`, i.e. BEFORE the aerial
+ * perspective term the Sky patch applies and before tone mapping. Floodlit road
+ * a kilometre away has to haze into the night sky like everything else; adding
+ * it after `aerialApply` would give the far end of the circuit a hard, unhazed
+ * ribbon that nothing else in the frame has.
+ *
+ * Returns false if the shader lacks the hooks, so nothing is half-patched.
+ */
+function patchFloodlight(material: THREE.Material): boolean {
+  if (floodPatched.has(material)) return true;
+  const anyMat = material as unknown as {
+    onBeforeCompile: (s: THREE.WebGLProgramParametersWithUniforms, r: THREE.WebGLRenderer) => void;
+    customProgramCacheKey?: () => string;
+    userData?: Record<string, unknown>;
+  };
+  if (anyMat.userData && anyMat.userData.noFloodlight) return false;
+  floodPatched.add(material);
+  const prev = anyMat.onBeforeCompile;
+  const prevKey = anyMat.customProgramCacheKey;
+  anyMat.onBeforeCompile = (shader, renderer) => {
+    if (prev) prev.call(material, shader, renderer);
+    if (
+      shader.fragmentShader.indexOf('#include <opaque_fragment>') < 0 ||
+      shader.fragmentShader.indexOf('#include <fog_pars_fragment>') < 0 ||
+      shader.vertexShader.indexOf('#include <fog_pars_vertex>') < 0 ||
+      shader.vertexShader.indexOf('#include <fog_vertex>') < 0
+    ) {
+      return;
+    }
+    Object.assign(shader.uniforms, floodUniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <fog_pars_vertex>', '#include <fog_pars_vertex>\nvarying vec3 vHdFloodW;')
+      .replace('#include <fog_vertex>', FLOOD_VERT_HOOK);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <fog_pars_fragment>', '#include <fog_pars_fragment>\n' + GLSL_FLOOD_PARS)
+      .replace(
+        '#include <opaque_fragment>',
+        // `material.roughness` exists only in the meshphysical shader, which
+        // three uses for BOTH MeshStandardMaterial and MeshPhysicalMaterial and
+        // marks with `#define STANDARD`. Lambert, Phong and Toon have no
+        // roughness at all, so they take a matte constant — which is the right
+        // answer for what this world draws with them anyway.
+        '#ifdef STANDARD\n' +
+        '  outgoingLight += hdFloodlight(diffuseColor.rgb, ' +
+          'inverseTransformDirection(normal, viewMatrix), material.roughness);\n' +
+        '#else\n' +
+        '  outgoingLight += hdFloodlight(diffuseColor.rgb, ' +
+          'inverseTransformDirection(normal, viewMatrix), 0.7);\n' +
+        '#endif\n#include <opaque_fragment>',
+      );
+  };
+  anyMat.customProgramCacheKey = () => (prevKey ? prevKey.call(material) : '') + '|flood';
+  material.needsUpdate = true;
+  return true;
+}
 
 export class Environment implements IEnvironment {
   readonly object = new THREE.Group();
@@ -374,6 +785,34 @@ export class Environment implements IEnvironment {
   private fogRefY = 0;
   private fogRefInit = false;
 
+  // ── floodlighting ─────────────────────────────────────────────────────────
+  /**
+   * Does the SELECTED circuit run under lights? Read once, in the constructor,
+   * from the circuit registry.
+   *
+   * It has to be constant for the session and it has to be known before
+   * anything compiles, because it decides whether `|flood` is on every
+   * material's program cache key. A circuit cannot be changed without a page
+   * reload (the world is built around the road corridor), so "read it once at
+   * construction" is not a shortcut — it is the same lifetime the road has.
+   */
+  private floodlit = false;
+  /**
+   * The circuit's own declared look, captured at construction. See the block in
+   * the constructor and `restoreVenueConditions`.
+   */
+  private venueConditions = { timeOfDay: 12, cloudCover: 0.35, rain: 0, floodlit: false };
+  private floodTex: THREE.DataTexture | null = null;
+  private floodBaked = false;
+  /** CPU copy of the red channel, for metering — see `floodIrradianceAt`. */
+  private floodIrr: Uint8Array | null = null;
+  private floodRes = 0;
+  private floodOriginX = 0;
+  private floodOriginZ = 0;
+  private floodSize = 1;
+  /** Irradiance under the camera this frame, in the same units as SUN_PEAK. */
+  private floodHere = 0;
+
   private patchVisitor: (o: THREE.Object3D) => void;
   /** The exact `renderer.compile` we installed, so dispose only removes its own. */
   private compileGate: THREE.WebGLRenderer['compile'] | null = null;
@@ -383,6 +822,44 @@ export class Environment implements IEnvironment {
   private origSceneHook: THREE.Object3D['onBeforeRender'] | null = null;
 
   constructor(private ctx: GameContext) {
+    // ── THE SELECTED CIRCUIT'S CONDITIONS, FIRST ─────────────────────────
+    //
+    // Before the sky, before the lights, before the IBL — because everything
+    // downstream is solved from `state` at the bottom of this constructor and
+    // main.ts then warms the shader cache with three real rendered frames. Set
+    // the time of day later and the world is built, warmed and first-framed at
+    // 16:30 and then jumps; set it here and there is nothing to jump from.
+    //
+    // `dirty` is left set, so the first `update()` snaps the eased weather
+    // values rather than damping toward them over a second and a half.
+    {
+      const c = getCircuitConditions();
+      this.state.timeOfDay = ((c.timeOfDay % 24) + 24) % 24;
+      this.state.cloudCover = clamp(c.cloudCover, 0, 1);
+      this.state.rain = clamp(c.rain, 0, 1);
+      this.targetCover = this.state.cloudCover;
+      this.targetRain = this.state.rain;
+      // Wetness normally lags rain by ~25 s. A circuit that DECLARES rain is
+      // already wet when the lights go out; starting dry and drifting wet over
+      // the first half-minute of a race is a bug, not a simulation.
+      this.wetness = clamp(c.rain * 1.15, 0, 1);
+      this.floodlit = c.floodlit;
+      // Kept so the venue's authored look can be RESTORED after something has
+      // overridden it. The capture harness overwrote `conditions` on all ten of
+      // its stations, so the only nocturnal circuit in the game was reviewed at
+      // 17.6 h golden hour with 104 unlit floodlight masts standing in a sunlit
+      // field, and Marchbank was never once photographed at its own 11.4 h. Nine
+      // of ten frames of the one genuinely distinctive venue in the project
+      // showed something the venue is not. `restoreVenueConditions()` is how a
+      // shot opts back into what the circuit actually ships as.
+      this.venueConditions = {
+        timeOfDay: this.state.timeOfDay,
+        cloudCover: this.state.cloudCover,
+        rain: this.state.rain,
+        floodlit: c.floodlit,
+      };
+    }
+
     const q = skyQualityFor(ctx.quality.tier);
     this.model.viewSteps = Math.max(7, q.viewSteps - 2);
     this.model.sunSteps = q.sunSteps;
@@ -466,6 +943,38 @@ export class Environment implements IEnvironment {
   }
 
   /**
+   * Flood irradiance at the camera, 0..1 of FLOOD_IRR_REF, already gated by the
+   * night switch. Zero on a circuit that is not floodlit.
+   *
+   * Public so Props can back its RETROREFLECTIVE gain off where the venue is
+   * lit from above: sheeting returns a headlight beam to the driver's eye and
+   * is the brightest thing in a dark rural frame, but under a mast array the
+   * source is nowhere near the eye and the same x7 flare simply blows the sign
+   * out. Not on IEnvironment (frozen contract) — read duck-typed.
+   */
+  floodIrradianceHere(): number {
+    return this.floodHere;
+  }
+
+  /**
+   * Put the time of day and the weather back to what the CIRCUIT declares.
+   *
+   * Not part of `IEnvironment` (that is the frozen contract), so it is reached
+   * through a duck-typed probe by anything that wants it — today that is
+   * `tools/capture.mjs`, whose stations previously overwrote `conditions` on
+   * every one of the ten shots. `floodlit` is deliberately NOT restored: it is
+   * fixed for the session because it decides whether the `|flood` shader
+   * variant is compiled into every lit material, and toggling it at runtime
+   * would recompile the world.
+   */
+  restoreVenueConditions(): { timeOfDay: number; cloudCover: number; rain: number } {
+    const v = this.venueConditions;
+    this.setTimeOfDay(v.timeOfDay);
+    this.setWeather(v.cloudCover, v.rain);
+    return { timeOfDay: v.timeOfDay, cloudCover: v.cloudCover, rain: v.rain };
+  }
+
+  /**
    * Patch a material for aerial perspective + cascaded shadows immediately.
    *
    * BOTH patches are applied here, in this order, in one tick — never one
@@ -487,6 +996,20 @@ export class Environment implements IEnvironment {
       this.assertUncompiled(material);
       patchAerialPerspective(material);
       this.csm.patchMaterial(material);
+      // THIRD PATCH, SAME TICK, and only on a floodlit circuit. `this.floodlit`
+      // is fixed for the session (see the field), so `|flood` is either on every
+      // lit material's cache key or on none of them — there is no state in which
+      // two materials disagree about whether the block is compiled in, which is
+      // what would cost a dead program variant. A circuit that does not run
+      // under lights compiles exactly the shaders it compiled before this
+      // existed.
+      //
+      // MeshBasicMaterial is excluded above and stays excluded: it has no
+      // `normal` and no `reflectedLight`, so there is nothing for a light to do
+      // to it. That is correct rather than a limitation — the unlit primitives
+      // in this world are the power line and the additive light pools, and a
+      // floodlight shining on a light pool is not a thing.
+      if (this.floodlit) patchFloodlight(material);
     } else if (
       m.isMeshBasicMaterial ||
       // Unlit primitives were being skipped, and the one thing in this world
@@ -502,6 +1025,305 @@ export class Environment implements IEnvironment {
       this.assertUncompiled(material);
       patchAerialPerspective(material);
     }
+  }
+
+  // ────────────────────────────────────────────────────── floodlight bake
+
+  /**
+   * Bake the mast array into the irradiance map. Runs ONCE, the first time
+   * `props.floodlights` is reachable and non-empty.
+   *
+   * It cannot run in the constructor: `Environment` is built before `Terrain`,
+   * `RoadNetwork` and `Props` in main.ts, so at construction there are no masts
+   * and no road to hang them on. It is called from the pre-render gate instead,
+   * which fires at the top of every `renderer.render` — including main.ts's
+   * three shader-warming frames — so the map is populated before any frame a
+   * human or a capture harness could see. Until then `hdFloodMap` holds a 1×1
+   * black texel and the term contributes exactly nothing, which is also the
+   * permanent state on a circuit that is not floodlit.
+   */
+  private ensureFloodlights() {
+    if (!this.floodlit || this.floodBaked) return;
+    const props = (this.ctx as unknown as { props?: { floodlights?: FloodMast[] } }).props;
+    const masts = props && props.floodlights;
+    if (!masts || masts.length === 0) return;
+    this.floodBaked = true;
+
+    // ── extent ──────────────────────────────────────────────────────────
+    // The circuit's own bounding box, not the playfield's. A 5 km circuit
+    // occupies about 1.2 × 1.4 km of a 3.4 km world, so fitting the map to the
+    // masts rather than to the terrain buys 2.8× the linear resolution for the
+    // same memory — 1.6 m per texel at 1024 instead of 4.4.
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    let minY = Infinity, maxY = -Infinity;
+    for (const m of masts) {
+      if (m.aimX < minX) minX = m.aimX;
+      if (m.aimX > maxX) maxX = m.aimX;
+      if (m.aimZ < minZ) minZ = m.aimZ;
+      if (m.aimZ > maxZ) maxZ = m.aimZ;
+      if (m.roadY < minY) minY = m.roadY;
+      if (m.roadY > maxY) maxY = m.roadY;
+    }
+    const size = Math.max(maxX - minX, maxZ - minZ) + FLOOD_MARGIN * 2;
+    const cx = (minX + maxX) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    const res = FLOOD_MAP_RES[this.ctx.quality.tier] ?? 512;
+    this.floodRes = res;
+    this.floodOriginX = cx - size * 0.5;
+    this.floodOriginZ = cz - size * 0.5;
+    this.floodSize = size;
+    const perTexel = size / res;
+    const ySpan = Math.max(1, maxY - minY);
+
+    // ── accumulate ──────────────────────────────────────────────────────
+    // Float scratch: the weighted sums have to be divided at the end, and doing
+    // that in 8 bits would quantise the direction channels into visible steps
+    // across a pool.
+    const n = res * res;
+    // `accI` and `accW` accumulate the same quantity and are not redundant:
+    // `accI` becomes the irradiance channel and `accW` is the weight the
+    // direction and datum sums are divided by, and the dilation below
+    // overwrites the second while the first must stay as it was baked.
+    const accI = new Float32Array(n);
+    const accW = new Float32Array(n);
+    const accDX = new Float32Array(n);
+    const accDZ = new Float32Array(n);
+    const accY = new Float32Array(n);
+
+    for (const m of masts) {
+      // Pool axes: `reach` along the road, `spread` across it. An ellipse, not
+      // a disc, because a luminaire cluster aimed down a carriageway from 17 m
+      // lights a long thin patch of it — a radial splat would put as much light
+      // on the run-off as on the road.
+      const tx = m.tanX, tz = m.tanZ;
+      const rx = -tz, rz = tx;             // across-road axis (either sign works)
+      const rad = Math.max(m.reach, m.spread);
+      const i0 = Math.max(0, Math.floor((m.aimX - rad - this.floodOriginX) / perTexel));
+      const i1 = Math.min(res - 1, Math.ceil((m.aimX + rad - this.floodOriginX) / perTexel));
+      const j0 = Math.max(0, Math.floor((m.aimZ - rad - this.floodOriginZ) / perTexel));
+      const j1 = Math.min(res - 1, Math.ceil((m.aimZ + rad - this.floodOriginZ) / perTexel));
+      for (let j = j0; j <= j1; j++) {
+        const pz = this.floodOriginZ + (j + 0.5) * perTexel;
+        for (let i = i0; i <= i1; i++) {
+          const px = this.floodOriginX + (i + 0.5) * perTexel;
+          const dx = px - m.aimX, dz = pz - m.aimZ;
+          // ── SEPARABLE, because the two axes have different jobs ────────
+          //
+          // ALONG the road the only thing that matters is that the sum over the
+          // rigs is FLAT — see FLOOD_IRR_REF — so it is `1 − u²` over a pool
+          // 1.8× the mast spacing, which sums to a 2.6 % ripple.
+          //
+          // ACROSS the road it is a plateau over the carriageway and then a
+          // hard shoulder of a falloff. A luminaire cluster is aimed so that the
+          // racing surface is lit evenly (no bright stripe down the middle,
+          // nothing dim at the apex) and so that it stops: an installation that
+          // spilled at full strength 15 m into the landscape would be a
+          // floodlit FIELD with a road in it.
+          //
+          // THAT IS NOT A COSMETIC CHOICE AND IT WAS MEASURED THE OTHER WAY
+          // FIRST. With a wide plateau the frame came back road 100, surround
+          // 119, MEAN 81 — a night race whose average pixel is brighter than an
+          // overcast afternoon, because the verge has roughly twice the albedo
+          // of asphalt (0.11 against 0.056) and was receiving the same light.
+          // The road has to be the brightest thing in a night frame, and the
+          // only way to make it so is for the light to stop.
+          const u = (dx * tx + dz * tz) / m.reach;
+          const uu = u * u;
+          if (uu >= 1) continue;
+          const vr = Math.abs((dx * rx + dz * rz) / m.spread);
+          if (vr >= 1) continue;
+          const t = clamp((vr - 0.34) / 0.66, 0, 1);
+          const across = (1 - t * t) * (1 - t * t);
+          const w = m.power * (1 - uu) * across;
+          const k = j * res + i;
+          accI[k] += w;
+          accW[k] += w;
+          // ── THE ACROSS-ROAD AXIS, NOT THE MEAN DIRECTION TO A HEAD ──────
+          //
+          // This used to accumulate (headX - px, headZ - pz), i.e. the weighted
+          // MEAN direction to the luminaires. On a real installation the masts
+          // alternate sides, so that mean cancels laterally and comes back
+          // pointing almost straight up — and the shader then had one +Y light.
+          // Measured on the shipped night frame: the car's upward-facing rear
+          // deck read L=96.8 while the SAME red paint on its vertical rear face
+          // read 10.8 and its left flank 12.8, a factor of 118 in linear light,
+          // under masts 21 m up and 12 m out on both sides. No arrangement of a
+          // single mean direction can fix that, because the mean is genuinely
+          // vertical; the model has to have two sides.
+          //
+          // So what is baked is the road's own ACROSS axis, and the shader
+          // rebuilds a PAIR of luminaire directions symmetric about it (see
+          // hdFloodlight). The sign is irrelevant — the pair is symmetric, so a
+          // texel where the axis flips is identical either way, which is what
+          // makes a weighted sum of it safe around a whole closed circuit.
+          accDX[k] += w * rx;
+          accDZ[k] += w * rz;
+          accY[k] += w * m.roadY;
+        }
+      }
+    }
+
+    // ── dilate the datum channels ───────────────────────────────────────
+    // R is zero outside a pool, so those texels never shade — but the map is
+    // sampled with LINEAR filtering, and at a pool's edge a texel with a valid
+    // road height is interpolated against one holding zero. That reads as the
+    // road datum diving to `minY` exactly where the light is fading out, which
+    // puts a ring of wrong vertical falloff around every pool. Two dilation
+    // passes carry the datum and direction one texel past the light, which is
+    // all the filter can reach.
+    //
+    // FRONTIER-BASED, not a full sweep. A full 3×3 scan of a 1024² map is ~9.4 M
+    // neighbour reads per channel per pass, and with three channels and two
+    // passes that is 56 M — a few hundred milliseconds of main thread, on the
+    // frame that also has to draw. Collecting the empty texels that ADJOIN a
+    // written one costs O(written) and there are about 200 k of those, so the
+    // whole dilation is a couple of milliseconds. The result is identical: only
+    // frontier texels can change in a dilation.
+    const frontier: number[] = [];
+    const seedFrontier = (mask: Float32Array) => {
+      frontier.length = 0;
+      for (let k = 0; k < n; k++) {
+        if (mask[k] <= 0) continue;
+        const i = k % res, j = (k / res) | 0;
+        for (let dj = -1; dj <= 1; dj++) {
+          const jj = j + dj;
+          if (jj < 0 || jj >= res) continue;
+          for (let di = -1; di <= 1; di++) {
+            const ii = i + di;
+            if (ii < 0 || ii >= res) continue;
+            const kk = jj * res + ii;
+            if (mask[kk] <= 0) frontier.push(kk);
+          }
+        }
+      }
+    };
+    /**
+     * One dilation step over the current frontier.
+     *
+     * `src`/`mask` hold WEIGHTED sums for texels a splat wrote and plain MEANS
+     * for texels a previous dilation filled (whose mask is exactly 1), so
+     * `src[kk] / mask[kk]` is the mean either way and the two generations mix
+     * correctly. That identity is the only subtle thing in here.
+     */
+    const dilateStep = (chans: Float32Array[], mask: Float32Array) => {
+      const outs = chans.map((c) => Float32Array.from(c));
+      const om = Float32Array.from(mask);
+      for (let f = 0; f < frontier.length; f++) {
+        const k = frontier[f];
+        if (mask[k] > 0) continue;
+        const i = k % res, j = (k / res) | 0;
+        let c = 0;
+        const sums = [0, 0, 0];
+        for (let dj = -1; dj <= 1; dj++) {
+          const jj = j + dj;
+          if (jj < 0 || jj >= res) continue;
+          for (let di = -1; di <= 1; di++) {
+            const ii = i + di;
+            if (ii < 0 || ii >= res) continue;
+            const kk = jj * res + ii;
+            if (mask[kk] <= 0) continue;
+            const inv = 1 / mask[kk];
+            for (let ci = 0; ci < chans.length; ci++) sums[ci] += chans[ci][kk] * inv;
+            c++;
+          }
+        }
+        if (c > 0) {
+          for (let ci = 0; ci < chans.length; ci++) outs[ci][k] = sums[ci] / c;
+          om[k] = 1;
+        }
+      }
+      return { outs, om };
+    };
+    let dxF = accDX, dzF = accDZ, yF = accY, wF = accW;
+    for (let pass = 0; pass < 2; pass++) {
+      seedFrontier(wF);
+      const r = dilateStep([dxF, dzF, yF], wF);
+      dxF = r.outs[0]; dzF = r.outs[1]; yF = r.outs[2]; wF = r.om;
+    }
+
+    // ── pack ────────────────────────────────────────────────────────────
+    const data = new Uint8Array(n * 4);
+    const irr = new Uint8Array(n);
+    for (let k = 0; k < n; k++) {
+      const e = clamp(accI[k] / FLOOD_IRR_REF, 0, 1);
+      // A texel written directly by a splat still holds WEIGHTED sums, so it is
+      // divided here; a texel filled by `dilate` already holds the mean (that
+      // is what the pass computes) and is taken as-is. `accW` is the original
+      // mask and is what distinguishes the two.
+      const direct = accW[k] > 0;
+      const nx = direct ? accDX[k] / accW[k] : (wF[k] > 0 ? dxF[k] : 0);
+      const nz = direct ? accDZ[k] / accW[k] : (wF[k] > 0 ? dzF[k] : 0);
+      const ry = direct ? accY[k] / accW[k] : (wF[k] > 0 ? yF[k] : minY);
+      const q = Math.round(e * 255);
+      irr[k] = q;
+      data[k * 4] = q;
+      data[k * 4 + 1] = Math.round(clamp((ry - minY) / ySpan, 0, 1) * 255);
+      // The across-road axis is a unit vector (a weighted sum of unit vectors,
+      // so at worst shorter — the shader renormalises), packed straight into
+      // -1..1. It is no longer a distance and is no longer scaled by a span.
+      data[k * 4 + 2] = Math.round(clamp(0.5 + nx * 0.5, 0, 1) * 255);
+      data[k * 4 + 3] = Math.round(clamp(0.5 + nz * 0.5, 0, 1) * 255);
+    }
+    this.floodIrr = irr;
+
+    const tex = new THREE.DataTexture(data, res, res, THREE.RGBAFormat, THREE.UnsignedByteType);
+    // NoColorSpace: three channels of this texture are geometry, not colour. An
+    // sRGB decode would bend the height datum and both direction channels into
+    // a curve, and would make the irradiance ramp perceptual rather than linear.
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+    this.floodTex = tex;
+
+    floodUniforms.hdFloodMap.value = tex;
+    (floodUniforms.hdFloodRect.value as THREE.Vector4).set(
+      this.floodOriginX, this.floodOriginZ, 1 / size, 0);
+    // Mast height above the road, and the distance over which the light fades
+    // out above it. Taken from the rigs themselves rather than assumed, so a
+    // change to the mast design in Props cannot silently desynchronise from the
+    // falloff the shader applies.
+    let headAbove = 0;
+    for (const m of masts) headAbove += m.headY - m.roadY;
+    headAbove /= masts.length;
+    (floodUniforms.hdFloodY.value as THREE.Vector4).set(minY, ySpan, headAbove, headAbove * 0.9);
+  }
+
+  /**
+   * Floodlight irradiance at a world point, from the CPU copy of the map.
+   *
+   * Used for METERING, not for shading — `targetExposure` has to know that the
+   * road under the car is lit, or the solve meters a night ambient of 0.023,
+   * pins itself to the 4.2 ceiling and blows the lit tarmac out. Nearest-texel
+   * is enough: the map is smooth at 1.6 m per texel and the exposure solve is
+   * already time-filtered.
+   */
+  private floodIrradianceAt(x: number, z: number): number {
+    if (!this.floodIrr) return 0;
+    const res = this.floodRes;
+    // Five taps over a 14 m window, taking the MAX rather than the mean.
+    //
+    // The metering point is the camera, and a chase camera swings several
+    // metres wide of the racing line through a corner. A single tap would drop
+    // out of the lit pool for a few frames every corner and pump the exposure;
+    // the max over a car-sized window says "there is lit road here", which is
+    // the question the solve is actually asking. Fixed in METRES, so it does
+    // not change meaning between quality tiers.
+    const R = 7;
+    let best = 0;
+    for (let t = 0; t < 5; t++) {
+      const px = x + (t === 1 ? -R : t === 2 ? R : 0);
+      const pz = z + (t === 3 ? -R : t === 4 ? R : 0);
+      const i = Math.floor(((px - this.floodOriginX) / this.floodSize) * res);
+      const j = Math.floor(((pz - this.floodOriginZ) / this.floodSize) * res);
+      if (i < 0 || j < 0 || i >= res || j >= res) continue;
+      const v = this.floodIrr[j * res + i];
+      if (v > best) best = v;
+    }
+    return (best / 255) * FLOOD_PEAK;
   }
 
   /**
@@ -598,6 +1420,14 @@ export class Environment implements IEnvironment {
     }
     this.sceneGate = null;
     this.origSceneHook = null;
+    if (this.floodTex) {
+      // Drop the shared uniform's reference too, or every patched material in
+      // the scene keeps pointing at a disposed texture.
+      if (floodUniforms.hdFloodMap.value === this.floodTex) floodUniforms.hdFloodMap.value = FLOOD_EMPTY;
+      this.floodTex.dispose();
+      this.floodTex = null;
+    }
+    this.floodIrr = null;
     this.sky.dispose();
     this.csm.dispose();
     this.cubeRT.dispose();
@@ -1067,11 +1897,38 @@ export class Environment implements IEnvironment {
     s.skyColor.setRGB(_skyHi[0], _skyHi[1], _skyHi[2]);
 
     // Irradiance reaching the ground: direct sun plus the whole sky dome.
-    const groundE = s.sunIntensity * Math.max(this.sinAlt, 0) * 0.9 + skyL * Math.PI * 0.55;
+    const groundDirect = s.sunIntensity * Math.max(this.sinAlt, 0) * 0.9;
+    const groundSky = skyL * Math.PI * 0.55;
+    const groundE = groundDirect + groundSky;
     // Wet ground is darker and far more specular, so it bounces less diffuse light.
     const wetDarken = 1 - 0.45 * this.wetness;
-    _col2.copy(this.groundAlbedo).multiplyScalar(groundE * wetDarken);
-    if (useSun) _col2.multiply(s.sunColor);
+    // ── THE BOUNCE IS NOT ALL THE SUN'S COLOUR ────────────────────────────
+    //
+    // This multiplied the WHOLE ground bounce by `sunColor`, but the ground is
+    // lit by the sun AND by the sky, and at a low sun the sky is most of it: at
+    // 17.6 h the direct term on a horizontal surface is 0.55 against 0.30 of
+    // sky, and at dawn under cloud the sun's share is smaller still. Tinting all
+    // of it with the key is how the warmest light in the rig — the hemisphere's
+    // ground half at 2.25x, measured at 8.6x the cool sky half's contribution —
+    // came out at the sun's own hue, and it is the mechanism behind "there is no
+    // warm/cool split at any hour: the shadows are the same colour as the sun".
+    // Measured across a fence-post shadow at golden hour: lit verge B/R 0.513,
+    // its own cast shadow 0.577 — a proper 3.6 stops deep and only 12.5 % cooler,
+    // where a shadow lit by sky alone belongs near 1.3-2.0.
+    //
+    // Split by where the light actually came from, which costs one lerp.
+    if (useSun && groundE > 1e-6) {
+      const fSun = groundDirect / groundE;
+      _col.setRGB(
+        lerp(s.skyColor.r, s.sunColor.r, fSun),
+        lerp(s.skyColor.g, s.sunColor.g, fSun),
+        lerp(s.skyColor.b, s.sunColor.b, fSun));
+      const cm = Math.max(_col.r, Math.max(_col.g, _col.b));
+      if (cm > 1e-6) _col.multiplyScalar(1 / cm);
+      _col2.copy(this.groundAlbedo).multiplyScalar(groundE * wetDarken).multiply(_col);
+    } else {
+      _col2.copy(this.groundAlbedo).multiplyScalar(groundE * wetDarken);
+    }
     // Normalise the *hue* out of the magnitude so a dark tarmac bounce is still
     // neutral-grey-coloured and a grass bounce is still green — clamping the raw
     // product to 0..1 desaturated it towards white whenever the sun was strong.
@@ -1084,7 +1941,14 @@ export class Environment implements IEnvironment {
     // 4.6 rather than 3.2 x 0.55: a red car on sunlit tarmac must show a clearly
     // brighter, warmer sill and wheel-arch underside, and the old value left the
     // lower flank at the same value as the upper.
-    this.bounce.intensity = clamp(lum(_col2.r, _col2.g, _col2.b) * 4.6, 0, 1.5);
+    // Ceiling 1.5 -> 1.15. This term and the hemisphere ground half below are
+    // the two warmest lights in the rig and together they were 40x the cool sky
+    // half's contribution at noon, which is the whole of the "every surface in
+    // the frame, lit and shadowed alike, sits between B/R 0.22 and 0.44" finding.
+    // The sky half goes up by the same amount below, so the total ambient
+    // irradiance — which the exposure solve meters — barely moves; what moves is
+    // its colour.
+    this.bounce.intensity = clamp(lum(_col2.r, _col2.g, _col2.b) * 4.6, 0, 1.15);
     s.groundColor.copy(this.bounce.color).multiplyScalar(this.bounce.intensity);
 
     // AIM IT. This light was pointing straight up, which means every *vertical*
@@ -1126,10 +1990,17 @@ export class Environment implements IEnvironment {
     // one fill term that can be trimmed without touching `environmentIntensity`,
     // which has to stay high: it is also the specular probe, and "no usable
     // specular environment probe" is a blocker of its own.
+    // 0.45 -> 0.66. The double-count argument above is still right — the PMREM
+    // of this same sky already delivers the dome — but the balance it produced
+    // was not: measured, the cool sky half contributed 0.023 of irradiance at
+    // noon against 0.201 from the warm ground half and 0.744 from the directional
+    // bounce, i.e. the "ambient dome" was 97 % ground bounce wearing the sun's
+    // colour. Sky-lit shadows have to be blue for a landscape to read as lit at
+    // all, and this is the one term that is unambiguously the sky's.
     this.hemi.color.setRGB(
-      _skyHi[0] * 0.45 + nf * NIGHT_BLUE[0],
-      _skyHi[1] * 0.45 + nf * NIGHT_BLUE[1],
-      _skyHi[2] * 0.45 + nf * NIGHT_BLUE[2],
+      _skyHi[0] * 0.66 + nf * NIGHT_BLUE[0],
+      _skyHi[1] * 0.66 + nf * NIGHT_BLUE[1],
+      _skyHi[2] * 0.66 + nf * NIGHT_BLUE[2],
     );
     // Ground half at 1.5x. A HemisphereLight weights its ground colour by
     // (0.5 - 0.5 N.y), so this is the term that puts road bounce on a vertical
@@ -1138,7 +2009,8 @@ export class Environment implements IEnvironment {
     // has a midtone instead of matching the shadow side of the roof.
     // Night keeps a much weaker ground term: there is nothing down there to
     // bounce, and a lifted ground half is what makes a night frame read grey.
-    const gb = 1.5 * this.bounce.intensity;
+    // 1.5 -> 1.25; see the ceiling on bounce.intensity above.
+    const gb = 1.25 * this.bounce.intensity;
     // Headlight bounce off the road, at night only.
     //
     // At night the tarmac directly under the car is the brightest surface in the
@@ -1161,9 +2033,53 @@ export class Environment implements IEnvironment {
       this.bounce.color.b * gb + nf * NIGHT_BLUE[2] * 0.16 + beam * 0.84,
     );
     this.hemi.intensity = dayHemi;
+
+    // ── floodlights ──────────────────────────────────────────────────────
+    //
+    // They switch on with the light, on the SAME curve Props uses for its
+    // emissive lamp heads (`1 - smoothstep(0.04, 0.34, daylight)`), so the
+    // luminaires and the light they cast come on together. On a circuit that is
+    // not floodlit this whole block is skipped and the tint stays at zero, so
+    // even a material that somehow carried the patch contributes nothing.
+    if (this.floodlit) {
+      const nightSwitch = 1 - smoothstep(0.04, 0.34, s.daylight);
+      const k = FLOOD_PEAK * nightSwitch;
+      (floodUniforms.hdFloodTint.value as THREE.Vector3).set(
+        FLOOD_TINT[0] * k, FLOOD_TINT[1] * k, FLOOD_TINT[2] * k);
+      this.floodHere = this.floodIrradianceAt(camera.position.x, camera.position.z) * nightSwitch;
+    }
+
+    // METER THE FLOODLIGHTS, or the tone curve does not work in the dark.
+    //
+    // This is the whole reason `floodIrradianceAt` keeps a CPU copy of the map.
+    // Without it the exposure solve sees only a night ambient of 0.023 and opens
+    // up hard — and then the road, which genuinely has 1.13 of irradiance on it,
+    // clips while the shadows go milky.
+    //
+    // MEASURED, by `tools/probe90.mjs`, with the lights left ON and only this
+    // one term forced to zero:
+    //
+    //     metered      exposure 1.644
+    //     unmetered    exposure 3.787      (ceiling 4.2)   → 2.30×
+    //
+    // The first version of that measurement said the term did not matter at
+    // all (1.661 against 1.646). It was wrong, and it was wrong in the most
+    // ordinary way: it zeroed `floodHere` from a wrapper that ran AFTER
+    // `updateLights` had already folded it into `ambientIrr`, so the term was
+    // never actually absent from a solve. The number in this comment before
+    // that was "4.20 unmetered", which was not measured either — it was read
+    // off the clamp. Both are now replaced by a figure that came out of the
+    // build.
+    //
+    // It is added to the AMBIENT term rather than to the key because that is
+    // what it is: a dense array of large sources filling most of the upper
+    // hemisphere. Adding it to the sun term would also have made
+    // `targetExposure`'s `keyAlt` clamp bend it by the moon's altitude, which
+    // has nothing to do with a floodlight.
     this.ambientIrr =
       lum(this.hemi.color.r, this.hemi.color.g, this.hemi.color.b) * dayHemi +
-      skyL * 2.0 * this.ctx.scene.environmentIntensity;
+      skyL * 2.0 * this.ctx.scene.environmentIntensity +
+      this.floodHere;
 
     // Blurred IBL carries the ambient. Under overcast it must go *up*, not down:
     // that is the whole physical story of a flat-light day — the key collapses
@@ -1224,10 +2140,43 @@ export class Environment implements IEnvironment {
     // top-to-base gradient left and read as one flat cream wash. That is the frame
     // the review calls "an overcast late afternoon".
     const under = sunI * 0.20 * lowSun;
-    (atmosphereUniforms.uCloudGroundColor.value as THREE.Vector3).set(
+    const cg = atmosphereUniforms.uCloudGroundColor.value as THREE.Vector3;
+    cg.set(
       _col2.r * 0.35 + s.sunColor.r * under,
       _col2.g * 0.35 + s.sunColor.g * under,
       _col2.b * 0.35 + s.sunColor.b * under);
+
+    // ── the deck's own radiance, for aerial perspective ───────────────────
+    //
+    // Aerial perspective in-scatters `uSkyLUT`, which is the CLEAR-SKY integral
+    // with no cloud term in it at all, so under an overcast deck the fog was
+    // being tinted with the blue sky ABOVE the cloud while the player was
+    // looking at the grey underside of it. See the block in `aerialSky`; the
+    // measured consequence was terrain 1.97x brighter than its own light source
+    // and every rain frame reading as snow.
+    //
+    // Reconstructed from the same three colours the cloud march itself uses, at
+    // the shell it is dominated by. `cloudsVolumetric` walks shells from the
+    // BASE up and weights each by the transmittance in front of it, so for a
+    // deck thick enough to matter the first shell carries almost all of the
+    // radiance: hf ~ 0.15, hence the 0.32 ambient gradient position. Its sun
+    // term is attenuated by the entire deck above it, which is the exp() — at
+    // cover 0.8 that is 0.12 of the unshadowed value, i.e. the dark base of a
+    // rain cloud, and at cover 0.15 it is 0.68, i.e. a bright fair-weather
+    // cumulus underside.
+    const ck = atmosphereUniforms.uCloudSkyColor.value as THREE.Vector3;
+    const deckLit = (useSun ? sunI : moonI * 0.35) * 0.72 * Math.exp(-2.2 * cover) * 0.5;
+    const dk = atmosphereUniforms.uAerialDeck.value as THREE.Vector3;
+    dk.set(
+      lerp(cg.x, ck.x, 0.32) + s.sunColor.r * deckLit,
+      lerp(cg.y, ck.y, 0.32) + s.sunColor.g * deckLit,
+      lerp(cg.z, ck.z, 0.32) + s.sunColor.b * deckLit);
+    // How much of the sky the deck actually covers. `uCloudCover` is the noise
+    // threshold, not an area fraction, and scattered cumulus leave most of the
+    // dome blue — so this ramps from nothing at fair-weather cover to full at an
+    // overcast lid, and rain (which is by definition a closed deck) forces it.
+    atmosphereUniforms.uAerialDeckMix.value =
+      clamp(Math.max(smoothstep(0.22, 0.82, cover), rain * 0.92), 0, 1);
 
     // ── sun / moon discs ─────────────────────────────────────────────────
     // Deliberately clipping-bright so bloom has something to grab, but bounded
@@ -1299,7 +2248,11 @@ export class Environment implements IEnvironment {
       (s.sunIntensity * lum(s.sunColor.r, s.sunColor.g, s.sunColor.b) * clamp(keyAlt, 0.12, 1) +
         this.ambientIrr) *
         (0.18 / Math.PI) +
-      skyL * 0.12;
+      // 0.12 -> 0.08. At a 6.9 degree sun this term was 38 % of the whole
+      // metered key in a chase frame that is four fifths ground, so the solve
+      // was stopping down for a sky that occupies a corner of the image. The
+      // shot exists to show the car.
+      skyL * 0.08;
     // Ceiling down from 5.0. Night was already pinned to the clamp, so cutting
     // the night fill would simply have been eaten by the solve opening further —
     // and the headlight pool, which is *not* ambient, would have got brighter
@@ -1449,6 +2402,11 @@ export class Environment implements IEnvironment {
       group,
     ) => {
       if (this.sweepFrame !== this.ctx.frame) this.sweepMaterials();
+      // One-shot, and it early-outs on a WeakSet-cheap boolean afterwards. It
+      // rides this gate rather than `update()` because main.ts renders three
+      // shader-warming frames BEFORE the loop starts, and a capture harness can
+      // screenshot the first of them.
+      this.ensureFloodlights();
       prev.call(scene, renderer, s, camera, geometry, material, group);
     };
     this.sceneGate = gate;

@@ -402,16 +402,26 @@ export class CascadedShadows {
        * error only. Everything that used to be piled on top of this is now the
        * receiver-plane gradient's job.
        */
-      csmBiasWorld: { value: 0.005 },
+      csmBiasWorld: { value: 0.0045 },
       /**
        * Residual slope-scaled depth bias, in texels of world size. Covers what
        * the plane gradient cannot: receiver curvature inside one filter kernel,
        * and the depth mismatch between a terrain LOD that casts and the finer LOD
        * that receives. Was 0.9 with no cap; 0.30 with a hard cap in metres below.
        */
-      csmSlopeBias: { value: 0.3 },
-      /** Hard ceiling on the slope term, metres. 1/tan(elev) has no ceiling. */
-      csmSlopeCap: { value: 0.09 },
+      csmSlopeBias: { value: 0.22 },
+      /**
+       * Hard ceiling on the slope term, metres. 1/tan(elev) has no ceiling.
+       *
+       * 0.09 -> 0.035. Every metre of depth bias costs b/tan(elevation) metres of
+       * shadow on flat ground, so at the 6-7 degree sun of the golden-hour and
+       * dawn shots this one term was moving the leading edge of every contact
+       * shadow 0.86 m away from its caster. The review's first blocker is a car
+       * whose shadow does not touch its own tyres; this is where most of that gap
+       * came from, and the receiver-plane gradient below already covers what the
+       * slope term was originally for.
+       */
+      csmSlopeCap: { value: 0.035 },
       /**
        * Caster/receiver mesh-mismatch allowance, in cascade texels.
        *
@@ -425,16 +435,26 @@ export class CascadedShadows {
        * far cascade) and keeps it out of cascade 0 (0.013 m), which is the only
        * place a contact shadow lives. Flat constants cannot do both.
        */
-      csmLodBias: { value: 0.7 },
+      csmLodBias: { value: 0.42 },
       /**
        * Normal-offset bias, in cascade texels — no slope factor. Slope scaling
        * here is what peter-panned every low-sun shadow: on flat ground the offset
        * is almost entirely along the light, so it shortens the shadow by
        * offset/tan(elevation) and the slope factor is itself 1/tan(elevation).
        */
-      csmNormalBias: { value: 1.15 },
-      /** Hard ceiling on the normal offset, metres (about a kerb face). */
-      csmNormalCap: { value: 0.06 },
+      csmNormalBias: { value: 0.80 },
+      /**
+       * Hard ceiling on the normal offset, metres.
+       *
+       * 0.06 -> 0.032. Same arithmetic as csmSlopeCap: on flat ground a normal
+       * offset is almost entirely along the light, so it shortens the shadow by
+       * offset/tan(elevation) — 0.57 m at a 6 degree sun on its own. Together
+       * with the slope cap this takes cascade 0's measured peter-pan at 6 degrees
+       * from 1.10 m to 0.55 m and cascade 3's from 4.81 m to 2.16 m; the numbers
+       * are printed by reportSplits() into the capture report, so a regression is
+       * a line in report.json rather than six critics noticing the car floats.
+       */
+      csmNormalCap: { value: 0.032 },
       /**
        * Ceiling on the receiver-plane depth extrapolation, metres. Bounds the
        * damage when the shading normal (used for the offset) and the geometric

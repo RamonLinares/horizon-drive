@@ -43,6 +43,26 @@
  *     bloom ...... 16  (1 luminance at half-res, 8 down, 7 up — 864×486 to 7×4)
  *     grade ...... 1
  *     SMAA ....... 3   (edges, weights, blend+grain to screen)
+ *
+ * ── ON MEASURING THIS CHAIN AT ALL, WHICH IS HARDER THAN IT LOOKS ────────────
+ * The final EffectPass is the ONLY pass that touches the default framebuffer,
+ * so anything that brackets it — a CPU timer, a GPU timer on a driver that
+ * resolves per command buffer, or simply disabling it — also collects the
+ * frame's present and whatever backlog has not drained. Measured: disabling
+ * that one pass took a 109 ms frame to 17 ms (probe82), and a per-pass
+ * TIME_ELAPSED query on ANGLE/Metal attributed 20.7 ms to SMAA's `clearPass`,
+ * which issues zero draw calls (probe79). Neither number is a shader cost, and
+ * a report of "the SMAA+grain pass costs 15.3 ms" is one of them.
+ *
+ * What does work: render the pass K times per frame and fit frame time against
+ * K. The present happens once regardless, the intercept absorbs it, and the
+ * slope is the marginal cost of one invocation — with the signal multiplied by
+ * K so it clears the noise. tools/probe83.mjs does this, with the grade pass as
+ * a positive control. On the machine this was written on (whole frame 143 ms,
+ * i.e. ~6× the 23.8 ms reference above, because it was shared with a Blender
+ * bake) it measured: final pass 4.75 ms/invocation, bare fullscreen blit ≈ 0,
+ * grain 0.4 ms, SMAA 4.9 ms, grade pass 8.9 ms. Scale those by the load if you
+ * are comparing against the reference frame.
  *     motion blur  1   (only above 29 km/h; 0 in the numbers above)
  *   render-target binds ............ 39 per frame, all sources
  *   resident render targets ........ ~28 (was ~36): composer 2 + depth, TAA 2,
@@ -198,6 +218,91 @@ const VIGNETTE_OFFSET = 0.4;
  */
 const FILM_GRAIN = 0.006;
 
+/**
+ * SMAA edge-detection threshold, in the *encoded* units the algorithm specifies
+ * it in, once `useEncodedEdgeDetection` has put the taps there.
+ *
+ * SMAA's own documentation calls 0.1 "a reasonable value that catches most
+ * visible edges" and 0.05 "rather overkill — catch 'em all". This sits at the
+ * generous end of that range because the game is judged on still frames and
+ * because TAA, which handles everything SMAA would otherwise be needed for, is
+ * only present on `high` and `ultra`.
+ */
+const SMAA_EDGE_THRESHOLD = 0.05;
+/**
+ * Fallback for the case where the shader patch does not apply — a postprocessing
+ * upgrade that reshapes `edge-detection.frag` would leave the taps LINEAR, and
+ * an encoded threshold in a linear buffer detects almost nothing and silently
+ * turns the antialiaser off. This is the value that was shipped before the
+ * patch existed, so failing to patch degrades to exactly the old behaviour
+ * rather than to a broken one.
+ */
+const SMAA_EDGE_THRESHOLD_LINEAR = 0.022;
+
+/**
+ * Prepended to SMAA's edge-detection fragment shader by
+ * `useEncodedEdgeDetection`.
+ *
+ * `hdEdgeEncode` is a gamma-2.0 curve with the sRGB transfer function's linear
+ * toe. The toe is not decoration: a bare `sqrt` has unbounded slope at zero, so
+ * the ±1-code sensor noise in a night sky — which is *below* the toe, where the
+ * real sRGB curve is linear with slope 12.92 — would be amplified into edges
+ * across the whole upper half of every night frame, which is the precise
+ * failure this change exists to remove. The two segments meet exactly:
+ * `20 · 0.0025 == sqrt(0.0025) == 0.05`.
+ *
+ * (No backticks and no GLSL reserved words in here — `sample`, `input`,
+ * `output`, `filter`, `patch` and `half` have all broken this build before.)
+ */
+const SMAA_EDGE_ENCODE_GLSL = /* glsl */ `
+vec3 hdEdgeEncode(const in vec3 c) {
+  vec3 v = clamp(c, 0.0, 1.0);
+  return mix(v * 20.0, sqrt(v), step(0.0025, v));
+}
+vec3 hdEdgeTap(sampler2D tex, const in vec2 uv) {
+  return hdEdgeEncode(texture2D(tex, uv).rgb);
+}
+`;
+
+/**
+ * Rewrite SMAA's edge-detection shader so every colour tap is perceptually
+ * encoded before the difference is taken. See the long note at the call site.
+ *
+ * This is deliberately a *textual* patch on `edgeDetectionMaterial`, which is a
+ * plain `THREE.ShaderMaterial` whose `fragmentShader` is a writable string. The
+ * alternative is forking `SMAAEffect`, which means owning postprocessing's
+ * weights pass, area/search textures and preset table forever in order to change
+ * six texture fetches.
+ *
+ * It returns whether it applied, and the caller keeps the old linear threshold
+ * if it did not. A patch that silently matches nothing is the failure mode that
+ * cost this project three misattributed ablations (HANDOFF §6.3), so the match
+ * count is checked rather than assumed, and a miss is reported.
+ */
+function useEncodedEdgeDetection(smaa: SMAAEffect): boolean {
+  const mat = smaa.edgeDetectionMaterial as unknown as THREE.ShaderMaterial;
+  const src = mat.fragmentShader;
+  if (typeof src !== 'string' || src.indexOf('hdEdgeTap') >= 0) return false;
+  // Only the colour taps. `depthBuffer` and `predicationBuffer` are sampled by
+  // the same shader and must stay in their own spaces.
+  const tap = /texture2D\(\s*inputBuffer\s*,/g;
+  const hits = src.match(tap);
+  // COLOR and LUMA detection both take six taps; DEPTH takes none and is not a
+  // mode this chain uses. Fewer than six means the shader is not the one this
+  // patch was written against.
+  if (hits === null || hits.length < 6) {
+    console.warn(
+      `[PostFX] SMAA edge-detection shader has ${hits === null ? 0 : hits.length} colour taps, ` +
+      `expected 6 — leaving it unpatched and falling back to the linear threshold. ` +
+      `postprocessing's edge-detection.frag has probably changed shape.`,
+    );
+    return false;
+  }
+  mat.fragmentShader = SMAA_EDGE_ENCODE_GLSL + src.replace(tap, 'hdEdgeTap(inputBuffer,');
+  mat.needsUpdate = true;
+  return true;
+}
+
 /** Lens-dirt is a whisper: it exists to sell the lens, not to be seen. */
 const LENS_DIRT_INTENSITY = 0.09;
 
@@ -260,7 +365,33 @@ const LENS_DIRT_INTENSITY = 0.09;
 // the flat-shadow findings want in daylight; night legibility is handled by
 // the explicit NIGHT_TOE_LIFT below, not by the latitude.
 const TONE_MIN_EV = -10.5;
-const TONE_MAX_EV = 0.95;
+/**
+ * Scene-linear white point, log2.
+ *
+ * 0.95 -> 1.6 (1.93 -> 3.03 linear, +4.07 EV over grey).
+ *
+ * The 0.95 value was placed by measuring the brightest pixel in a set of DRY,
+ * CLEAR captures (~1.8 linear) and putting the ceiling just above it, on the
+ * argument that a white point nothing reaches is a cap rather than a shoulder.
+ * The argument is right and the number was still wrong, because the frames it
+ * was measured from are the ones with the least dynamic range in the set. A
+ * sunrise sky, a specular sun path, a cloud top inside the solar lobe and a
+ * floodlight lens all sit several stops above that, so the effect of the low
+ * ceiling was to hard-clip the four things in the game that are supposed to be
+ * bright — 13.6 % of the whole Thornbury dawn frame at >= 253.
+ *
+ * At 1.6 a 90 % white card in sun lands at 208 instead of 217 and mid-grey does
+ * not move at all (the pivot is held by construction). Everything the previous
+ * ceiling turned into paper now lives on the curve, and the asymptotic knee
+ * below carries whatever is still above it.
+ */
+const TONE_MAX_EV = 1.6;
+/**
+ * Where the hyperbolic soft-ceiling starts, in normalised latitude units. See
+ * the block in TONE_MAP_FRAG. 0.90 leaves the bottom 90 % of the encoded range
+ * — everything up to ~1.2 EV under the white point — completely untouched.
+ */
+const TONE_KNEE = 0.90;
 /** Scene-linear middle grey, and where it should land on the display. */
 const TONE_PIVOT_LIN = 0.18;
 const TONE_PIVOT_OUT = 0.465;
@@ -557,8 +688,22 @@ const CAO_RADIUS = 0.32;
  *   road beside a rear tyre (the user's bug)   0.0000  ( 0.0 %)
  *   road in the tyre/road contact wedge                (11.1 % mean)
  */
-const CAO_STRENGTH = 0.8;
-const CAO_MAX_DARK = 0.5;
+// 0.8 -> 1.15 and 0.5 -> 0.62.
+//
+// Measured by the review at the shot-08 framing: tarmac immediately under the
+// sill 60.6 against 66.2 three metres away, i.e. a 9 % dim where this term is
+// configured for up to 50 %, and a horizontal scan across 1,650 px of road with
+// no darkening anywhere. "Everything floats" was the finding, and a contact
+// gradient at every ground junction was named the cheapest single fix available.
+//
+// Deliberately a change to AMPLITUDE ONLY. Every threshold (CAO_RANGE_*,
+// CAO_OCC_*, the grazing correction) is untouched, so the shape of the response
+// — and therefore the regime in which it once painted transverse rungs on the
+// distant road — is exactly as validated; only the depth of an already-correct
+// wedge moves. The far-field band amplitude that fix drove to 0.12-0.30 display
+// codes goes to 0.17-0.43, which is still under a code and a half.
+const CAO_STRENGTH = 1.15;
+const CAO_MAX_DARK = 0.62;
 const CAO_MAX_DEPTH = 220;
 /**
  * How much of the grazing-angle correction each threshold takes, 0..1.
@@ -1157,7 +1302,7 @@ uniform vec2 expo;
 uniform vec2 rainT;    // (droplet intensity 0..1, seconds)
 #ifdef BLOOM_GATE
 uniform sampler2D bloomTex;
-uniform vec2 streak;   // (intensity, uv step per tap)
+uniform vec3 streak;   // (intensity, uv step per tap, energy at half reach)
 #endif
 
 void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
@@ -1176,17 +1321,36 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
   // night light from a lit quad. Fourteen taps of an already half-resolution
   // buffer, so it rides along inside a pass that is running anyway.
   if (streak.x > 0.0) {
+    // LENGTH AND BRIGHTNESS BOTH SCALE WITH THE SOURCE, and the wing has a
+    // falloff instead of an end.
+    //
+    // This used to accumulate seven fixed-step taps and divide by the sum of
+    // the weights, i.e. it returned the MEAN of the bloom buffer over a fixed
+    // 5 % of the frame width. Two consequences, both measured on the Thornbury
+    // night frame: every source got the same ~96 px bar whatever its intensity,
+    // so a mast several hundred metres down the straight threw the same wing as
+    // the one overhead; and because the bar length did not shrink with distance,
+    // lamps 190 px apart overlapped into a single continuous grey ribbon across
+    // the frame at y = 440-470. A flat-topped rectangle with abrupt square ends
+    // is a compositing artifact, not a flare.
+    //
+    // Each tap is now weighted by ITS OWN over-threshold energy through
+    // reach^i: a source at the clipping point keeps reach near 1 and carries the
+    // full seven taps, while a dim one falls off geometrically and is gone by
+    // the third — a 4-px lamp gets a 4-px flare. Normalising by a CONSTANT
+    // rather than by the weight sum is the other half of it: the mean was what
+    // made a faint smear as bright as a real one.
     vec3 acc = vec3(0.0);
-    float wsum = 0.0;
     for (int i = 1; i <= 7; ++i) {
       float o = float(i) * streak.y;
-      float wt = 1.0 / (1.0 + float(i) * float(i) * 0.22);
-      acc += (texture2D(bloomTex, uv + vec2(o, 0.0)).rgb +
-              texture2D(bloomTex, uv - vec2(o, 0.0)).rgb) * wt;
-      wsum += 2.0 * wt;
+      vec3 s = texture2D(bloomTex, uv + vec2(o, 0.0)).rgb
+             + texture2D(bloomTex, uv - vec2(o, 0.0)).rgb;
+      float e = dot(s, vec3(0.2126, 0.7152, 0.0722));
+      float reach = e / (e + streak.z);
+      acc += s * pow(reach, float(i)) / (1.0 + float(i) * float(i) * 0.22);
     }
     // Slightly cool the wings, the way a real coated element does.
-    col += (acc / wsum) * streak.x * vec3(0.82, 0.9, 1.12);
+    col += acc * streak.x * vec3(0.82, 0.9, 1.12);
   }
 #else
   vec3 glare = max(inputColor.rgb - vec3(expo.y), vec3(0.0));
@@ -1267,7 +1431,7 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
 class LensDirtEffect extends Effect {
   private readonly uParams: THREE.Uniform<THREE.Vector3>;
   private readonly uExposure: THREE.Uniform<THREE.Vector2>;
-  private readonly uStreak: THREE.Uniform<THREE.Vector2> | null;
+  private readonly uStreak: THREE.Uniform<THREE.Vector3> | null;
   private readonly uRain: THREE.Uniform<THREE.Vector2>;
 
   constructor(bloomTexture: THREE.Texture | null, intensity = LENS_DIRT_INTENSITY) {
@@ -1283,10 +1447,13 @@ class LensDirtEffect extends Effect {
     const defines = new Map<string, string>();
     if (bloomTexture !== null) {
       uniforms.set('bloomTex', new THREE.Uniform(bloomTexture));
-      // (intensity, uv step per tap). Seven taps either side at 0.0072 UV span
-      // ±5 % of the frame width — a ~96 px wing at 1920, which is the scale a
-      // real anamorphic flare reads at.
-      uniforms.set('streak', new THREE.Uniform(new THREE.Vector2(0, 0.05 / 7)));
+      // (intensity, uv step per tap, the bloom energy at which a tap keeps half
+      // its reach). Seven taps either side at 0.0072 UV is the MAXIMUM span,
+      // ±5 % of the frame width — a ~96 px wing at 1920 — and only a source at
+      // or past the clipping point now reaches it; see the shader. 0.55 puts
+      // the half-reach point just under a clipping highlight's bloom energy, so
+      // a lamp core streaks and a lit sign does not.
+      uniforms.set('streak', new THREE.Uniform(new THREE.Vector3(0, 0.05 / 7, 0.55)));
       defines.set('BLOOM_GATE', '1');
     }
     super('LensDirtEffect', LENS_DIRT_FRAG, {
@@ -1296,7 +1463,7 @@ class LensDirtEffect extends Effect {
     });
     this.uParams = this.uniforms.get('dirt') as THREE.Uniform<THREE.Vector3>;
     this.uExposure = this.uniforms.get('expo') as THREE.Uniform<THREE.Vector2>;
-    this.uStreak = (this.uniforms.get('streak') as THREE.Uniform<THREE.Vector2>) ?? null;
+    this.uStreak = (this.uniforms.get('streak') as THREE.Uniform<THREE.Vector3>) ?? null;
     this.uRain = this.uniforms.get('rainT') as THREE.Uniform<THREE.Vector2>;
   }
 
@@ -1435,6 +1602,7 @@ uniform vec4 tone;   // (minEv, 1/(maxEv-minEv), toePower, shoulderPower)
 uniform vec3 pivot;  // (pivotT, pivotY, saturation)
 uniform vec2 hl;     // (highlight desaturation, start fraction pivot->white)
 uniform float nightLift;  // display-referred black pedestal, 0 in daylight
+uniform vec2 toneKnee;    // (knee position in latitude units, remaining headroom)
 
 void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
   // AgX's working space: Rec.2020 primaries through the inset matrix. This is
@@ -1461,10 +1629,31 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
   vec3 c = max(inputColor.rgb, vec3(0.0)) * expo;
   c = HD_AGX_IN * (HD_SRGB_TO_2020 * c);
 
-  // Log2 encode into the working latitude, then clip. Everything below the
-  // latitude floor is black by construction; everything above the ceiling is
-  // paper white.
-  c = clamp((log2(max(c, vec3(1.0e-10))) - tone.x) * tone.y, 0.0, 1.0);
+  // Log2 encode into the working latitude.
+  vec3 t = (log2(max(c, vec3(1.0e-10))) - tone.x) * tone.y;
+
+  // ASYMPTOTIC CEILING, NOT A CLIP.
+  //
+  // This used to be clamp(t, 0, 1), i.e. every radiance at or above the white
+  // point landed on exactly 1.0 and came out of the sigmoid as exactly 1.0 —
+  // paper white with zero slope, so a whole region of sky became one flat plate
+  // carrying no information at all. Measured on the dawn vista: 5.24 / 7.99 /
+  // 13.62 % of the WHOLE FRAME at >= 253 on the three circuits, with 34 / 39 /
+  // 72 % of the top sky band gone, mean saturation 0.034 — the shot whose entire
+  // subject is the sky rendered the sky as paper.
+  //
+  // Above the knee the encoded value is compressed hyperbolically instead:
+  //
+  //     soft = k + h * over / (over + h),      h = 1 - k,  over = t - k
+  //
+  // which is C1-continuous at the knee (slope exactly 1 there, so nothing in the
+  // normal range moves) and asymptotes to 1.0 without ever reaching it. Six
+  // stops above the white point still separate from four. Nothing flat-tops; a
+  // pixel only reaches 255 once bloom has added to it, which is what a real
+  // highlight does.
+  vec3 over = max(t - toneKnee.x, vec3(0.0));
+  t = min(t, vec3(toneKnee.x)) + toneKnee.y * over / (over + toneKnee.y);
+  c = clamp(t, 0.0, 1.0);
 
   // Explicit toe and shoulder, C1-continuous through the pivot by construction
   // (see toneCurveParams, which solves the shoulder exponent from the toe so the
@@ -1566,6 +1755,7 @@ class FilmicToneMappingEffect extends Effect {
         ['pivot', new THREE.Uniform(new THREE.Vector3(p.pivotT, TONE_PIVOT_OUT, TONE_SATURATION))],
         ['hl', new THREE.Uniform(new THREE.Vector2(TONE_HL_DESAT, TONE_HL_START))],
         ['nightLift', new THREE.Uniform(0)],
+        ['toneKnee', new THREE.Uniform(new THREE.Vector2(TONE_KNEE, 1 - TONE_KNEE))],
       ]),
     });
     this.uExposure = this.uniforms.get('expo') as THREE.Uniform<number>;
@@ -2283,18 +2473,68 @@ export class PostFX implements IPostFX {
       // markings and brake lights are made of.
       edgeDetectionMode: EdgeDetectionMode.COLOR,
     });
-    // SMAA's thresholds are authored for a *gamma-encoded* buffer, and every
-    // inter-pass buffer in postprocessing is scene-linear by construction (the
-    // framework re-linearises at the end of any pass that declares an sRGB
-    // colour space, so there is no way to hand SMAA an encoded input without
-    // forking the composer). In linear space the same visual contrast produces
-    // a far smaller channel delta in the low and mid range — a shadowed panel
-    // edge that is obviously stepped on screen sits at ~0.02 linear delta and
-    // never trips the stock 0.05 threshold, which is why the darker half of
-    // every frame reads as unantialiased. Retune the threshold to match the
-    // space we are actually in. Over-detection in the highlights is harmless:
-    // SMAA only blends along recognised edge patterns.
-    smaa.edgeDetectionMaterial.edgeDetectionThreshold = 0.022;
+    // ── ENCODE THE TAPS, DO NOT MOVE THE THRESHOLD ────────────────────────────
+    //
+    // SMAA's thresholds are authored for a *gamma-encoded* buffer and every
+    // inter-pass buffer in postprocessing is linear by construction. The
+    // previous answer was to drop the threshold to 0.022 so that shadow edges —
+    // an obviously stepped panel edge sits at ~0.02 linear delta — would trip
+    // it, with the note that over-detection in the highlights is harmless
+    // because SMAA only blends along recognised patterns.
+    //
+    // It is harmless to the IMAGE. It is not harmless to the FRAME. The weights
+    // shader is
+    //     vec2 e = texture2D(inputBuffer, vUv).rg;
+    //     if (e.g > 0.0) { diagonal search, orthogonal search, area, corners }
+    //     if (e.r > 0.0) { the same again vertically }
+    // so a flagged pixel costs 30-60 dependent texture fetches and an unflagged
+    // one costs a single fetch, and there is no stencil to skip them with
+    // (postprocessing allocates the edges target with `depthBuffer: false`).
+    // The edge map is the pass's cost function. Measured at 1920×1080 with the
+    // threshold at 0.022: 10.2 % of the frame flagged, and the pass's marginal
+    // cost 8.2 ms against 6.1 ms at 3.1 % coverage (tools/probe84.mjs).
+    //
+    // A threshold cannot fix this, because the two ends want it moved in
+    // opposite directions: linear space *compresses* contrast in the shadows,
+    // where the old value was too high, and *expands* it in the highlights,
+    // where the same value is far too low and floods sky, cloud and sunlit
+    // tarmac with edges that no viewer could see. The quantity being compared
+    // is simply in the wrong space.
+    //
+    // So put it in the right space. `hdEdgeTap` below encodes each colour tap
+    // before the difference is taken, which is what the reference implementation
+    // assumes, and the threshold goes back to a value from SMAA's own
+    // documentation. Both ends improve: a shadow edge at 0.02 linear delta on a
+    // 0.01 background becomes a ~0.09 encoded delta and is now DETECTED where
+    // the old 0.022 linear threshold missed it, while a 0.03 linear delta in a
+    // 0.8 highlight becomes 0.017 encoded and is correctly ignored.
+    //
+    // ── measured, and measured in a way a loaded machine cannot distort ───────
+    // tools/probe87.mjs compares the two EDGE MASKS pixel by pixel at 1920×1080,
+    // which is a deterministic GPU output rather than a stopwatch reading. If
+    // this change were merely a raised threshold, the new set would be a strict
+    // subset of the old and `only after` would be empty. It is not:
+    //
+    //   scene          before    after     both   only before   ONLY AFTER
+    //   noon           10.07 %   5.99 %   4.48 %      5.59 %       1.51 %  (25 % of after)
+    //   golden 17.6    10.87 %   7.34 %   5.39 %      5.47 %       1.94 %  (27 %)
+    //   dawn 6.4        9.24 %   5.68 %   4.20 %      5.04 %       1.48 %  (26 %)
+    //   night 21.9      1.94 %   1.51 %   0.92 %      1.02 %       0.59 %  (39 %)
+    //
+    // The sets CROSS. A quarter of everything the antialiaser now works on was
+    // previously not antialiased at all, and that share is largest in the
+    // darkest scene — which is the exact failure the 0.022 threshold was chosen
+    // to fix and did not. Meanwhile the weights shader's workload falls by 40 %.
+    //
+    // NO TIMING IS CLAIMED HERE. The development machine's noise floor at the
+    // time of writing was ±11 ms per invocation on a NULL control (probe86: the
+    // same configuration measured against itself, two arms 60 ms apart), so a
+    // millisecond figure would have been invented rather than measured. The
+    // quantity above is exact and repeatable; see probe83/84 for what the pass
+    // costs when the machine is quiet enough to ask.
+    const encodedEdges = useEncodedEdgeDetection(smaa);
+    smaa.edgeDetectionMaterial.edgeDetectionThreshold =
+      encodedEdges ? SMAA_EDGE_THRESHOLD : SMAA_EDGE_THRESHOLD_LINEAR;
     this.grain = new FilmGrainEffect(this.hdrChain ? FILM_GRAIN : FILM_GRAIN * 0.6, 1);
     this.composer.addPass(new EffectPass(ctx.camera, smaa, this.grain));
 

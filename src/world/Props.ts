@@ -42,6 +42,31 @@
  *  is there for anyone who would rather not duplicate the index.
  *
  * ───────────────────────────────────────────────────────────────────────────
+ *  LIGHTING: FLOODLIGHT RIGS.  Read this if you own Environment.
+ * ───────────────────────────────────────────────────────────────────────────
+ *  `props.floodlights: readonly FloodMast[]`
+ *      One record per lighting mast on a circuit whose `CircuitInfo.conditions`
+ *      say `floodlit`, and an EMPTY ARRAY on every other layout. Each record
+ *      carries the luminaire cluster's world position, the point on the
+ *      carriageway it is aimed at, the road surface height there, the pool's
+ *      half-length along the road and half-width across it, the road tangent,
+ *      and a relative output. Built ONCE in the constructor; never mutated.
+ *
+ *  This is the same shape as the barrier hand-off above and it is deliberate:
+ *  THE OWNER OF THE OBJECTS PUBLISHES CHEAP PROXIES AND SOMEBODY ELSE OWNS THE
+ *  RESPONSE. Props knows where 105 masts stand and what they point at; it does
+ *  not know how light works, and `Environment` — which owns every light in the
+ *  scene — should not have to know how a lighting mast is modelled. Environment
+ *  bakes the array into a top-down irradiance map on the first rendered frame
+ *  and shades every patched material from it; see the FLOODLIGHTING block at
+ *  the top of `render/Environment.ts` for why it is a baked map rather than 105
+ *  point lights, and what that approximation cannot represent.
+ *
+ *  `FloodMast` is declared in BOTH files rather than imported, for the same
+ *  reason `BarrierSegment` is consumed structurally: `world/` does not import
+ *  from `render/` and should not start.
+ *
+ * ───────────────────────────────────────────────────────────────────────────
  *  HANDEDNESS.  `Frame.r` is the TRUE VISUAL RIGHT, `cross(tangent, up)` — see
  *  the HANDEDNESS block in core/types.ts. It is adopted from
  *  `RoadSample.right` (sign-corrected), so a frame always lies in the built
@@ -96,6 +121,40 @@ import {
   fbm, worley, worleyEdge, valueNoise, heightToNormal,
 } from '../core/Textures';
 import type { SurfaceName } from '../core/Textures';
+import { getCircuitConditions, getCircuitInfo } from './circuits';
+
+/**
+ * One lighting mast, as published on `props.floodlights` for `Environment`.
+ *
+ * DECLARED IN BOTH FILES ON PURPOSE — `Environment.ts` has an identical
+ * `FloodMast`, and neither imports the other. That is the same structural
+ * binding the barrier hand-off uses (see the PHYSICS block above), and it is
+ * what keeps the world→render edge one-way: `Props` already imports nothing
+ * from `render/`, and it should not start now just to name a record. A build
+ * whose Props does not publish the field gets no floodlights and no error.
+ *
+ * All positions are world metres.
+ */
+export interface FloodMast {
+  /** The luminaire cluster: top of the mast, out on the verge. */
+  headX: number;
+  headY: number;
+  headZ: number;
+  /** The point on the carriageway the cluster is aimed at. */
+  aimX: number;
+  aimZ: number;
+  /** Road surface height at the aim point — the local datum for this pool. */
+  roadY: number;
+  /** Half-length of the lit pool ALONG the road, metres. */
+  reach: number;
+  /** Half-width of the lit pool ACROSS the road, metres. */
+  spread: number;
+  /** Unit road tangent at the aim point (XZ), the pool's long axis. */
+  tanX: number;
+  tanZ: number;
+  /** Relative output; 1.0 is a standard rig. */
+  power: number;
+}
 
 // ───────────────────────────────────────────────────────── module scratch
 // Boot code may allocate; update() may not. These exist so update() never does.
@@ -1061,8 +1120,7 @@ function buildSignAtlas(size: number): THREE.Texture {
     ctx.fillStyle = '#f0eee7'; ctx.fill();
     ctx.strokeStyle = '#2b2c2e'; ctx.lineWidth = cs * 0.016; ctx.stroke();
     ctx.fillStyle = '#1b1c1e';
-    ctx.font = font(cs * 0.115);
-    ctx.fillText('ASHCOMBE', x + cs / 2, y + cs * 0.50);
+    fitText(ctx, venueLabel(), x + cs / 2, y + cs * 0.50, cs * 0.115, cs - pad * 1.6);
   }
 
   // galvanised backs (shape-matched so a sign seen from behind reads correctly)
@@ -1110,6 +1168,49 @@ function buildSignAtlas(size: number): THREE.Texture {
   return t;
 }
 
+/**
+ * The venue of the SELECTED circuit, in caps, for baked signage.
+ *
+ * Props bakes the venue name into three textures — the village name board in
+ * the sign atlas, the start-gantry banner and the cantilever direction boards —
+ * and all three read "ASHCOMBE" because for two circuits that was true: they
+ * were two layouts of one venue. There are four now, at three venues, and a
+ * hard-coded name would put an Ashcombe sign on a harbour street circuit.
+ *
+ * Every one of these textures is built ONCE, in the Props constructor, and the
+ * circuit is chosen before the world exists, so reading the selection here is
+ * safe: it cannot change under the texture. Guarded anyway, because these
+ * generators also run under the offline props-LOD harness.
+ */
+function venueLabel(): string {
+  try {
+    const v = getCircuitInfo().venue;
+    return (v && v.length ? v : 'Ashcombe').toUpperCase();
+  } catch {
+    return 'ASHCOMBE';
+  }
+}
+
+/**
+ * `fillText`, shrunk until it fits `maxW`.
+ *
+ * "ASHCOMBE" is eight characters and "HALCYON BAY" is eleven, so the fixed font
+ * sizes these signs were authored with overflow their plates on a longer venue
+ * name. Shrinking is the right failure mode for a sign: a slightly smaller
+ * legend still reads, a clipped one does not.
+ */
+function fitText(
+  ctx: CanvasRenderingContext2D, text: string, x: number, y: number, px: number, maxW: number,
+) {
+  let size = px;
+  ctx.font = `bold ${Math.round(size)}px sans-serif`;
+  for (let i = 0; i < 24 && size > 5 && ctx.measureText(text).width > maxW; i++) {
+    size *= 0.93;
+    ctx.font = `bold ${Math.round(size)}px sans-serif`;
+  }
+  ctx.fillText(text, x, y);
+}
+
 /** Wide banner for the start gantry + pit wall. */
 function buildBannerTexture(w: number): THREE.Texture {
   const h = Math.max(64, w >> 3);
@@ -1135,8 +1236,7 @@ function buildBannerTexture(w: number): THREE.Texture {
   ctx.font = `bold ${Math.round(h * 0.46)}px sans-serif`;
   ctx.fillText('HORIZON  DRIVE', w * 0.5, h * 0.42);
   ctx.fillStyle = '#ff9d2e';
-  ctx.font = `bold ${Math.round(h * 0.17)}px sans-serif`;
-  ctx.fillText('ASHCOMBE  CIRCUIT', w * 0.5, h * 0.76);
+  fitText(ctx, `${venueLabel()}  CIRCUIT`, w * 0.5, h * 0.76, h * 0.17, w - q * 9);
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
@@ -1188,8 +1288,7 @@ function buildDirectionBoards(w: number): THREE.Texture {
   plate(0);
   ctx.fillStyle = '#17181a';
   ctx.textAlign = 'left';
-  ctx.font = `bold ${Math.round(ch * 0.30)}px sans-serif`;
-  ctx.fillText('ASHCOMBE', w * 0.085, ch * 0.36);
+  fitText(ctx, venueLabel(), w * 0.085, ch * 0.36, ch * 0.30, w * 0.72);
   ctx.fillText('CIRCUIT', w * 0.085, ch * 0.68);
   arrowUp(w * 0.048, ch * 0.50, ch * 0.20);
   ctx.textAlign = 'right';
@@ -1482,7 +1581,7 @@ function buildFlagTexture(size: number): THREE.Texture {
 type MatKey =
   | 'render' | 'brick' | 'wood' | 'stone' | 'roof' | 'metal' | 'rust' | 'tyre'
   | 'sign' | 'glass' | 'lit' | 'decal' | 'banner' | 'fenceMesh' | 'flag' | 'emissive'
-  | 'galv' | 'board' | 'hedge';
+  | 'galv' | 'board' | 'hedge' | 'floodLens';
 
 interface MatEntry {
   mat: THREE.Material;
@@ -1686,6 +1785,27 @@ class PropMaterials {
     });
     this.map.set('emissive', { mat: emissive, uvScale: 1, cast: false, receive: false });
     this.disposables.push(emissive);
+
+    // ── floodlight projector lenses ------------------------------------------
+    //
+    // A SEPARATE material from `emissive`, for one reason: colour temperature.
+    // The street-lamp head is 0xffd9a6, a warm high-pressure sodium/LED amber,
+    // and a circuit's floodlighting is metal-halide daylight — around 5600 K,
+    // which is what makes a night race look like daytime television rather than
+    // like a car park. Sharing the entry would have meant one hue for both and
+    // one `emissiveIntensity` for a 70 W lamp and a 2 kW projector.
+    //
+    // The intensity is driven hard at night (see `update`) because these are
+    // seen from across the circuit: at 400 m a projector is a couple of pixels,
+    // and the only way it survives is by being bright enough for the bloom pass
+    // to find it. That is also what draws the far side of the lap in a night
+    // frame, which no other emitter in this world does.
+    const floodLens = new THREE.MeshStandardMaterial({
+      color: 0x0e1014, emissive: 0xeaf1ff, emissiveIntensity: 0.2,
+      roughness: 0.28, metalness: 0, vertexColors: true,
+    });
+    this.map.set('floodLens', { mat: floodLens, uvScale: 1, cast: false, receive: false });
+    this.disposables.push(floodLens);
   }
 
   /**
@@ -2227,6 +2347,16 @@ export class Props {
   private bStamp = new Int32Array(0);
   private bQuery = 0;
 
+  /**
+   * THE FLOODLIGHT RIGS, published for `Environment`.
+   *
+   * Empty on every circuit whose `conditions.floodlit` is false, which is three
+   * of the four. Built ONCE in the constructor and never mutated afterwards —
+   * `Environment` bakes it into an irradiance map on the first rendered frame
+   * and then never reads it again, so a later push would be silently ignored.
+   */
+  readonly floodlights: FloodMast[] = [];
+
   // ── placement guard scratch (boot only) ───────────────────────────────────
   private fpBuf = new Float64Array(64);
   private fpResult = { min: 0, max: 0, median: 0, fall: 0, count: 0 };
@@ -2323,6 +2453,10 @@ export class Props {
     this.buildGuidePosts();
     this.buildRoadsideFurniture();
     this.buildLighting();
+    // Before the start complex, so `assertStartClear` at the end of this
+    // constructor sees the masts too — a 21 m rig is exactly the kind of thing
+    // that check exists for.
+    this.buildFloodlights();
     this.buildStartFinish();
     this.buildTechnicalSection();
     this.buildDirectionSigns();
@@ -3474,6 +3608,28 @@ export class Props {
         geo: b.geometry(), mat: e.mat, cutoff: 1e6, cast: false, colored: false, bucketed: false,
       });
     }
+    // floodlight projector — a rectangular housing whose local +Z is the aim.
+    //
+    // Defined unconditionally even on circuits that never place one: `define`
+    // costs a 44-triangle geometry, `InstancedRegistry.build` skips an archetype
+    // with no instances, and a conditional definition here would mean the
+    // archetype table differs between circuits — which is the sort of thing that
+    // makes a cross-layout prop diff (probe71) unreadable.
+    {
+      const e = m.entry('floodLens');
+      const b = new RawBuilder(1);
+      const white = _c1.setRGB(1, 1, 1);
+      b.identity();
+      // The lens face sits proud at local +Z, the housing behind it. Only the
+      // face carries the emissive read at distance, so the box is deliberately
+      // shallow — a deep housing would occlude its own lens from the side and
+      // the mast would go dark for half the lap.
+      b.box(0, 0, 0.10, 0.62, 0.44, 0.03, white);
+      b.box(0, 0, -0.06, 0.56, 0.38, 0.28, _c2.setRGB(0.10, 0.11, 0.13));
+      this.inst.define('floodHead', {
+        geo: b.geometry(), mat: e.mat, cutoff: 1e6, cast: false, colored: true, bucketed: false,
+      });
+    }
   }
 
   // ───────────────────────────────────────── guardrail
@@ -4462,6 +4618,194 @@ export class Props {
       this.object.add(mesh);
     }
   }
+  // ───────────────────────────────────────── floodlight masts
+
+  /**
+   * THE FLOODLIGHT INSTALLATION — the thing that makes a night circuit a night
+   * circuit rather than a dark one.
+   *
+   * Builds a mast every `FLOOD_SPACING` metres for the WHOLE lap, alternating
+   * sides, and publishes one `FloodMast` per rig on `this.floodlights` for
+   * `Environment` to bake into an irradiance map. This method owns the
+   * geometry; it owns none of the light. See the FLOODLIGHTING block at the top
+   * of `render/Environment.ts` for why the light is a baked map and not 95
+   * point lights.
+   *
+   * ── WHY THE WHOLE LAP, AND WHY THAT SPACING ─────────────────────────────
+   *
+   * `buildLighting` above puts street lamps on 22 % of the circuit, because
+   * street lighting on a rural road is a section, not a system. A circuit
+   * installation is the opposite: the point of it is that there is no dark
+   * patch anywhere, and a driver noticing the lighting end is the failure case.
+   * Singapore runs ~1600 projectors on 240 pylons over 4.94 km; 48 m spacing
+   * with eight projectors a mast is the same idea at a scale this renderer can
+   * carry — about 105 masts and 840 projectors on the night circuit, all of
+   * them instanced into two draw calls.
+   *
+   * ── THE CONSTRAINT THAT DECIDES THE PLACEMENT ───────────────────────────
+   *
+   * A mast is 21 m tall and 12 m off the tarmac edge, which puts it further out
+   * and higher than anything else this file places. Two things follow. First it
+   * must stand on ground that exists: `shoulderY` extrapolates the verge, but
+   * 12 m out on a hillside is well past the graded bench, so the base takes the
+   * MINIMUM over its own footprint (`footprintGround`) and the column is
+   * lengthened downward to meet it — a mast that floats is worse than no mast,
+   * because it is 21 m of floating. Second, where the ground rises faster than
+   * the mast is tall the rig is skipped rather than buried, and the pools
+   * either side widen to cover the gap.
+   */
+  private buildFloodlights() {
+    if (!getCircuitConditions().floodlit) return;
+
+    const L = this.len;
+    /** Metres between masts. Alternating sides, so 48 m is 96 m per side. */
+    const FLOOD_SPACING = 48;
+    /** Mast height above its own base, metres. */
+    const MAST_H = 21;
+    /** Lateral setback from the TARMAC EDGE, metres. */
+    const SETBACK = 12;
+
+    const n = Math.max(8, Math.round(L / FLOOD_SPACING));
+    const step = L / n;                     // exact, so the last gap closes
+    const bm = this.merger.get('galv');
+    const galv = _c1.setRGB(0.93, 0.95, 0.97).clone();
+    const dark = new THREE.Color(0.16, 0.17, 0.19);
+    let placed = 0;
+    let skipped = 0;
+
+    // The start-line keep-clear volume already carries the gantry, the pit wall
+    // and the grandstand; a 21 m mast in it would be in the player's first-ever
+    // view of the game. `startS` is where that complex sits.
+    const sStart = this.startS();
+
+    for (let k = 0; k < n; k++) {
+      const s = (sStart + 26 + k * step) % L;
+      const fi = this.frameAt(s);
+      const f = this.frames[fi];
+      const side: -1 | 1 = (k & 1) ? -1 : 1;
+
+      // Keep out of the start complex: ±38 m of the line, wrapped.
+      //
+      // THIS WAS INVERTED AND IT LOOKED FINE. The first version computed
+      // `L/2 - |((s - sStart + 1.5L) mod L) - L/2|`, which returns L/2 at the
+      // start line and 0 on the OPPOSITE side of the lap — so it planted two
+      // masts 26 m and 22 m from the start line and cut a 38 m hole in the
+      // lighting 2.5 km away. It skipped exactly two masts either way, so the
+      // count in the console was identical and `assertStartClear` stayed quiet
+      // (a mast stands 16 m off the tarmac and never enters the keep-clear
+      // volume, which is what that check guards). Nothing in the frame said so
+      // either: the hole is filled by its neighbours' overlapping pools.
+      //
+      // Written the boring way instead, because the clever way was wrong.
+      const dWrap = (((s - sStart) % L) + L) % L;
+      if (Math.min(dWrap, L - dWrap) < 38) { skipped++; continue; }
+
+      const lat = side * (f.hw + SETBACK);
+      const mx = f.p.x + f.r.x * lat, mz = f.p.z + f.r.z * lat;
+      // Multi-probe, not one sample: a single height under a 21 m mast is how
+      // the grandstand ended up hanging (see the PLACEMENT RULE in the header).
+      const g = this.footprintGround(mx, mz, 1.1, 1.1, 0, 3, 3);
+      const base = Math.min(g.min, this.shoulderY(fi, SETBACK));
+      // Ground climbing faster than the mast is tall: the rig would be a stub
+      // sticking out of a cut face, aimed at rock. Skip it — the neighbours'
+      // pools overlap by 20 m and close the gap on their own.
+      if (base > f.p.y + MAST_H * 0.42) { skipped++; continue; }
+
+      const headY = base + MAST_H;
+      const aimX = f.p.x, aimZ = f.p.z;
+
+      // ── the mast ──────────────────────────────────────────────────────
+      bm.identity();
+      bm.grime(base, 1.1, 0.5);
+      // Ground-cast concrete pad, then a tapered tube in two sections so the
+      // silhouette has a knee rather than reading as a drainpipe.
+      bm.cyl(mx, base - 0.4, mz, mx, base + 0.5, mz, 0.62, 0.56, 12, dark, true, true);
+      bm.cyl(mx, base + 0.35, mz, mx, base + MAST_H * 0.55, mz, 0.40, 0.28, 10, galv, false, false);
+      bm.grime(null);
+      bm.cyl(mx, base + MAST_H * 0.55, mz, mx, headY, mz, 0.28, 0.20, 10, galv, false, false);
+
+      // ── the headframe ─────────────────────────────────────────────────
+      // A cross-beam carrying two rows of four projectors, cantilevered back
+      // over the carriageway so the beams rake ACROSS the road rather than
+      // straight down it. The frame is authored in the road's own basis, so it
+      // stays square to the track through a corner.
+      const inX = -f.r.x * side, inZ = -f.r.z * side;      // toward the road
+      const frameW = 5.2;
+      const armLen = 2.2;
+      const fx = mx + inX * armLen, fz = mz + inZ * armLen;
+      // cantilever arm + its stay
+      bm.cyl(mx, headY - 0.5, mz, fx, headY - 0.2, fz, 0.20, 0.16, 8, galv, false, true);
+      bm.cyl(mx, headY - 3.4, mz, (mx + fx) * 0.5, headY - 0.55, (mz + fz) * 0.5,
+        0.10, 0.10, 6, galv, false, true);
+      // the beam itself, along the road tangent
+      bm.cyl(fx - f.t.x * frameW * 0.5, headY, fz - f.t.z * frameW * 0.5,
+        fx + f.t.x * frameW * 0.5, headY, fz + f.t.z * frameW * 0.5,
+        0.155, 0.155, 8, galv, true, true);
+      bm.cyl(fx - f.t.x * frameW * 0.42, headY - 0.85, fz - f.t.z * frameW * 0.42,
+        fx + f.t.x * frameW * 0.42, headY - 0.85, fz + f.t.z * frameW * 0.42,
+        0.13, 0.13, 8, galv, true, true);
+      for (const u of [-0.42, 0, 0.42]) {
+        bm.cyl(fx + f.t.x * frameW * u, headY - 0.85, fz + f.t.z * frameW * u,
+          fx + f.t.x * frameW * u, headY, fz + f.t.z * frameW * u, 0.07, 0.07, 6, galv);
+      }
+
+      // ── the projectors ────────────────────────────────────────────────
+      // Eight heads in two rows, each aimed at a DIFFERENT point down the road
+      // so the cluster covers the pool rather than all eight pointing at one
+      // spot. That is also why the rig reads as a rig from the cockpit: the
+      // heads visibly fan.
+      for (let row = 0; row < 2; row++) {
+        const ry = headY - (row === 0 ? 0.05 : 0.90);
+        for (let c = 0; c < 4; c++) {
+          const u = (c - 1.5) / 1.5 * 0.44;
+          const px = fx + f.t.x * frameW * u, pz = fz + f.t.z * frameW * u;
+          // Aim: down the road by ±reach/2 and across to the far kerb, so the
+          // two rows between them cover entry and exit of the pool.
+          const along = (row === 0 ? 1 : -1) * (step * 0.30) + u * step * 0.5;
+          const tx = aimX + f.t.x * along + inX * (f.hw * 0.35);
+          const tz = aimZ + f.t.z * along + inZ * (f.hw * 0.35);
+          this.basis(_m4, px, ry, pz, tx - px, f.p.y - ry, tz - pz);
+          this.inst.push('floodHead', _m4);
+        }
+      }
+
+      // A 1.2 m concrete pad beside a 300 km/h carriageway is a barrier. It sits
+      // 12 m out, i.e. behind the guardrail everywhere the guardrail exists, so
+      // this only ever bites where it is genuinely reachable.
+      this.pushBarrierBox(mx, mz, 0.66, 0.66, Math.atan2(f.t.x, f.t.z), 0.9, 0.45);
+
+      this.floodlights.push({
+        headX: fx, headY, headZ: fz,
+        aimX, aimZ, roadY: f.p.y,
+        // 1.8× the spacing, so five rigs light every point and the sum along
+        // the road is flat to 2.6 %. A pool the length of the spacing bands the
+        // circuit light and dark every 24 m — see FLOOD_IRR_REF in
+        // `render/Environment.ts` for the arithmetic.
+        reach: step * 1.8,
+        // The carriageway, the verge and the barrier line — and then it stops,
+        // about 4 m short of the masts themselves. Lighting the run-off matters
+        // (a car that leaves the road still has to be visible) but lighting the
+        // landscape does not: measured at `hw + 13`, the grass either side came
+        // back BRIGHTER than the road it was supposed to frame. The masts stay
+        // outside their own pools, which is correct — a floodlight pylon is a
+        // dark silhouette against the sky at every circuit in the world.
+        spread: f.hw + 9,
+        tanX: f.t.x, tanZ: f.t.z,
+        power: 1,
+      });
+      placed++;
+    }
+    bm.identity();
+
+    // A floodlit circuit with a dark half is worse than an unlit one, and the
+    // skip rule above is the only thing that can produce that. Say so, with the
+    // number, rather than leaving it to a screenshot.
+    if (skipped > placed * 0.12) {
+      console.warn(`[props] floodlights: ${skipped} of ${placed + skipped} masts skipped`
+        + ' (no ground, or inside the start complex) — the lit band may have gaps');
+    }
+  }
+
   // ───────────────────────────────────────── start / finish
 
   private startS() {
@@ -7461,7 +7805,23 @@ export class Props {
 
     // ── day/night emissive switch ───────────────────────────────────────────
     const daylight = ctx.env ? ctx.env.state.daylight : 1;
-    const night = 1 - smoothstep(0.04, 0.34, daylight);
+    // A FLOODLIT VENUE IS NOT A DARK ROAD.
+    //
+    // Everything below flares on `night`, which is the right curve for a rural
+    // circuit lit only by headlights: retroreflective sheeting returns the beam
+    // straight to the driver and a sign genuinely is the brightest thing in that
+    // frame. Under 840 projectors it is not — the sheeting is being lit from
+    // above by a source that is nowhere near the eye, so its retroreflective
+    // gain does not apply, and stacking a x7 retro flare on top of the flood
+    // term is what turned the start gantry's HORIZON DRIVE / THORNBURY CIRCUIT
+    // banner into an illegible white smear and every hoarding into a blown bar.
+    // Backing the retro gain off by the local flood irradiance leaves an
+    // ordinary, correctly-lit, LEGIBLE sign face under lights and changes
+    // nothing at all on a circuit that has none.
+    const floodLocal = ctx.env
+      ? ((ctx.env as unknown as { floodIrradianceHere?: () => number }).floodIrradianceHere?.() ?? 0)
+      : 0;
+    const night = (1 - smoothstep(0.04, 0.34, daylight)) * (1 - 0.82 * clamp(floodLocal, 0, 1));
     if (Math.abs(night - this.lastNight) > 0.004) {
       this.lastNight = night;
       // Retroreflective gain: signs flare only when the camera faces them.
@@ -7476,6 +7836,13 @@ export class Props {
       lamp.emissiveIntensity = 0.15 + night * 9.0;
       const lit = this.mats.entry('lit').mat as THREE.MeshStandardMaterial;
       lit.emissiveIntensity = 0.04 + night * 2.6;
+      // Metal-halide projectors, driven far harder than a street lamp's 9.0.
+      // They are the only emitter in this world that has to survive being 400 m
+      // away and two pixels across, which is what draws the far side of a night
+      // circuit; below about 12 they stop reaching the bloom threshold and the
+      // opposite straight goes dark even though its road is lit.
+      const flood = this.mats.entry('floodLens').mat as THREE.MeshStandardMaterial;
+      flood.emissiveIntensity = 0.05 + night * 16.0;
       if (this.poolMat) this.poolMat.opacity = night * 0.42;
       if (this.coneMat) this.coneMat.opacity = night * 0.055;
     }
