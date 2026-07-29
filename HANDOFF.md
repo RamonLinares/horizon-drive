@@ -159,6 +159,8 @@ the dev server on port 5199.
 | `probe19.mjs` | **clean shader-program census** (no toggling — see §6) |
 | `probe20/21.mjs` | tone-mapping/light-count stability; **cache-key diffing** |
 | `probe23/24/25.mjs` | pop-in detector; bounding-volume audit; world- vs screen-locked test |
+| `probe96.mjs` | **venue-layer cost, A/B across two origins.** Two vite servers over two git worktrees, one pristine at HEAD; alternating slots, even round count, governor pinned, and it FAILS if the arms' drawing buffers differ. Reports ms. |
+| `probe97.mjs` | **the run-off and ground gate.** Hashes the 2048² heightfield, the corridor mask and every road vertex on all four layouts to prove the road courses are untouched; then measures the circuit envelope's width, planarity and grip. |
 
 ### The one that generalises
 
@@ -412,21 +414,21 @@ awarded). The four-lens circuits/menu review scored **5.5/10**, 52 findings,
 3 blockers. Neither is AAA and the standing assessment in §5 still holds: the
 remaining gap is authored art content.
 
-## In flight when this session ended
+## The venue work — FINISHED 2026-07-29, commit `6ef9a90`
 
-`Workflow wpj8eod1x` — turning the two F1 circuits into real motorsport venues
-(grandstands, continuous barriers + debris fencing, gravel/sand run-off, pit
-complex, per-circuit venue style). Split into a run-off/terrain engineer and a
-track-furniture engineer on disjoint files, then two art directors iterating.
-If it did not finish, resume from its script under `workflows/scripts/`.
+`Workflow wpj8eod1x` did **not** finish. Both engineers were cut off mid-file
+and left the tree broken: `Props.ts` called five `buildVenue*` methods that did
+not exist (5 `tsc` errors), `RoadNetwork.ts` was never touched at all, and
+`Terrain.flattenCorridor`'s variable path claimed cells correctly but then
+shaped the batter with the scalar width, so the envelope was inert. It has since
+been completed and committed — see §11 below for what shipped and what did not.
 
 ## What is missing, in priority order
 
-1. **Venue infrastructure** (in flight above). The player's words: "the f1
-   circuit scenery looks like the previous circuits, I was expecting something
-   like Montmeló, Suzuka, Silverstone". The layouts are F1-shaped; the venue is
-   not. THE GROUND MATTERS MOST — Terrain grades embankments hard against the
-   tarmac, which is why it reads as a road however much furniture is added.
+1. ~~**Venue infrastructure**~~ — **done**, see §11. The one piece still open is
+   the run-off's visible MATERIAL: it is graded, gripped and clear of
+   vegetation, but a sealed apron reads as dirt rather than asphalt. That wants
+   RoadNetwork's fourth ribbon, which does not exist.
 2. **Main screen is 4/10** — "a form, not a front end". It has no hero; an empty
    right half where the car should be. The strongest fix is rendering the actual
    car on a turntable with the real renderer.
@@ -492,3 +494,101 @@ USER_BUGS #1 (reversed controls) and the lane-keeping assist, which corrected
 *away* from the centreline. Both were derived from the HANDEDNESS block rather
 than measured. **Establish any lateral sign empirically** — park the car a known
 distance off centre, print the sign, confirm the offset shrinks.
+
+---
+
+# §11 — The venue layer (2026-07-29, commit `6ef9a90`)
+
+What a permanent circuit is, and how it is kept from touching the road courses.
+
+## The shape of it
+
+`circuits.ts` publishes a `VenueProfile` per layout — `road` or `circuit`, plus
+the envelope widths, the earthwork limits and the speed above which run-off is
+sealed rather than gravel. Four consumers read it and nothing else knows:
+
+- **Terrain** grades a per-station, per-SIDE bench with a 2 % drainage crossfall
+  and its own corridor-mask width, and reads an authored surface overlay.
+- **RoadNetwork** measures how much of the asked-for envelope the land will
+  accept, writes it onto the corridor points, and paints the run-off surfaces.
+- **Props** resolves the barrier line from that envelope and builds everything
+  that stands on it; the road-course layer is suppressed and that pays for it.
+- **Scatter** stops vegetating a sealed apron or a gravel trap.
+
+## Three things here that are worth reusing
+
+**1. Switch on PRESENCE, never on value.** `flattenCorridor` takes the
+per-station path only when a point carries an `envelope` field. `RoadNetwork`
+already wrote a per-point `halfWidth` on every layout, so keying off *that*
+would have quietly moved both road courses onto new code. Because nothing writes
+`envelope` unless the venue is a circuit, the road-course path is the code that
+shipped — expression for expression, in the same order — and `probe97` can
+demand a **bit-identical** heightfield rather than a similar-looking one. It
+passes: `ashcombe-gp` and `ashcombe-club` match the pre-change baseline on the
+2048² heightfield, the corridor mask and every road vertex.
+
+**2. Charge the MARGINAL cost, not the absolute one.** The envelope stops where
+holding the ground flat costs more earthwork than a builder would move. The
+first version measured absolute deviation from the corridor datum — but the road
+already stands in its own cut or fill (mean 19.9 m on Ashcombe GP), so the test
+tripped on the very first probe and returned the bare roadway. Marchbank came
+back with a 9.97 m median envelope: no venue at all, and it looked like the
+terrain simply refusing. Measuring the extra depth *beyond what the road had
+already committed to* gives 21.2 m.
+
+**3. A metric authored for the old world will fail the new one correctly built.**
+`probe97`'s flatness gate measured levelness against the centreline, which was
+right while the bench was 8 m wide and dead level. The bench now carries a 2 %
+crossfall by design — a 55 m dead-level apron does not drain — so a correctly
+built 48 m run-off is legitimately 0.8 m low at its edge and the gate scored it
+as a failure. It now removes the design crossfall and measures PLANARITY, which
+is what a car crossing at 200 km/h actually cares about. **Before believing a
+regression, check the instrument still measures the thing.**
+
+## Two bugs probe97 caught that a screenshot never would
+
+- **No gravel anywhere.** The sealed-vs-gravel test read the *approach
+  straight's* speed, which is pinned at the top-speed cap on every straight, so
+  every corner tested as fast and the entire lap sealed. The discriminator is
+  the corner's own speed. Symptom in the data: `surfaces` listed `Asphalt` and
+  no `Sand` on either circuit.
+- **The braking zones were just the tightest corners.** Same flat value ranked
+  them. `RoadNetwork` now forward-integrates an achievable speed round the lap
+  under a bounded acceleration, so a short chute between two hairpins no longer
+  reads as a 324 km/h approach.
+
+## Measured
+
+1920×1080, matched drawing buffers, 4 alternating rounds, governor pinned:
+
+```
+before  34.85 ms   391 draws   93 programs
+after   36.55 ms   369 draws   84 programs
+Δ       +1.70 ms   −22 draws   −9 programs
+```
+
+Draws, triangles and programs all go DOWN — the suppressed road-course layer is
+larger than the venue that replaces it — and the +1.7 ms is fill, which is what
+the file's own comment predicts of 13 km of alpha-tested double-sided debris
+fence. Note the first run at 2 rounds reported +3.73 ms with the two slots
+disagreeing in SIGN; four rounds was the minimum that produced a consistent one.
+
+```
+envelope   marchbank  med 21.2 m  p90 33.0  max 42.7   66 % of the lap ≥ 20 m
+           thornbury  med 22.3 m  p90 39.7  max 53.2   83 % ≥ 20 m, 4 % ≥ 50 m
+flatness   99.8–100 % planar to 0.55 m once the design crossfall is removed
+surfaces   Sand (grip 0.48 / drag 3.40) and Asphalt both present, both gripped
+```
+
+## What did NOT ship
+
+The run-off has no distinct **material**. It is graded, it is flat, it grips
+correctly and nothing grows on it, but the terrain splat paints it as the graded
+corridor — so a sealed apron reads as dirt rather than asphalt, and a gravel trap
+reads as dirt rather than pea gravel. The overlay is CPU-side by design; the
+visible run-off was always meant to be a fourth ribbon in `buildRibbons`
+alongside road/verge/kerb, and that ribbon does not exist. It is the single
+highest-value remaining item on the two circuits.
+
+Also untouched: `VenueProfile.barrierHeight` / `fenceHeight` are published but
+`Props` uses its own `V_*` constants; wire them if a layout ever wants to differ.
