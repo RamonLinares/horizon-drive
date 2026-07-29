@@ -907,6 +907,8 @@ export class Terrain implements ITerrain {
 
   private readonly heightTex: THREE.DataTexture;
   private readonly dataTex: THREE.DataTexture;
+  /** Venue surface overlay for the splat. 1x1 zero until something paints. */
+  private surfTex: THREE.DataTexture;
   private readonly biomeTex: THREE.DataTexture;
   private readonly farTex: THREE.DataTexture;
   private readonly farDataTex: THREE.DataTexture;
@@ -1006,6 +1008,27 @@ export class Terrain implements ITerrain {
     this.dataTex.anisotropy = ctx.quality.anisotropy;
     this.dataTex.needsUpdate = true;
 
+    // ── the venue surface overlay, on the GPU.
+    //
+    // Starts as a single zero texel and stays that way on every layout that
+    // paints nothing — which is every road course. `paintSurface` allocates the
+    // real thing and `uploadSurf` swaps it in, once, at boot. One extra sampler
+    // and one texture fetch in `terrainShade`; the branch behind it is never
+    // taken while this is 1×1.
+    //
+    // NEAREST, and deliberately: the byte is a CLASS, not a quantity. Linear
+    // filtering would interpolate "gravel" and "mown" into "sealed" along every
+    // boundary. The shader dithers the edge with value noise instead, which is
+    // what a real trap's edge looks like where cars have dragged gravel out.
+    this.surfTex = new THREE.DataTexture(
+      new Uint8Array(1), 1, 1, THREE.RedFormat, THREE.UnsignedByteType,
+    );
+    this.surfTex.magFilter = THREE.NearestFilter;
+    this.surfTex.minFilter = THREE.NearestFilter;
+    this.surfTex.generateMipmaps = false;
+    this.surfTex.wrapS = this.surfTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.surfTex.needsUpdate = true;
+
     this.biomeTex = new THREE.DataTexture(
       this.biome, BIOME_RES, BIOME_RES, THREE.RGBAFormat, THREE.UnsignedByteType,
     );
@@ -1036,6 +1059,7 @@ export class Terrain implements ITerrain {
     this.material = new TerrainMaterial({
       heightTex: this.heightTex,
       dataTex: this.dataTex,
+      surfTex: this.surfTex,
       biomeTex: this.biomeTex,
       farTex: this.farTex,
       farDataTex: this.farDataTex,
@@ -1656,6 +1680,32 @@ export class Terrain implements ITerrain {
         }
       }
     }
+    this.uploadSurf();
+  }
+
+  /**
+   * Publish the surface overlay to the splat.
+   *
+   * Called at the end of every `paintSurface`, which is a handful of times at
+   * boot and never again. Re-uploading a 2048² R8 texture per call is 4 MB a
+   * time and would matter if this were per-frame; it is not, and the
+   * alternative — a dirty-rect union — is more code than the whole feature.
+   */
+  private uploadSurf(): void {
+    const S = this.surf;
+    if (!S) return;
+    if (this.surfTex.image.width !== this.res) {
+      this.surfTex.dispose();
+      this.surfTex = new THREE.DataTexture(
+        S, this.res, this.res, THREE.RedFormat, THREE.UnsignedByteType,
+      );
+      this.surfTex.magFilter = THREE.NearestFilter;
+      this.surfTex.minFilter = THREE.NearestFilter;
+      this.surfTex.generateMipmaps = false;
+      this.surfTex.wrapS = this.surfTex.wrapT = THREE.ClampToEdgeWrapping;
+      this.material.setSurfTex(this.surfTex);
+    }
+    this.surfTex.needsUpdate = true;
   }
 
   /**

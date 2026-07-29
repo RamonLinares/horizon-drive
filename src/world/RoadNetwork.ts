@@ -388,6 +388,26 @@ const SHOULDER_FALL = 0.02;
  * and showed as a bright sliver of terrain between tarmac and verge.
  */
 const VERGE_FALL = 0.45;
+/**
+ * …and on a permanent circuit, where it must be ~nothing.
+ *
+ * The player: "there should not be any height difference between the road
+ * pavement and the sides of the road (sometimes here I see that the road is
+ * slightly higher than its surroundings, that would break F1 cars)".
+ *
+ * He has identified the constant above. A public road stands proud of its
+ * verge — that step is drainage, and `VERGE_FALL` is the headroom the corridor
+ * grading reserves below the roadway so the ditch has somewhere to go. A
+ * circuit has no ditch: the run-off is a continuation of the racing surface and
+ * a car leaves the track across it at 250 km/h. 45 cm of step would tear the
+ * floor off.
+ *
+ * 2 cm, plus Terrain's own 6 cm `CORRIDOR_DROP`, leaves ~8 cm — enough that the
+ * verge ribbon still sits above the heightfield everywhere (the rule that
+ * cannot bend, see the floor clamp in the verge pass) and far below anything
+ * the eye reads as a step.
+ */
+const VERGE_FALL_CIRCUIT = 0.02;
 
 /** Frame table resolution, metres. */
 const FRAME_DS = 2;
@@ -1213,7 +1233,16 @@ export function buildRibbons(
   path: RoadPath,
   tier: Tier,
   sampleHeight: (x: number, z: number) => number,
+  /**
+   * Permanent circuit. Drops the asphalt edge lip and flattens the verge's
+   * ditch section, so the track meets its run-off flush. Default false, so
+   * every road course builds exactly the ribbon that shipped.
+   */
+  circuit = false,
 ): ChunkGeometry[] {
+  /** No lip on a circuit: the tarmac may not stand proud of the run-off. */
+  const edgeLip = circuit ? 0 : EDGE_LIP;
+  const vergeFall = circuit ? VERGE_FALL_CIRCUIT : VERGE_FALL;
   const tess = TESS[tier];
   const nChunks = clamp(Math.round(path.length / CHUNK_LEN), 12, 48);
   const chunkLen = path.length / nChunks;
@@ -1290,11 +1319,11 @@ export function buildRibbons(
         let dy: number, slope: number;   // slope = dY/dlat, for the analytic normal
         if (isL || isR) {
           const over = Math.abs(lat) - hw - LIP_W;
-          dy = -crown - EDGE_LIP - SHOULDER_FALL * over;
+          dy = -crown - edgeLip - SHOULDER_FALL * over;
           slope = -Math.sign(lat) * SHOULDER_FALL;
         } else if (isLipL || isLipR) {
-          dy = -crown - EDGE_LIP;
-          slope = (-Math.sign(lat) * EDGE_LIP) / LIP_W * 0.5;
+          dy = -crown - edgeLip;
+          slope = (-Math.sign(lat) * edgeLip) / LIP_W * 0.5;
         } else {
           dy = -crown * u * u;
           slope = (-2 * crown * u) / hw;
@@ -1424,6 +1453,24 @@ export function buildRibbons(
           // the ground clamp below could make here.
           if (k === 0) { _vy[0] = baseY; _vt[0] = 0; continue; }
           const f = clamp(m / outW, 0, 1);
+          // ── a circuit's run-off is a PLANE, not a roadside.
+          //
+          // No hardcore ramp, no drainage ditch, no spoil berm — every one of
+          // those is a feature of a public road's edge and every one of them is
+          // a step or a hole a car crossing at 250 km/h would find. The apron
+          // simply carries the bench's own 2 % drainage crossfall out from the
+          // shoulder, and the floor clamp below still keeps it above the
+          // heightfield.
+          if (circuit) {
+            let yc = baseY - m * 0.02;
+            _v4.set(baseX, 0, baseZ).addScaledVector(R, sgn * m);
+            const gc = sampleHeight(_v4.x, _v4.z) + 0.045;
+            if (yc < gc) yc = gc;
+            if (yc > baseY) yc = baseY;
+            _vy[k] = yc;
+            _vt[k] = 0;
+            continue;
+          }
           const ramp = baseY - Math.min(m, 1.0) * 0.045;
           let y = lerp(ramp, groundY, smoothstep(0, 1, f));
           const tr = clamp(1 - Math.abs(m - dCentre) / dWidth, 0, 1);
@@ -1612,6 +1659,8 @@ export class RoadNetwork implements IRoadNetwork {
     this.gradeTerrain();
 
     this.mats = createRoadMaterials(ctx, this.length);
+    // A circuit is one carriageway with no lanes in it.
+    this.mats.setCircuit(this.venue.style === 'circuit');
     this.build();
 
     this.object.name = 'road';
@@ -1892,7 +1941,16 @@ export class RoadNetwork implements IRoadNetwork {
         for (let i = 0; i <= n; i++) {
           const j = i % n;
           this.path.sample(j * step, s, null);
-          const road = s.halfWidth + SHOULDER_W + VERGE_W;
+          // ── the band starts at the TARMAC EDGE, not at the verge edge.
+          //
+          // It used to start at `halfWidth + SHOULDER_W + VERGE_W`, which left a
+          // ~3.8 m unpainted ring hugging the road all the way round the lap.
+          // Nothing claimed it, so `Scatter` was free to plant in it — and a
+          // sapling one metre off the racing line is precisely what the player
+          // objected to. Painting under the built ribbon costs nothing: it is
+          // covered by geometry and only the physics and the planting gate ever
+          // read it.
+          const road = s.halfWidth + SHOULDER_W * 0.5;
           const outer = Math.max(road, env[j]);
           // Mown grass is the base and covers the whole envelope; the sealed
           // and gravel bands cover only where that code is in force.
@@ -1931,6 +1989,7 @@ export class RoadNetwork implements IRoadNetwork {
    */
   private gradeTerrain(): void {
     const t = this.ctx.terrain as unknown as Record<string, unknown>;
+    const circuitVenue = this.venue.style === 'circuit';
     const step = 6;
     const n = Math.max(8, Math.round(this.length / step));
     const pts: THREE.Vector3[] = [];
@@ -1957,7 +2016,13 @@ export class RoadNetwork implements IRoadNetwork {
       const crown = s.halfWidth * CROWN;
       const arm = s.halfWidth + SHOULDER_W;
       const bankDrop = Math.abs(Math.sin(s.banking)) * arm;
-      const y = s.position.y - crown - EDGE_LIP - SHOULDER_FALL * SHOULDER_W - bankDrop - VERGE_FALL;
+      // Same two venue substitutions the ribbons make, and they MUST agree: the
+      // corridor datum is what the verge ribbon blends down to, so grading to
+      // a 45 cm drop while the ribbon expects 2 cm would put the ground back
+      // through the roadside.
+      const lipHere = circuitVenue ? 0 : EDGE_LIP;
+      const fallHere = circuitVenue ? VERGE_FALL_CIRCUIT : VERGE_FALL;
+      const y = s.position.y - crown - lipHere - SHOULDER_FALL * SHOULDER_W - bankDrop - fallHere;
       const p = new THREE.Vector3(s.position.x, y, s.position.z) as THREE.Vector3 &
         Record<string, number>;
       p.halfWidth = half;
@@ -2024,6 +2089,7 @@ export class RoadNetwork implements IRoadNetwork {
       this.path,
       this.ctx.quality.tier,
       (x, z) => this.ctx.terrain.sampleHeight(x, z),
+      this.venue.style === 'circuit',
     );
     for (let c = 0; c < chunks.length; c++) {
       const ch = chunks[c];

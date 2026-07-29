@@ -367,6 +367,7 @@ function beginVertex(withVaryings: boolean): string {
 
 const GLSL_FRAG_PARS = /* glsl */ `
 uniform sampler2D tTerrainData;      // rg = unit-normal xz, b = curvature, a = road corridor
+uniform sampler2D tTerrainSurf;      // r*255 = venue surface: 0 none 1 sealed 2 gravel 3 mown
 uniform sampler2D tTerrainFarData;   // rg = far-field unit-normal xz
 uniform sampler2D tTerrainBiome;     // r = moisture-corrected aridity, g = rockiness, b = colour var, a = alluvium
 uniform sampler2DArray tTerrainAlbedo;
@@ -436,6 +437,10 @@ vec3 tnPZ_( vec3 n, float s ) { return vec3( n.x, n.y, n.z * s ); }
 
 // Results of terrainShade(), consumed by the patched three chunks below.
 vec3 gTCol = vec3( 0.5 );
+// Authored venue ground: albedo tint and roughness offset. Identity on every
+// layout that paints nothing, which is every road course.
+vec3 gSurfTint = vec3( 1.0 );
+float gSurfRough = 0.0;
 float gTRough = 1.0;
 float gTAO = 1.0;
 vec3 gTNormalView = vec3( 0.0, 0.0, 1.0 );
@@ -572,6 +577,46 @@ void terrainShade() {
   // masses instead of either texture tiling an entire cutting.
   w[ 5 ] = ( cliff * 2.1 + steep * 0.30 * smoothstep( 0.30, 0.70, midV ) )
          * ( 0.55 + 0.90 * midV );
+
+  // ── AUTHORED GROUND OVERRIDES THE BIOME CASCADE ─────────────────────────
+  //
+  // The venue layer paints a surface class into a CPU overlay so the physics
+  // knows a gravel trap from a hillside. This is the same byte reaching the
+  // shader, so the eye knows too. The player, on the F1 layouts: "we need
+  // better textures for the terrains besides the road" -- a graded run-off that
+  // still shades as dry alpine scrub is a road with a wide verge.
+  //
+  //   1 SEALED  asphalt run-off. Rock, dark and desaturated by gSurfTint.
+  //   2 GRAVEL  an FIA pea-gravel trap. Gravel plus sand, kept bright and warm
+  //             so it separates from the tarmac at a glance -- that contrast is
+  //             the whole point of a trap.
+  //   3 MOWN    grass, forced, whatever the altitude and biome think.
+  //
+  // The cell is 1.95 m, so the boundary is soft. It is dithered against the
+  // same value noise the rest of this shader uses rather than being stepped,
+  // which reads as the ragged edge a real trap has where cars have dragged
+  // gravel onto the seal -- better than the geometrically exact line a mesh
+  // would give.
+  float vSurf = texture( tTerrainSurf, duv ).r * 255.0;
+  if ( vSurf > 0.5 ) {
+    float edge = ( tVal_( wp.xz * 0.55 ) - 0.5 ) * 0.55;
+    float sealed_ = smoothstep( 0.55, 1.45, vSurf + edge );
+    float trap = smoothstep( 1.55, 2.45, vSurf + edge ) * ( 1.0 - smoothstep( 2.55, 3.45, vSurf + edge ) );
+    float mown = smoothstep( 2.55, 3.45, vSurf + edge );
+    float any = max( sealed_, max( trap, mown ) );
+    float g0 = w[ 0 ], g3 = w[ 3 ], g4 = w[ 4 ], g2 = w[ 2 ];
+    w[ 0 ] = mix( g0, mown * 1.0 + trap * 0.04, any );
+    w[ 1 ] = mix( w[ 1 ], 0.0, any );
+    w[ 2 ] = mix( g2, sealed_ * 1.0, any );
+    w[ 3 ] = mix( g3, trap * 0.72 + sealed_ * 0.10, any );
+    w[ 4 ] = mix( g4, trap * 0.48, any );
+    w[ 5 ] = mix( w[ 5 ], 0.0, any );
+    gSurfTint = mix( vec3( 1.0 ),
+      sealed_ * vec3( 0.44, 0.445, 0.455 )
+      + trap * vec3( 1.16, 1.06, 0.86 )
+      + mown * vec3( 0.86, 0.96, 0.80 ), any );
+    gSurfRough = mix( 0.0, sealed_ * -0.14 + trap * 0.12, any );
+  }
 
   float wsum = 1e-4;
   for ( int i = 0; i < ${TERRAIN_LAYERS}; i++ ) { w[ i ] = max( w[ i ], 0.0 ); wsum += w[ i ]; }
@@ -997,8 +1042,9 @@ void terrainShade() {
   // Scale by the max channel rather than clipping each one — a per-channel
   // min() on a bright warm surface eats red first and swings the hue green,
   // which is exactly the failure mode the extra variation above would provoke.
+  col *= gSurfTint;
   gTCol = col / max( max( max( col.r, col.g ), col.b ), 1.0 );
-  gTRough = clamp( rough, 0.035, 1.0 );
+  gTRough = clamp( rough + gSurfRough, 0.035, 1.0 );
   gTAO = clamp( ao, 0.0, 1.0 ) * ( 1.0 - 0.16 * bowl );
   gTNormalView = normalize( ( viewMatrix * vec4( N, 0.0 ) ).xyz );
 }
@@ -1009,6 +1055,12 @@ void terrainShade() {
 export interface TerrainMaterialParams {
   heightTex: THREE.Texture;
   dataTex: THREE.Texture;
+  /**
+   * Venue surface overlay, R8, one texel per heightfield cell. A 1×1 zero
+   * texture on a road course — nothing paints into it there, so the branch in
+   * `terrainShade` is never taken and the shading is what shipped.
+   */
+  surfTex: THREE.Texture;
   biomeTex: THREE.Texture;
   /** Coarse scenery heightfield covering the quadtree root (R32F, nearest). */
   farTex: THREE.Texture;
@@ -1057,6 +1109,7 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
     this.u = {
       tTerrainHeight: { value: p.heightTex },
       tTerrainData: { value: p.dataTex },
+      tTerrainSurf: { value: p.surfTex },
       tTerrainBiome: { value: p.biomeTex },
       tTerrainFar: { value: p.farTex },
       tTerrainFarData: { value: p.farDataTex },
@@ -1194,6 +1247,17 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
    * darkening, puddle growth); `rain` is the instantaneous rate (ripples).
    * Allocation-free.
    */
+  /**
+   * Swap in the venue surface overlay once `Terrain` has allocated the real
+   * one. Boot only; the 1×1 placeholder it replaces is what every road course
+   * keeps for the life of the session.
+   */
+  setSurfTex(tex: THREE.Texture) {
+    this.u.tTerrainSurf.value = tex;
+    this.needsUpdate = true;
+    this.depth.needsUpdate = true;
+  }
+
   setWeather(rain: number, groundWetness: number, time: number) {
     const w = this.u.uTerrainWet.value as THREE.Vector4;
     w.x = groundWetness;

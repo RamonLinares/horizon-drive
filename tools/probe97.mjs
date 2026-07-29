@@ -173,6 +173,7 @@ for (const id of LIST) {
     const N = Math.floor(L / 20);
     const envHist = [];
     let flatOk = 0, flatN = 0, worst = 0, worstS = 0;
+    let stepSum = 0, stepN = 0, stepMax = -Infinity, stepMaxS = 0;
     const surfCount = {};
     const surfNames = ['Asphalt', 'Dirt', 'Grass', 'Gravel', 'Sand', 'Water', 'Kerb'];
     const byGrip = {};
@@ -186,6 +187,23 @@ for (const id of LIST) {
       for (const side of [-1, 1]) {
         const e = envAt ? envAt(s, side) : sample.halfWidth + 4.21;
         if (side === 1) envHist.push(e);
+        // ── THE STEP AT THE TARMAC EDGE.
+        //
+        // The player: "there should not be any height difference between the
+        // road pavement and the sides of the road... that would break F1 cars".
+        // This is that number. `py` is the centreline; the edge sits one crown
+        // (1 % of the half-width) below it, and the ground is probed just
+        // outside the built verge ribbon so the ribbon's own section is not
+        // what is being measured.
+        {
+          const edgeY = py - sample.halfWidth * 0.010;
+          const m = sample.halfWidth + 4.0;
+          const gx = px + sample.right.x * side * m;
+          const gz = pz + sample.right.z * side * m;
+          const st = edgeY - terrain.sampleHeight(gx, gz);
+          stepSum += st; stepN++;
+          if (st > stepMax) { stepMax = st; stepMaxS = s; }
+        }
         // ── FLATNESS IS PLANARITY, NOT LEVELNESS.
         //
         // This used to be |h − centrelineY| < 1.2 m, which was right while the
@@ -231,6 +249,11 @@ for (const id of LIST) {
       fracOver34: +(envHist.filter((v) => v >= 34).length / envHist.length).toFixed(3),
       fracOver50: +(envHist.filter((v) => v >= 50).length / envHist.length).toFixed(3),
     };
+    out.edgeStep = {
+      mean: +(stepN ? stepSum / stepN : 0).toFixed(3),
+      max: +(stepMax === -Infinity ? 0 : stepMax).toFixed(3),
+      maxS: Math.round(stepMaxS),
+    };
     out.flatFrac = +(flatN ? flatOk / flatN : 0).toFixed(4);
     out.flatWorst = +worst.toFixed(2);
     out.flatWorstS = Math.round(worstS);
@@ -269,6 +292,8 @@ for (const id of LIST) {
   console.log(`   envelope  ${data.hasEnvelope ? 'per-station' : 'LEGACY (halfWidth + 4.21)'} — ` +
     `min ${e.min}  p10 ${e.p10}  med ${e.median}  p90 ${e.p90}  max ${e.max} m ` +
     `[>=20 ${(e.fracOver20 * 100).toFixed(0)}%  >=34 ${(e.fracOver34 * 100).toFixed(0)}%  >=50 ${(e.fracOver50 * 100).toFixed(0)}%]`);
+  console.log(`   edge step tarmac stands ${data.edgeStep.mean} m proud of the ground beside it ` +
+    `(worst ${data.edgeStep.max} m at s=${data.edgeStep.maxS})`);
   console.log(`   flatness  ${(data.flatFrac * 100).toFixed(1)} % planar to 0.55 m after removing the 2 % crossfall ` +
     `(worst ${data.flatWorst} m at s=${data.flatWorstS})`);
   console.log(`   surfaces  ${JSON.stringify(data.envSurfaces)}`);

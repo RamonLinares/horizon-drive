@@ -3712,26 +3712,45 @@ export class Scatter {
    * Terrain gate shared by every placement pass. Writes the surface sample into
    * the module scratch and returns false when the spot is unusable.
    */
-  private groundOk(x: number, z: number, minSlope: number, minAlt: number, maxAlt: number): boolean {
+  private groundOk(
+    x: number, z: number, minSlope: number, minAlt: number, maxAlt: number,
+    /**
+     * True for low ground cover — grass rings, tufts. Mown run-off IS grass and
+     * must keep them, or the envelope becomes bare dirt. Everything with a
+     * SILHOUETTE (tree, bush, windbreak, rock) leaves this false and is
+     * rejected from the envelope outright.
+     */
+    cover = false,
+  ): boolean {
     this.ctx.terrain.sampleSurface(x, z, _surf);
     if (_surf.normal.y < minSlope) return false;
     if (_surf.height < minAlt || _surf.height > maxAlt) return false;
     const s = _surf.surface;
     if (s === SurfaceType.Water || s === SurfaceType.Asphalt || s === SurfaceType.Kerb) return false;
-    // ── nothing grows on a run-off.
+    // ── NOTHING grows inside a venue envelope. Not a bush, not a sapling.
+    //
+    // The player, on the F1 layouts: "I see sometimes bushes or trees growing
+    // between the tarmac and the wall, there should not be anything, that is
+    // too dangerous for the F1 cars!" He is right, and it is a safety rule
+    // rather than a styling one — the graded envelope is run-off, and a car
+    // arriving at 250 km/h has to be able to cross all of it.
+    //
+    // The first version of this rejected only codes 1 and 2 (sealed apron and
+    // gravel trap) and left code 3 alone, on the reasoning that mown grass
+    // should keep its ground cover. But code 3 is the whole REST of the
+    // envelope, so every straight kept its trees — which is exactly what he saw.
+    // Any painted code now rejects; the mown look comes from the ground-cover
+    // rings, which do not come through here.
     //
     // `sampleSurface` cannot answer this on its own: a painted gravel trap
-    // reports `Sand` and so does a natural stream bed, which should absolutely
-    // still grow scrub. So ask whether the ground is AUTHORED. Codes 1 and 2
-    // (sealed apron, gravel trap) are swept bare every race weekend; code 3 is
-    // mown grass and keeps its ground cover, which is the whole point of it.
-    //
-    // Structural call, not a contract change — a terrain without it degrades to
-    // 0 and this is the behaviour that shipped.
+    // reports `Sand` and so does a natural stream bed that should keep its
+    // scrub. Structural call, not a contract change — a terrain without it
+    // degrades to 0, which is the behaviour that shipped.
     const t = this.ctx.terrain as unknown as { paintedAt?: (x: number, z: number) => number };
     if (typeof t.paintedAt === 'function') {
       const painted = t.paintedAt(x, z);
-      if (painted === 1 || painted === 2) return false;
+      // 3 is mown grass: cover may stand there, nothing taller may.
+      if (painted !== 0 && !(cover && painted === 3)) return false;
     }
     return true;
   }
@@ -4461,7 +4480,9 @@ export class Scatter {
       // setting where the sward starts; adding it back leaves a clean "metres
       // outside the painted edge" test.
       if (this.roadClear(x, z) + this.roadExtra < rule.minClear) continue;
-      if (!this.groundOk(x, z, 0.6, -0.6, 400)) continue;
+      // `cover` — the sward is what makes a circuit's mown run-off read as mown
+      // rather than as bare dirt, so it is the one thing allowed to stand in it.
+      if (!this.groundOk(x, z, 0.6, -0.6, 400, true)) continue;
       // Meadow patchiness from drainage, the biome field, and a decorrelated
       // 90–180 m clump mask. Without the clump term every square metre of
       // grazeable ground gets the same acceptance probability and the result is a

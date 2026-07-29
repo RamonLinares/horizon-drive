@@ -49,6 +49,8 @@ export interface RoadMaterials {
   setWetness(w: number): void;
   setTime(t: number): void;
   setDaylight(d: number): void;
+  /** 1 on a permanent circuit: drops the centre line. See `uCircuit`. */
+  setCircuit(on: boolean): void;
   dispose(): void;
 }
 
@@ -189,8 +191,22 @@ export function createRoadMaterials(ctx: GameContext, length: number): RoadMater
     low: [18, 90], medium: [26, 140], high: [36, 200], ultra: [44, 250],
   };
   const uDetail = { value: new THREE.Vector2(...(fade[ctx.quality.tier] ?? fade.high)) };
+  /**
+   * 1 on a permanent circuit, 0 on a closed public road.
+   *
+   * The player, on the F1 layouts: "the road in a f1 circuit doesn't have
+   * markings in the center to separate lanes". He is right, and it is not a
+   * detail — a centre line is the single most road-like thing in the frame. A
+   * circuit is one carriageway with no lanes in it: white edge lines stay
+   * (they are how the eye reads the track's width, and a real circuit paints
+   * them), the centre dashes and the double-solid corner treatment go.
+   *
+   * Set from the venue profile in `RoadNetwork`, so it follows the layout
+   * rather than being another id list to keep in sync.
+   */
+  const uCircuit = { value: 0 };
 
-  const common = { uWet, uTime, uDay, uLength, uDetail };
+  const common = { uWet, uTime, uDay, uLength, uDetail, uCircuit };
 
   const road = makeRoad(asphalt, line, common);
   const kerb = makeKerb(kerbTex, common);
@@ -198,6 +214,7 @@ export function createRoadMaterials(ctx: GameContext, length: number): RoadMater
 
   return {
     road, kerb, verge,
+    setCircuit(on) { uCircuit.value = on ? 1 : 0; },
     setWetness(w) { uWet.value = w; },
     setTime(t) { uTime.value = t; },
     setDaylight(d) { uDay.value = d; },
@@ -214,6 +231,7 @@ type Common = {
   uDay: { value: number };
   uLength: { value: number };
   uDetail: { value: THREE.Vector2 };
+  uCircuit: { value: number };
 };
 
 /** Vertex-shader boilerplate shared by all three ribbons. */
@@ -403,7 +421,7 @@ function makeRoad(
         uniform sampler2D uAlbedo, uOrm, uNormal, uLine;
         uniform vec4 uTile;
         uniform vec2 uDetail;
-        uniform float uWet, uTime, uDay, uLength;
+        uniform float uWet, uTime, uDay, uLength, uCircuit;
         varying vec2 vRUv;
         varying vec4 vRoad;
         varying vec3 vAlong;
@@ -731,14 +749,18 @@ function makeRoad(
         vloc = clamp(0.5 + elx / 0.15, 0.0, 1.0);
         rdMark(cov, vTexS, vloc, paint, pu, pv);
 
-        // centre: dashed on the straights, double solid through the corners
+        // centre: dashed on the straights, double solid through the corners.
+        // Neither exists on a circuit -- see uCircuit. There are no lanes to
+        // separate, and a centre line is the loudest road cue in the frame.
+        // (No backticks in here: this is a template literal. HANDOFF section 6.)
+        float lanes = 1.0 - uCircuit;
         cov = rdBand(rdAcross, 0.050, wAcross) * rdDash(rdAlong, 9.0, 3.0, wAlong)
-            * (1.0 - corner) * onTarmac;
+            * (1.0 - corner) * onTarmac * lanes;
         vloc = clamp(0.5 + rdAcross / 0.10, 0.0, 1.0);
         rdMark(cov, vTexS, vloc, paint, pu, pv);
 
         float cdx = abs(rdAcross) - 0.20;
-        cov = rdBand(cdx, 0.050, wAcross) * corner * onTarmac;
+        cov = rdBand(cdx, 0.050, wAcross) * corner * onTarmac * lanes;
         vloc = clamp(0.5 + cdx / 0.10, 0.0, 1.0);
         rdMark(cov, vTexS, vloc, paint, pu, pv);
 
