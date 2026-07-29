@@ -520,7 +520,12 @@ function makeRoad(
         // texture and blotch does not, so shifting energy from the first to the
         // second keeps the same surface variation while taking amplitude out of
         // the only part of it that can repeat.
-        float lvl = 1.0 + clamp(aggL * 13.0 - 1.0, -0.9, 1.7) * 0.135;
+        // 0.135 -> 0.105 and the positive clamp 1.7 -> 1.3: at noon the pale
+        // extreme of this term sat ~23 % over base and the carriageway read as
+        // stamped speckle patches (pass-10 "dot/checker micro-pattern",
+        // re-confirmed 1:1 in shots/imp-base/03). The dark half is untouched -
+        // binder-dark variation is what tarmac actually has.
+        float lvl = 1.0 + clamp(aggL * 13.0 - 1.0, -0.9, 1.3) * 0.105;
         lvl = mix(1.0, lvl, 0.35 + 0.65 * rdDetail);   // the far road goes smooth
         // Two octaves of blotching. This is the layer that keeps the fine
         // aggregate from degrading into uniform sandpaper: without a scale
@@ -566,8 +571,11 @@ function makeRoad(
         vec2 bpA = mat2(0.951, -0.309, 0.309, 0.951) * (rdP * vec2(0.25, 0.14)) + warp * 0.85 + 5.7;
         vec2 bpB = mat2(0.970, 0.242, -0.242, 0.970) * (rdP * vec2(0.077, 0.05)) - warp * 0.45 + 31.0;
         float blotch = 0.58 * rdNoise(bpA) + 0.42 * rdNoise(bpB);
-        vec3 alb = vec3(0.0500, 0.0475, 0.0445) * mix(vec3(1.0), aggTint, 0.60)
-                 * lvl * (0.86 + 0.28 * blotch);
+        // aggTint 0.60 -> 0.45: the per-chip colour contrast of the library
+        // map was the remaining half of the noon speckle once lvl and blotch
+        // came down - quartz chips reading as pale dots under hard light.
+        vec3 alb = vec3(0.0500, 0.0475, 0.0445) * mix(vec3(1.0), aggTint, 0.45)
+                 * lvl * (0.89 + 0.22 * blotch);
         // Dry dense-graded asphalt is ~0.75 rough. The library's roughness map
         // has real range (matte stone 0.88, bled binder 0.5, oil film 0.3) and
         // that range is what sells a wet road, so it is blended in rather than
@@ -591,7 +599,11 @@ function makeRoad(
         // Blotch drive on roughness trimmed 0.14 → 0.11 with the de-gridding:
         // under grazing sun the roughness channel moves luminance more than
         // albedo does, so it was the main amplifier of the blob grid.
-        float rough = clamp(mix(0.78, ormA.g, 0.55) + (blotch - 0.5) * 0.11, 0.38, 0.96);
+        // ORM mix 0.55 -> 0.45: under a noon sun the roughness range is what
+        // moves luminance hardest (the project's own banding lesson), and the
+        // per-chip gloss spots were reading as bright speckle. The wet-look
+        // range survives - 0.45 still spans matte stone to bled binder.
+        float rough = clamp(mix(0.78, ormA.g, 0.45) + (blotch - 0.5) * 0.11, 0.38, 0.96);
         float ao = mix(1.0, ormA.r, 0.85);
 
         // ── wear. FOUR polished wheel paths and no more: two per lane at the

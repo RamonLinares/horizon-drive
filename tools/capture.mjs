@@ -357,6 +357,11 @@ const SHOTS = [
     // finds a suitable corner, retries entry with escalating aggression, and
     // only returns once a sustained measured slide is live; a detached loop
     // then holds the drift through the screenshot itself.
+    // NOTE (slide-license pass): an arm that switched this shot to Sport was
+    // tried and measured WORSE — the full-aggression scripted entry spins a
+    // Sport car outright at harness frame rates (17 fps of control), while
+    // Novice with the handbrake slide license now passes the LIVE gate in 1–2
+    // attempts. The stored default is the better stunt driver; leave it.
     setup: `
       hud(true);
       env.setTimeOfDay(16.8); env.setWeather(0.3, 0);

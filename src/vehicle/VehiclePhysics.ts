@@ -919,6 +919,18 @@ interface AssistPreset {
    * the electronics keep most of their authority however hard you provoke them.
    */
   readonly driftRelease: number;
+  /**
+   * How far the HANDBRAKE alone stands the electronics down, 0..1 — the slide
+   * license. `driftRelease` answers "does a slide the car has already developed
+   * survive the assists"; this one answers "may the driver deliberately start
+   * one". Kept separate so Novice and Casual stay nearly impossible to spin
+   * with steering and throttle alone — the two inputs a beginner uses by
+   * accident — while the handbrake, which nobody pulls at speed by accident,
+   * remains a real invitation to rotate. Applied through `hbIntent`, which
+   * lingers for ~0.7 s after release so the slide can develop before the
+   * electronics re-arm; `driftIntent`'s own slow disarm carries it from there.
+   */
+  readonly handbrakeRelease: number;
   /** Rack rate multiplier, and the extra rate granted when returning to centre. */
   readonly steerRate: number;
   readonly centreRate: number;
@@ -1133,10 +1145,11 @@ const ASSIST_PRESETS: Readonly<Record<AssistLevel, AssistPreset>> = {
    */
   novice: {
     tc: true, abs: true, esc: true,
-    tcSlip: 0.045, tcSlipDrift: 0.10, tcGain: 6.0, tcMaxCut: 0.95,
+    tcSlip: 0.045, tcSlipDrift: 0.32, tcGain: 6.0, tcMaxCut: 0.95,
     escGain: 11000, escMaxTorque: 2000, escDeadband: 0.04,
     escYawGain: 6000, escYawMax: 4800,
     driftRelease: 0.05,
+    handbrakeRelease: 0.85,
     steerRate: 0.98, centreRate: 2.8, steerCap: 0.92,
     understeerLimit: 1.0, powerTrim: 0.85, gripFloor: 0.9, gripBoost: 1.26,
     gripBiasR: 0.22,
@@ -1155,10 +1168,11 @@ const ASSIST_PRESETS: Readonly<Record<AssistLevel, AssistPreset>> = {
    */
   casual: {
     tc: true, abs: true, esc: true,
-    tcSlip: 0.06, tcSlipDrift: 0.16, tcGain: 4.2, tcMaxCut: 0.92,
+    tcSlip: 0.06, tcSlipDrift: 0.35, tcGain: 4.2, tcMaxCut: 0.92,
     escGain: 9000, escMaxTorque: 1500, escDeadband: 0.06,
     escYawGain: 5200, escYawMax: 4200,
     driftRelease: 0.15,
+    handbrakeRelease: 0.9,
     steerRate: 0.62, centreRate: 2.4, steerCap: 0.75,
     understeerLimit: 0.95, powerTrim: 0.62, gripFloor: 0.75, gripBoost: 1,
     gripBiasR: 0,
@@ -1173,7 +1187,7 @@ const ASSIST_PRESETS: Readonly<Record<AssistLevel, AssistPreset>> = {
     tcSlip: 0.13, tcSlipDrift: 0.55, tcGain: 2.2, tcMaxCut: 0.85,
     escGain: 5200, escMaxTorque: 900, escDeadband: 0.14,
     escYawGain: 0, escYawMax: 0,
-    driftRelease: 1, steerRate: 1, centreRate: 1, steerCap: 1,
+    driftRelease: 1, handbrakeRelease: 1, steerRate: 1, centreRate: 1, steerCap: 1,
     understeerLimit: 0, powerTrim: 0, gripFloor: 0, gripBoost: 1,
     gripBiasR: 0,
     arcadeYaw: 0,
@@ -1187,7 +1201,7 @@ const ASSIST_PRESETS: Readonly<Record<AssistLevel, AssistPreset>> = {
     tcSlip: 0.13, tcSlipDrift: 0.55, tcGain: 0, tcMaxCut: 0,
     escGain: 0, escMaxTorque: 0, escDeadband: 0.14,
     escYawGain: 0, escYawMax: 0,
-    driftRelease: 1, steerRate: 1.12, centreRate: 1, steerCap: 1,
+    driftRelease: 1, handbrakeRelease: 1, steerRate: 1.12, centreRate: 1, steerCap: 1,
     understeerLimit: 0, powerTrim: 0, gripFloor: 0, gripBoost: 1,
     gripBiasR: 0,
     arcadeYaw: 0,
@@ -1862,6 +1876,24 @@ export class VehiclePhysics implements IVehiclePhysics {
   /** Worst driven-wheel slip beyond the TC threshold, from the previous step. */
   private driveSlipExcess = 0;
   private driftIntent = 0;
+  /**
+   * Latched handbrake intent, 0..1 — rises in ~70 ms while the lever is held,
+   * decays at 1.5/s after release so the electronics stay stood down through
+   * the second in which the slide the driver just asked for actually develops.
+   * Consumed via `A.handbrakeRelease` in ESC, TC and the arcade layer.
+   */
+  private hbIntent = 0;
+  /**
+   * The slide license itself: granted by `hbIntent`, and once granted it RENEWS
+   * while the slide it started is still live (`driftIntent` high). Without the
+   * renewal the license expires ~0.7 s after the lever is released while the
+   * car is still sideways, TC pinches the sustaining throttle out, and every
+   * handbrake entry decays into a straight line — measured on the drift-shot
+   * harness: 19° mid-entry, 1° by the shutter. Expires on its own the moment
+   * the slide ends, because `min(license, driftIntent)` follows driftIntent
+   * down its 2.2/s disarm.
+   */
+  private slideLicense = 0;
   /** Sign of the slide the assists are currently standing down for: −1, 0, +1. */
   private driftSign = 0;
   private alignTorque = 0;
@@ -2153,6 +2185,19 @@ export class VehiclePhysics implements IVehiclePhysics {
     const steerCmd = YAW_TO_RIGHT * clamp(input.steer, -1, 1);
 
     this.updateDriftIntent(dt, steerCmd, driftAngle, handbrake, throttle);
+    // The slide license also stands the REAR GRIP BIAS down (Novice only —
+    // every other level has gripBiasR 0 and skips this). The bias exists to
+    // make the rear axle the one that never lets go, which is exactly right
+    // until the driver pulls the handbrake and exactly wrong after: with it in
+    // force a provoked slide self-straightens to ~4° however far the
+    // electronics stand down — measured on the drift harness. Two float writes
+    // per step, and with the license at 0 the value written is bit-identical
+    // to what applyPresetTyres baked.
+    if (this.A.gripBiasR > 0) {
+      const rearG = this.A.gripBoost * (1 + this.A.gripBiasR * (1 - this.slideLicense));
+      this.axleGrip[2] = rearG;
+      this.axleGrip[3] = rearG;
+    }
     this.updateSteering(dt, steerCmd, speedAbs);
     this.updateSuspension(dt);
     this.updateAntiRoll();
@@ -2745,7 +2790,11 @@ export class VehiclePhysics implements IVehiclePhysics {
   ): void {
     // Countersteer detected: the driver is steering the same sign as the drift
     // angle (i.e. toward where the car is actually going).
+    const hb = clamp(handbrake, 0, 1);
+    this.hbIntent = damp(this.hbIntent, hb, hb > this.hbIntent ? 14 : 1.5, dt);
     const ad = Math.abs(driftAngle);
+    // See the field: granted by the handbrake, renewed by the live slide.
+    this.slideLicense = Math.max(this.hbIntent, Math.min(this.slideLicense, this.driftIntent));
     const ds = Math.sign(driftAngle);
     // Latch which way the car is sliding. `driftIntent` decays over ~0.45 s, so
     // the sign has to outlive the instant the slip angle crosses zero or the
@@ -3413,7 +3462,10 @@ export class VehiclePhysics implements IVehiclePhysics {
     // fading over the first third of driftIntent, and again on full throttle,
     // lets a power-oversteer slide be held while still catching an accidental
     // one. On Casual `driftRelease` keeps most of the authority regardless.
-    const rel = A.driftRelease;
+    // The handbrake is the slide license on every level: `hbIntent` lifts the
+    // effective release toward `handbrakeRelease` while it is held and for the
+    // ~0.7 s after, which is when the slide it asked for actually develops.
+    const rel = Math.max(A.driftRelease, A.handbrakeRelease * this.slideLicense);
     const authority =
       (1 - rel * smoothstep(0.05, 0.4, this.driftIntent)) *
       (1 - rel * handbrake) *
@@ -3536,7 +3588,7 @@ export class VehiclePhysics implements IVehiclePhysics {
       arcadeYawAuthority(speedAbs) *
       lerp(1, A.arcadeAuthHi, smoothstep(22.222, 38.889, speedAbs)) *
       lerp(0.72, 1, clamp(surf, 0, 1)) *
-      (1 - ARCADE_PROVOKE * provoked);
+      (1 - lerp(ARCADE_PROVOKE, 1, this.slideLicense) * provoked);
     const desired = shaped * auth;
 
     // ── 1. bounded yaw moment ────────────────────────────────────────────
@@ -3576,7 +3628,10 @@ export class VehiclePhysics implements IVehiclePhysics {
    */
   private applyTractionControl(dt: number, throttle: number, driftAngle: number): void {
     const A = this.A;
-    const allowed = lerp(A.tcSlip, A.tcSlipDrift, this.driftIntent * A.driftRelease);
+    // Same slide license as ESC: the handbrake raises the effective release,
+    // so a held slide can be fed with throttle instead of TC pinching it out.
+    const relTc = Math.max(A.driftRelease, A.handbrakeRelease * this.slideLicense);
+    const allowed = lerp(A.tcSlip, A.tcSlipDrift, this.driftIntent * relTc);
     let worst = 0;
     for (let i = 0; i < 4; i++) {
       if (this.drivenWeight(i) <= 0 || !this.grounded[i]) continue;
@@ -3595,6 +3650,7 @@ export class VehiclePhysics implements IVehiclePhysics {
     if (A.powerTrim > 0) {
       const os =
         A.powerTrim *
+        (1 - relTc) *
         smoothstep(0.06, 0.24, Math.abs(driftAngle)) *
         smoothstep(0.35, 0.85, throttle) *
         this.clutchLock;
@@ -4452,7 +4508,13 @@ export class VehiclePhysics implements IVehiclePhysics {
     this.carImpulse = 0;
     this.carPushX = 0;
     this.carPushZ = 0;
-    const traffic = (this.ctx as unknown as { traffic?: { bodies?: readonly CarBody[] } }).traffic;
+    const traffic = (this.ctx as unknown as {
+      traffic?: {
+        bodies?: readonly CarBody[];
+        /** Optional rival half of the contact seam — see Traffic.applyImpact. */
+        applyImpact?: (racerIndex: number, jx: number, jz: number) => void;
+      };
+    }).traffic;
     const bodies = traffic ? traffic.bodies : undefined;
     if (!bodies || bodies.length === 0) return;
 
@@ -4606,6 +4668,15 @@ export class VehiclePhysics implements IVehiclePhysics {
 
       _force.set(nx * (jN / dt) + ftx, 0, nz * (jN / dt) + ftz);
       this.addForceAtPoint(_force, _v1);
+
+      // The equal-and-opposite half. `ftx·dt` is the tangential impulse that
+      // just went onto the player, so the rival receives the exact negation of
+      // everything applied above and momentum is conserved across the seam.
+      // Optional by the same rule as `bodies` itself — with no consumer this
+      // line is two property reads.
+      if (traffic && typeof traffic.applyImpact === 'function') {
+        traffic.applyImpact(b.racerIndex, -(nx * jN + ftx * dt), -(nz * jN + ftz * dt));
+      }
 
       const imp = jN * CAR_IMPACT_W;
       this.impactAccum += imp;
@@ -5127,6 +5198,8 @@ export class VehiclePhysics implements IVehiclePhysics {
     this.tcCut = 0;
     this.driveSlipExcess = 0;
     this.driftIntent = 0;
+    this.hbIntent = 0;
+    this.slideLicense = 0;
     this.driftSign = 0;
     this.alignTorque = 0;
     this.slipLockTrim = 0;

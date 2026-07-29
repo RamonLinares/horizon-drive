@@ -497,6 +497,68 @@ distance off centre, print the sign, confirm the offset shrinks.
 
 ---
 
+# Session log — 2026-07-29 (later): the top-10 improvement pass
+
+Ten targeted improvements across gameplay, visuals and speed, each verified by
+a fresh capture (`shots/imp-final`, 10/10 valid, 33 fps, 0 errors).
+
+## Gameplay
+- **Handbrake slides on every assist level** (`VehiclePhysics`). New per-preset
+  `handbrakeRelease` + a latched `hbIntent` and a self-renewing `slideLicense`
+  (granted by the handbrake, renewed while `driftIntent` stays high, expires
+  with the slide). Stands down ESC, TC's allowed-slip, powerTrim and the
+  Novice arcade layer; Novice's rear `gripBiasR` also fades under license.
+  Measured on the drift harness: 0° in 9 attempts → sustained 19° slides,
+  "drift LIVE" in 1–2 attempts. Without the handbrake all levels are
+  bit-identical (license 0 → every term reduces to the shipped expression).
+  The beauty-shot shutter still often lands after the slide decays at harness
+  frame rates — a Sport-assist arm for that shot was tried and measured WORSE
+  (spins outright); note in capture.mjs.
+- **Two-way car contact** (`VehiclePhysics.applyCars` ↔ `Traffic.applyImpact`).
+  Physics hands the rival the exact negation of the player's contact impulse;
+  Traffic applies it through `kick`, so the shoved car recovers on its own
+  racing line. Verified: unit (Δv = 3000/1330 = 2.2556 m/s exactly) and live
+  (rear-ending a rival at +9 m/s closing raises its speed +0.72 m/s in 4
+  frames). `tools/probeImpact.mjs`.
+
+## Visuals
+- **Rain no longer reads as snowdrifts** (`terrainMaterial`): puddles gated by
+  an fbm patch mask — bowl+flat-slope had turned every graded bench into ONE
+  kilometre-long mirror with the rain-ring stripes tiling over it. Rings now
+  also fade beyond 25–70 m (they aliased into frost sparkle).
+- **Guide posts** (`Props`): new `plastic` material (true dielectric — every
+  metal entry keeps ORM metalness, and a white METAL post mirrors the
+  unshadowed IBL into a bloom bar), and the stacked albedo bug fixed (material
+  gain 1.55 × vertex tint 1.55 ≈ 1.4 reflectance). Residual golden-hour flare
+  is direct low-sun on white props + wide bloom — a PostFX-wide shaping issue,
+  not a prop bug.
+- **Trees** (`Scatter`): leaf-mottle deepened (albedo ±0.38/−0.26, normal
+  0.55→0.80) — mid-field canopies now carry clump structure instead of reading
+  as clay mounds. LOD tiers still fade it far out.
+- **Tarmac speckle** (`roadMaterial`): aggregate `lvl` 0.135→0.105 (positive
+  clamp 1.7→1.3), blotch drive 0.28→0.22, aggTint mix 0.60→0.45, ORM roughness
+  mix 0.55→0.45 — the noon "stamped speckle" read is reduced, not gone.
+- **Rear wing** (`VehicleModel`): swan-necks 36×10 → 40×18 mm and the assembly
+  dropped 0.560→0.548 — the side view no longer reads as a floating paddle
+  (what critics took for a B-pillar mirror; the real mirrors were always at
+  the A-pillar).
+- **Night tail pool** (`VehicleModel`): PointLight range 1.5→2.6 m (the hard
+  terminator WAS the range cutoff), intensity 0.62→0.5, colour off pure red.
+
+## Speed — and the measurement honesty
+- Far-cascade shadow maps taper 2048/2048/1536/1024 (`?csmbig=1` restores).
+  Measured +0.7 ms with `tools/probeShadowAB.mjs` (alternating arms, one
+  browser, pinned pixel ratio — sequential arms drift 10–13 ms on this
+  machine, see r1fps's thermal column, so ONLY alternating probes are valid).
+- Two negative results recorded in CascadedShadows so nobody re-chases them:
+  a cheap far-cascade sampler saves nothing (receiver taps are not the cost),
+  and probe4's "shadows OFF = 11.9 ms" row conflates a full material recompile
+  with the shadow work itself.
+- The HANDOFF item "~100k tris of guardrail soil collars" was stale — pass 07
+  already instanced them (24-tri prototype, culled at 130 m).
+
+---
+
 # §11 — The venue layer (2026-07-29, commit `6ef9a90`)
 
 What a permanent circuit is, and how it is kept from touching the road courses.

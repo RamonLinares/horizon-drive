@@ -5498,7 +5498,10 @@ function buildHeroWing(): Surf {
         ));
         nUp.push(new THREE.Vector3(1, 0, 0));
       }
-      addSweep(S, neck, nUp, roundRect(0.036, 0.010, 0.007, 2), MS_CARBON, true, true);
+      // 0.036×0.010 necks vanished in the side view and left the wing reading
+      // as a floating paddle (shot 09 — critics took the endplate for a wing
+      // mirror on a stalk). A real swan-neck is a forged blade ~40×18 mm.
+      addSweep(S, neck, nUp, roundRect(0.040, 0.018, 0.008, 2), MS_CARBON, true, true);
       // base plate sitting on the deck (deck top is y ≈ 0.502 world here)
       addBoxM(S, new THREE.Matrix4().makeTranslation(sx * 0.400, -0.101, 0.098), 0.050, 0.009, 0.064, MS_CARBON, 3);
 
@@ -5703,7 +5706,9 @@ function buildHeroCar(opts: CarBuildOptions, tier: 'low' | 'medium' | 'high' | '
   wingMesh.castShadow = false;
   // 40 mm lower: at 0.600 the element floated 130 mm clear of the boot lid and
   // the swan necks read as stilts.
-  out.wingGroup.position.set(0, 0.560, -1.985);
+  // 0.560 left visible daylight between deck and blade in the side view;
+  // 0.548 keeps the working surface clear while the assembly reads mounted.
+  out.wingGroup.position.set(0, 0.548, -1.985);
   out.wingGroup.add(wingMesh);
   out.bodyGroup.add(out.wingGroup);
 
@@ -6370,7 +6375,13 @@ export class VehicleModel implements IVehicleModel {
     // costs every lit fragment in the frame an extra loop iteration, and a
     // single source 0.94 m wide is indistinguishable at any camera distance the
     // game actually uses.
-    this.tailGlow = new THREE.PointLight(0xff2410, 0, 1.5, 2.0);
+    // Range 1.5 → 2.6: the pass-10 night finding — "a hard-edged, fully
+    // saturated red pool with a visible straight terminator" — was the light's
+    // own range cutoff drawn on the tarmac. At 2.6 m the quadratic decay is
+    // already near zero where the clamp lands, so the pool fades instead of
+    // ending. Colour nudged off pure red so the clipped core keeps some hue
+    // gradient instead of posterising at channel-max red.
+    this.tailGlow = new THREE.PointLight(0xff3320, 0, 2.6, 2.0);
     this.tailGlow.position.set(0, 0.150, FACE_Z_R + 0.10);
     this.tailGlow.castShadow = false;
     this.bodyGroup.add(this.tailGlow);
@@ -6567,7 +6578,7 @@ export class VehicleModel implements IVehicleModel {
     // `lit`, not `on`: this is a LIGHT, and a 0.09 daytime floor on a red point
     // light is a red wash on the valance and the tarmac behind a car standing in
     // full sun. See the block above `lit`.
-    this.tailGlow.intensity = tailLevel * lit * 0.62;
+    this.tailGlow.intensity = tailLevel * lit * 0.5;
 
     // Cabin fill tracks daylight: the windscreen is the interior's key source.
     this.cabinFill.intensity = 0.25 + day * 0.78;
@@ -6589,7 +6600,7 @@ export class VehicleModel implements IVehicleModel {
     // ── active aero: rises under braking and at speed ───────────────────────
     const wingTarget = clamp(t.brake * 1.4 + smoothstep(42, 66, t.speedAbs) * 0.55, 0, 1);
     this.wingT = damp(this.wingT, wingTarget, 4.0, d);
-    this.wingGroup.position.y = 0.560 + this.wingT * 0.075;
+    this.wingGroup.position.y = 0.548 + this.wingT * 0.075;
     // 24° of swing made the wing look detached. 15° is a real DRS-style angle.
     this.wingGroup.rotation.x = -this.wingT * 0.26;
   }

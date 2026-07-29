@@ -325,10 +325,28 @@ export class CascadedShadows {
     //    from 0.43 m to 0.32 m, and it is the far cascades — a 330 m radius over
     //    a 284 m slice — that had no usable shadow at all. Cascade 0 goes from a
     //    12.9 mm to a 19.3 mm texel, still a fifth of a tyre contact patch.
-    const caps = [
-      Math.min(base, 2048), Math.min(base, 2048),
-      Math.min(base, 2048), Math.min(base, 2048),
-    ];
+    // Far cascades taper: 2 and 3 cover 60–660 m, where a texel is 0.2–0.4 m
+    // and the PCSS filter spans several of them anyway — halving cascade 3 and
+    // taking a quarter off cascade 2 cuts the caster pass's depth fill from
+    // 16.8 to 11.8 Mtexel (−30%) for a far-field texel that goes 0.32 → 0.64 m,
+    // still under the softness the filter applies out there.
+    //
+    // Measured with tools/probeShadowAB.mjs (alternating arms, one browser,
+    // pinned pixel ratio): ~0.7 ms/frame at 1080p — real but modest, so this is
+    // kept for being free, not transformative. Two things the same probe
+    // DISPROVED, recorded so nobody chases them again: (a) replacing the far
+    // cascades' 7-tap blocker + 4/16-tap PCSS with a flat 5-tap sampler saved
+    // −0.19 ms, i.e. nothing — receiver taps on cascades 2..3 are not where the
+    // frame goes; (b) probe4's "shadows OFF = 11.9 ms" row is not reproducible
+    // by any in-system lever — that toggle recompiles every material without
+    // USE_SHADOWMAP, so it removes the sampler from every program (register
+    // pressure and all), not just the work the sampler does.
+    // `?csmbig=1` restores the uniform 2048 layout for A/B probing.
+    const bigMaps =
+      typeof location !== 'undefined' && /[?&]csmbig=1/.test(location.search);
+    const caps = bigMaps
+      ? [Math.min(base, 2048), Math.min(base, 2048), Math.min(base, 2048), Math.min(base, 2048)]
+      : [Math.min(base, 2048), Math.min(base, 2048), Math.min(base, 1536), Math.min(base, 1024)];
     // Re-render stagger. Cascade 0 now covers ~26 m rather than ~8.5 m, so its
     // caster list is much bigger and its contents are a strict subset of
     // cascade 1's — paying for both at full rate would be the same geometry

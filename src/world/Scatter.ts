@@ -2328,8 +2328,13 @@ export class Scatter {
           /* glsl */ `
           #include <color_fragment>
           vec4 scMot = scLeafMottle(vScLocal * uScLeaf.y);
-          diffuseColor.rgb *= 1.0 + scMot.w * (uScLeaf.x * 0.30)
-                                  - max(0.0, -scMot.w) * (uScLeaf.x * 0.16);
+          // 0.30/0.16 -> 0.38/0.26: at 10-60 m the mottle read as faint tonal
+          // noise on a clay mound (the "moss boulder" in every mid-field crop).
+          // The deepened dark half is the one that matters - a canopy is mostly
+          // small pockets of shadow, and it is contrast, not hue, that says
+          // "leaves" at that range.
+          diffuseColor.rgb *= 1.0 + scMot.w * (uScLeaf.x * 0.38)
+                                  - max(0.0, -scMot.w) * (uScLeaf.x * 0.26);
           `,
         );
         // Normal perturbation from the analytic gradient. This is the half that
@@ -2347,7 +2352,10 @@ export class Scatter {
             // Strip the component along the geometric normal so the bump stays
             // tangential and the crown's overall form survives untouched.
             scGw -= normal * dot(scGw, normal);
-            normal = normalize(normal + scGw * (uScLeaf.x * 0.55));
+            // 0.55 -> 0.80: the shading half of the same mid-field fix. The
+            // LOD leafDetailScale steps still fade this with distance, so the
+            // far field keeps its calm hulls.
+            normal = normalize(normal + scGw * (uScLeaf.x * 0.80));
             nonPerturbedNormal = normal;
           }
           `,

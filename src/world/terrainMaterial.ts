@@ -1023,17 +1023,28 @@ void terrainShade() {
     // clear-sky LUT under cloud — see aerialSky in Sky.ts. Both were needed.)
     rough = mix( rough, rough * 0.60, wet );
 
+    // Puddles are PATCHES, not benches. bowl is high and slope is ~0 along
+    // the entire graded corridor, so without a spatial gate every verge bench
+    // became ONE kilometre-long mirror — normal pulled flat, roughness 0.035,
+    // the analytic rain rings tiling across it as wavy stripes — and the rain
+    // frame read as scalloped snowdrifts (pass-10's "snow blizzard" finding,
+    // re-confirmed at 1:1 in shots/imp-base). The fbm gate breaks it into
+    // metre-scale pools whose coverage still grows with accumulated wetness.
+    float pmask = smoothstep( 0.60, 0.82, tFbm3_( wp.xz * 0.29 ) + 0.16 * wet );
     float puddle = smoothstep( 0.14, 0.55, bowl ) * ( 1.0 - smoothstep( 0.05, 0.17, slope ) )
-                 * smoothstep( uTerrainWet.z, uTerrainWet.z + 0.35, wet );
+                 * smoothstep( uTerrainWet.z, uTerrainWet.z + 0.35, wet ) * pmask;
     if ( puddle > 0.01 ) {
       col = mix( col, col * 0.30, puddle );
       rough = mix( rough, 0.035, puddle );
-      N = normalize( mix( N, vec3( 0.0, 1.0, 0.0 ), puddle * 0.92 ) );
-      // rain rings — analytic, no extra fetch
+      N = normalize( mix( N, vec3( 0.0, 1.0, 0.0 ), puddle * 0.88 ) );
+      // Rain rings — analytic, no extra fetch. Amplitude fades with distance:
+      // beyond ~60 m the 1.5 m ripple is sub-pixel and only survives as white
+      // sparkle noise, which is what made the pools read as frost.
       float t = uTerrainWet.y;
       vec2 rp = wp.xz * 4.1;
+      float ringAmp = 0.028 * ( 1.0 - smoothstep( 25.0, 70.0, vTDist ) );
       N = normalize( N + vec3( cos( rp.x + t * 7.3 ), 0.0, cos( rp.y * 1.27 - t * 6.1 ) )
-                     * ( puddle * 0.045 * uTerrainWet.w ) );
+                     * ( puddle * ringAmp * uTerrainWet.w ) );
       ao = mix( ao, 1.0, puddle * 0.6 );
     }
   }

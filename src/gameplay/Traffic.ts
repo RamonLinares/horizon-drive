@@ -2624,6 +2624,30 @@ export class Traffic implements ITraffic {
   }
 
   /** Same projection for a velocity change, into the AI's own longitudinal and lateral rates. */
+  /**
+   * The rival's half of the player↔rival contact — the other side of the seam
+   * whose player half lives in `VehiclePhysics.applyCars`. The physics computes
+   * one contact impulse for the pair and, having applied `+J` to the player,
+   * hands `−J` here (world XZ, N·s). Same publish/consume pattern as `bodies`
+   * itself: OPTIONAL on the consumer side — physics feature-tests the method,
+   * so either file ships alone without breaking the other, and neither side
+   * double-counts (physics never moves a rival, this never moves the player).
+   *
+   * The impulse lands through `kick`, i.e. as a velocity change on the AI's
+   * own longitudinal/lateral model, so the shoved car recovers exactly the way
+   * it recovers from rival↔rival contact: the lateral spring pulls it back to
+   * its racing line and the speed controller rebuilds pace. `CONTACT_LAT_MAX`
+   * bounds the sideways component the way it bounds every other knock.
+   */
+  applyImpact(racerIndex: number, jx: number, jz: number): void {
+    const i = racerIndex | 0;
+    if (i < 0 || i >= this.rivals.length || i >= this.bodies.length) return;
+    if (!Number.isFinite(jx) || !Number.isFinite(jz)) return;
+    const b = this.bodies[i];
+    const m = b.mass > 0 ? b.mass : AI_MASS;
+    this.kick(this.rivals[i], i, jx / m, jz / m);
+  }
+
   private kick(r: Rival, i: number, dvx: number, dvz: number): void {
     const dAlong = (dvx * this.fTx[i] + dvz * this.fTz[i]) * this.fInvT2[i];
     const dLat = (dvx * this.fRx[i] + dvz * this.fRz[i]) * this.fInvR2[i];

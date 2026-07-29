@@ -1909,7 +1909,7 @@ function buildCatchMeshTexture(size: number): THREE.Texture {
 type MatKey =
   | 'render' | 'brick' | 'wood' | 'stone' | 'roof' | 'metal' | 'rust' | 'tyre'
   | 'sign' | 'glass' | 'lit' | 'decal' | 'banner' | 'fenceMesh' | 'flag' | 'emissive'
-  | 'galv' | 'board' | 'hedge' | 'floodLens'
+  | 'galv' | 'board' | 'hedge' | 'floodLens' | 'plastic'
   // ── the venue layer. See the VENUE block above `buildVenueBarriers`.
   | 'hoarding' | 'crowdTex' | 'catchMesh';
 
@@ -1997,6 +1997,15 @@ class PropMaterials {
     std('roof', 'gravel', small, { color: gain(1.6) }, 0.8);
     std('metal', 'metalPainted', small, { color: gain(1.55), roughness: 0.85 }, 1.6);
     std('rust', 'rustMetal', small, { color: gain(1.6) }, 1.4);
+    // True dielectric for white roadside plastic (guide posts). Every metal
+    // entry here carries metalness from its ORM, and a WHITE metal mirrors the
+    // unshadowed IBL sky — at golden hour each verge post became a clipped
+    // warm bar that bloom smeared into a light-saber, glowing even inside the
+    // cut's shadow (shots/imp-base + imp-posts, 1:1). No metalnessMap, no
+    // metalness, modest roughness: a bright post that darkens with its light.
+    std('plastic', 'metalPainted', small, {
+      color: gain(1.55), roughness: 0.82, metalness: 0, metalnessMap: null,
+    }, 1.6);
     std('tyre', 'tyre', small, { color: gain(1.1), roughness: 1 }, 0.7);
     // ── hedgerow ------------------------------------------------------------
     // A roadside hedge is never seen closer than ~8 m and never as individual
@@ -4013,14 +4022,19 @@ export class Props {
     // rectangular post at the verge, every 25–50 m, with a black sleeve and a
     // reflector. It is what gives a road rhythm and the landscape a scale.
     {
-      const e = m.entry('galv');
+      // 'plastic', NOT 'galv' or 'metal': both metal entries keep metalness
+      // from their ORM, and a white METAL post mirrors the IBL sky into an HDR
+      // spike that bloom smears into a vertical light-saber — glowing even in
+      // shadow, because the IBL is unshadowed. See the 'plastic' entry.
+      const e = m.entry('plastic');
       const b = new RawBuilder(e.uvScale);
       b.identity();
       b.grime(0, 0.42, 0.5);
-      // Tint compensates for the mid-grey zinc base map: a verge guide post is
-      // white PLASTIC, not galvanised steel — it must stay bright now the
-      // barrier material has been pulled down to true galvanising values.
-      const body = _c1.setRGB(1.55, 1.55, 1.48);
+      // Unity, not 1.55: the material itself already carries gain(1.55), and
+      // the two stacked to a ~1.4 effective albedo — a surface that reflects
+      // MORE light than falls on it glows against any background, which is why
+      // the posts still flared after both material moves above.
+      const body = _c1.setRGB(1.0, 1.0, 0.96);
       const band = _c2.setRGB(0.11, 0.11, 0.12);
       // driven 0.45 m into the verge, 1.05 m exposed
       b.box(0, 0.30, 0, 0.115, 1.50, 0.062, body);
