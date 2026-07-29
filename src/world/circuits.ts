@@ -71,6 +71,10 @@
  *     Terrain's far-field cross-fade uses the CHEBYSHEV radius, not hypot.
  *  9. ≥ 60 m of near-straight tarmac at s ∈ [−45, 0] with hw ≥ 3.0, for the
  *     start grid, the keep-clear volume and the pit wall.
+ * 10. Chebyshev radius + the venue's widest ENVELOPE + the 26 m batter < 1690.
+ *     Limit 8 restated for a circuit venue, which grades up to 55 m of flat
+ *     run-off inside the batter and so spends 55 m of the same margin. Checked
+ *     by `validateCircuit()` at module load.
  *
  * ── One property of the schema that is not obvious ────────────────────────
  *
@@ -999,6 +1003,20 @@ export const CORNER_MIN_RADIUS = 450;
 const CORNER_MIN_LEN = 20;
 
 /**
+ * RoadNetwork's `BATTER_W`, copied. This module has zero imports by design (see
+ * the header) and RoadNetwork imports FROM here, so the constant cannot travel
+ * the other way without creating the cycle the header exists to prevent.
+ * Limit 10 needs it, so it is duplicated with the source named.
+ */
+const BATTER_W = 26;
+/**
+ * Terrain's `FAR_BLEND0 = EXTENT * 0.845` = 1690 m — where the playfield
+ * heightfield starts cross-fading into the coarse far field, and therefore the
+ * last radius at which graded ground is still graded ground.
+ */
+const FAR_FIELD_WALL = 1690;
+
+/**
  * Merge the design polyline's curvature into corners a driver would count.
  *
  * Works on the integrated polyline rather than the element list precisely so
@@ -1038,6 +1056,127 @@ export function countCorners(circuit: Element[]): number {
   }
   return count;
 }
+
+// ───────────────────────────────────────────────── the venue
+
+/**
+ * WHAT KIND OF PLACE THIS IS.
+ *
+ * A permanent racing circuit and a closed public road are not the same venue
+ * and must not be dressed the same way. The four layouts here are all *shaped*
+ * like what they claim to be — Marchbank and Thornbury are Grand Prix geometry,
+ * measured — but until this existed they were all BUILT as the same alpine road
+ * course: guardrail on posts keyed to fall hazards, hedgerows and telegraph
+ * poles hard against the tarmac edge, and 0–0.92 m of flat ground outside the
+ * painted road anywhere on the lap.
+ *
+ * That last number is the whole diagnosis and it is arithmetic, not taste.
+ * `RoadNetwork.gradeTerrain()` asks Terrain for a dead-flat bench of
+ * `halfWidth + SHOULDER_W + VERGE_W + VERGE_WOBBLE` = 9.31 m per side on the
+ * two Grand Prix layouts, and the built road ribbons already occupy 8.39–9.31 m
+ * of it. Barcelona's Turn 1 run-off is ~55 m; Silverstone's Copse ~50 m. A
+ * permanent circuit's graded, mown, fenced envelope is 60–120 m across and ours
+ * was 18.6 m, all of it road. Every piece of furniture added to that stands on
+ * a hillside one metre from the tarmac, which is the definition of a mountain
+ * road — so the ENVELOPE has to come first and everything else stands in it.
+ *
+ * Read by `RoadNetwork` (before the terrain is graded), `Terrain`, `Scatter`
+ * and `Props`. Everything the venue layer builds — the graded envelope,
+ * run-off, continuous barriers, grandstands, the pit complex — is gated on
+ * this, and everything the ROAD layer builds — hedgerows, telegraph, guide
+ * posts, km posts, chevrons, villages — is suppressed by it.
+ */
+export type VenueStyle = 'road' | 'circuit';
+
+/**
+ * The dimensions of a venue. Every number is a HALF-WIDTH FROM THE CENTRELINE
+ * in metres unless stated otherwise, and every one of them is measured by
+ * `tools/probe97.mjs` against the built world rather than believed.
+ */
+export interface VenueProfile {
+  readonly style: VenueStyle;
+  /**
+   * Half-width of DEAD-FLAT graded ground on open straight sections. The
+   * incumbent road courses run at `halfWidth + 4.21` ≈ 8.5–9.3 m, which is the
+   * built road and nothing else.
+   */
+  readonly envelopeBase: number;
+  /** …on the OUTSIDE of any corner whose built radius is below `cornerR`. */
+  readonly envelopeCorner: number;
+  /** Built radius, metres, below which a corner earns `envelopeCorner`. */
+  readonly cornerR: number;
+  /** …on the outside of the `brakingCount` heaviest braking zones. */
+  readonly envelopeBraking: number;
+  readonly brakingCount: number;
+  /** …on the INSIDE of a corner. Real circuits pave this too, less of it. */
+  readonly envelopeInner: number;
+  /** …on the pit-wall side through the start complex, to fit the pit lane. */
+  readonly envelopePit: number;
+  /**
+   * Where the wide envelope is GIVEN UP, metres of cut or fill.
+   *
+   * A real circuit is built on land chosen to be flat. Ours cannot choose: it
+   * is laid over an alpine valley whose mean cut/fill is 5.4 m (Thornbury) to
+   * 19.9 m (Ashcombe GP) with a 47 m spike at one Thornbury crossing. Beyond
+   * this depth the envelope tapers back toward `envelopeBase`, and beyond
+   * `earthworkMax` it tapers all the way back to the built roadway — because a
+   * 55 m flat-topped mesa across a 47 m gorge is a worse lie than a narrow
+   * embankment.
+   */
+  readonly earthworkLimit: number;
+  /** Depth, metres, at which the envelope has collapsed back to the roadway. */
+  readonly earthworkMax: number;
+  /**
+   * Corner entry speed, m/s, above which the run-off outside it is SEALED
+   * (asphalt) rather than gravel. Modern practice: high-speed corners get
+   * asphalt run-off because a car that arrives at 250 km/h is better slowed on
+   * a surface it can still steer on; slow and medium corners get a gravel trap
+   * because the whole job there is to stop it.
+   */
+  readonly asphaltRunoffSpeed: number;
+  /** Barrier top height above the local ground, metres. Read by Props. */
+  readonly barrierHeight: number;
+  /** Debris-fence height ABOVE the barrier top, metres. 0 = no fence. */
+  readonly fenceHeight: number;
+}
+
+/**
+ * A closed public road. EVERY FIELD IS INERT: the envelope numbers are 0, which
+ * `RoadNetwork` reads as "use the built roadway and nothing else", so a road
+ * venue takes the incumbent code path with the incumbent constants and cannot
+ * move by a millimetre. That is not a hope — `tools/probe97.mjs` hashes the
+ * whole 2048² heightfield and every road ribbon vertex on both Ashcombe
+ * layouts and fails on a single differing bit.
+ */
+export const VENUE_ROAD: VenueProfile = {
+  style: 'road',
+  envelopeBase: 0, envelopeCorner: 0, cornerR: 0,
+  envelopeBraking: 0, brakingCount: 0, envelopeInner: 0, envelopePit: 0,
+  earthworkLimit: 0, earthworkMax: 0,
+  asphaltRunoffSpeed: Infinity,
+  barrierHeight: 0.956, fenceHeight: 0,
+};
+
+/**
+ * A permanent racing circuit.
+ *
+ * 22 m of flat ground on the straights, 38 m outside a corner, 55 m at the
+ * three heaviest stops. Those are real figures scaled to this world's road:
+ * with a 10.2 m carriageway, 55 m of run-off is 5.4 carriageway widths, which
+ * is what Barcelona's Turn 1 looks like from the cockpit.
+ *
+ * 500 m for `cornerR` is deliberately the same threshold `CORNER_MIN_RADIUS`
+ * uses to decide what a driver would count as a corner. If it is a corner, it
+ * gets a corner's run-off.
+ */
+export const VENUE_CIRCUIT: VenueProfile = {
+  style: 'circuit',
+  envelopeBase: 22, envelopeCorner: 38, cornerR: 500,
+  envelopeBraking: 55, brakingCount: 3, envelopeInner: 16, envelopePit: 26,
+  earthworkLimit: 9, earthworkMax: 30,
+  asphaltRunoffSpeed: 55,          // 198 km/h
+  barrierHeight: 1.00, fenceHeight: 4.2,
+};
 
 /**
  * THE CONDITIONS A CIRCUIT IS RACED IN.
@@ -1151,6 +1290,19 @@ export interface CircuitInfo {
   readonly difficulty: 1 | 2 | 3;
   /** Time of day, weather and whether the venue is floodlit. */
   readonly conditions: CircuitConditions;
+  /**
+   * What kind of PLACE this is — road course or permanent circuit — and the
+   * dimensions that follow from it. See `VenueProfile`.
+   *
+   * IT IS NOT CALLED `venue`, AND THE NAME MATTERS. `venue` above is already
+   * taken by the string that names the place ("Ashcombe"), and `MainScreen`
+   * groups the card rows by it while `Props` bakes it into the gantry banner.
+   * Re-using the name for a profile object would have compiled — a `string`
+   * field replaced by an object still satisfies template interpolation — and
+   * put "[object Object] CIRCUIT" on the start gantry. Read it through
+   * `getCircuitVenue()`, which is the accessor every consumer uses.
+   */
+  readonly venueProfile: VenueProfile;
 }
 
 /**
@@ -1193,6 +1345,7 @@ export const CIRCUITS: readonly CircuitInfo[] = [
     laps: 3,
     difficulty: 2,
     conditions: LEGACY_CONDITIONS,
+    venueProfile: VENUE_ROAD,
   },
   {
     id: 'ashcombe-club',
@@ -1210,6 +1363,7 @@ export const CIRCUITS: readonly CircuitInfo[] = [
     laps: 5,
     difficulty: 3,
     conditions: LEGACY_CONDITIONS,
+    venueProfile: VENUE_ROAD,
   },
   {
     id: 'thornbury-night',
@@ -1232,6 +1386,7 @@ export const CIRCUITS: readonly CircuitInfo[] = [
     // key light on the road. Thin cloud (0.15) so the moon is not veiled and
     // the mast glow has something to sit against.
     conditions: { timeOfDay: 21.6, cloudCover: 0.15, rain: 0, floodlit: true },
+    venueProfile: VENUE_CIRCUIT,
   },
   {
     id: 'marchbank-autodrome',
@@ -1248,6 +1403,7 @@ export const CIRCUITS: readonly CircuitInfo[] = [
     // Grand Prix afternoon actually looks like. Broken cloud at 0.5 so the
     // shadows have edges and the sky is not an empty gradient.
     conditions: { timeOfDay: 11.4, cloudCover: 0.5, rain: 0, floodlit: false },
+    venueProfile: VENUE_CIRCUIT,
   },
 ];
 
@@ -1401,6 +1557,27 @@ export function getCircuitInfo(id?: string): CircuitInfo {
  */
 export function getCircuitConditions(id?: string): CircuitConditions {
   return getCircuitInfo(id).conditions;
+}
+
+/**
+ * What kind of place this is, defaulting to the current selection.
+ *
+ * THE ONE ACCESSOR EVERY VENUE CONSUMER USES — `RoadNetwork` (the envelope and
+ * the run-off), `Terrain` (the graded corridor), `Scatter` (where the treeline
+ * stands) and `Props` (barriers, grandstands, the pit complex, and every piece
+ * of road-course dressing that must switch OFF here). Deliberately a function
+ * rather than a field read, for the same reason `getCircuitConditions` is: if
+ * the venue ever needs to be overridable at runtime — a "road course dressing"
+ * debug toggle, say — this is the single place that changes.
+ */
+export function getCircuitVenue(id?: string): VenueProfile {
+  return getCircuitInfo(id).venueProfile;
+}
+
+/** The widest flat envelope this venue can ask for, metres from the centreline. */
+export function maxEnvelope(v: VenueProfile): number {
+  return Math.max(v.envelopeBase, v.envelopeCorner, v.envelopeBraking,
+    v.envelopeInner, v.envelopePit);
 }
 
 // ───────────────────────────────────────────────── menu outline (UI only)
@@ -1659,6 +1836,34 @@ export function validateCircuit(id: string): CircuitValidation {
   for (let i = 0; i < p.x.length; i++) {
     const j = (i + 1) % p.x.length;
     planLength += Math.hypot(p.x[j] - p.x[i], p.z[j] - p.z[i]);
+  }
+
+  // 10. the venue envelope must still fit inside the far-field wall.
+  //
+  //     Limit 8 has always been `chebyshev + 26 m batter < 1690`, where 26 m is
+  //     RoadNetwork's BATTER_W and 1690 m is where Terrain's far-field
+  //     cross-fade begins — and the fade uses the CHEBYSHEV radius, not hypot,
+  //     so a corner of the plan is the binding case. A circuit venue adds up to
+  //     55 m of graded envelope INSIDE that batter, so the margin drops by 55 m
+  //     and the check has to move with it. Marchbank is the long one.
+  //
+  //     This is asserted at module load rather than found in a screenshot,
+  //     because the failure mode is the outer wall of a braking zone quietly
+  //     dissolving into the far-field cross-fade — which looks like fog.
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let i = 0; i < p.x.length; i++) {
+    if (p.x[i] < minX) minX = p.x[i]; if (p.x[i] > maxX) maxX = p.x[i];
+    if (p.z[i] < minZ) minZ = p.z[i]; if (p.z[i] > maxZ) maxZ = p.z[i];
+  }
+  // `designCircuit` recentres on the bbox midpoint, so the Chebyshev radius of
+  // the recentred plan is exactly half the larger bbox side.
+  const chebyshev = Math.max(maxX - minX, maxZ - minZ) * 0.5;
+  const info = CIRCUITS.find((c) => c.id === id);
+  const env = info ? maxEnvelope(info.venueProfile) : 0;
+  const reach = chebyshev + env + BATTER_W;
+  if (reach >= FAR_FIELD_WALL) {
+    errors.push(`plan reaches ${reach.toFixed(0)} m (chebyshev ${chebyshev.toFixed(0)} ` +
+      `+ envelope ${env} + batter ${BATTER_W}) — over the ${FAR_FIELD_WALL} m far-field wall`);
   }
 
   return {

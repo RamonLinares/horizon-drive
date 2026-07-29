@@ -122,6 +122,56 @@ import {
 } from '../core/Textures';
 import type { SurfaceName } from '../core/Textures';
 import { getCircuitConditions, getCircuitInfo } from './circuits';
+import * as circuitModule from './circuits';
+
+/**
+ * ══════════════════════════════════════════════════════════════════════════
+ *  WHAT KIND OF PLACE IS THIS — a permanent circuit, or a closed public road?
+ * ══════════════════════════════════════════════════════════════════════════
+ *
+ * The player's report, verbatim: "the f1 circuit scenery looks like the
+ * previous circuits, I was expecting something like Montmelo, Suzuka,
+ * Silverstone… with grandstands, protections around the whole circuit, sand
+ * and gravel exits, etc."
+ *
+ * He is right, and the reason is that the two F1-shaped LAYOUTS were dressed
+ * with the same VENUE as the two road courses: intermittent guardrail keyed to
+ * fall hazards, hedgerows at the tarmac edge, telegraph poles, guide posts,
+ * chevrons, km markers, a village. A permanent circuit is unmistakable from a
+ * single frame and not one of the things that make it so was present.
+ *
+ * So Props asks one question — `circuit` or `road` — and everything below
+ * branches on it. On a circuit the venue layer builds (continuous barrier the
+ * whole lap on both sides, debris fencing above it, hoardings on its track
+ * face, three grandstands, the pit complex, marshal posts, distance boards)
+ * and the road-course layer is SUPPRESSED, which is how the venue is paid for.
+ *
+ * ── HOW IT IS ANSWERED, AND WHY IT IS ANSWERED HERE ──────────────────────
+ *
+ * `circuits.ts` belongs to another owner this pass. If it grows a published
+ * venue profile, that is authoritative and is used. Until then the answer
+ * comes from the circuit id, which is the same list the design specifies and
+ * cannot go stale in a way that matters: adding a fifth layout that wants the
+ * venue treatment is one entry here or one field there, and both are checked.
+ *
+ * Reading it structurally rather than importing a named symbol is what lets
+ * this file compile and run whether or not that work has landed — the same
+ * pattern `Props` already uses for `env.registerMaterial` and
+ * `env.floodIrradianceHere`.
+ */
+export type VenueStyle = 'road' | 'circuit';
+const CIRCUIT_VENUE_IDS = new Set(['marchbank-autodrome', 'thornbury-night']);
+
+function detectVenueStyle(): VenueStyle {
+  const m = circuitModule as unknown as { getCircuitVenue?: () => { style?: string } | undefined };
+  if (typeof m.getCircuitVenue === 'function') {
+    const v = m.getCircuitVenue();
+    if (v && (v.style === 'circuit' || v.style === 'road')) return v.style;
+  }
+  let id = '';
+  try { id = getCircuitInfo().id; } catch { id = ''; }
+  return CIRCUIT_VENUE_IDS.has(id) ? 'circuit' : 'road';
+}
 
 /**
  * One lighting mast, as published on `props.floodlights` for `Environment`.
@@ -1576,12 +1626,292 @@ function buildFlagTexture(size: number): THREE.Texture {
   return t;
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+//  THE VENUE LAYER — textures
+// ══════════════════════════════════════════════════════════════════════════
+//
+// See the VENUE block above `buildVenueBarriers` for what this whole layer is
+// and why. These three generators are its entire texture cost: one atlas, one
+// crowd sheet, one catch-fence weave. Everything else reuses a material the
+// file already had.
+
+/**
+ * ── THE VENUE ATLAS ───────────────────────────────────────────────────────
+ * 4 columns × 8 rows of 2:1 cells. A cell may SPAN two columns, which is what
+ * makes a 4:1 advertising hoarding and a 2:1 distance board share one texture
+ * and therefore one draw batch.
+ *
+ * Content is invented throughout: made-up wordmarks in flat colour, no real
+ * brand, no photographic content, nothing fetched. That is not only the no-
+ * binary-assets rule — a hoarding run is 3 000 boards long and the only thing
+ * that has to survive at 80 m is a strong two-colour block with a legible
+ * shape on it.
+ */
+const VCELL = {
+  // 4:1 hoardings — each spans its own cell and the one to its right
+  hoard0: 0, hoard1: 2, hoard2: 4, hoard3: 6, hoard4: 8, hoard5: 10,
+  hoard6: 24, hoard7: 26, hoard8: 28, hoard9: 30,
+  // 2:1 plates
+  dist200: 12, dist150: 13, dist100: 14, dist50: 15,
+  white: 16, dark: 17, pitLane: 18, gridBoard: 19,
+  team0: 20, team1: 21, team2: 22, team3: 23,
+} as const;
+const VCOLS = 4, VROWS = 8;
+/** Hoarding cells, in the order the bay loop walks them. */
+const HOARD_CELLS = [
+  VCELL.hoard0, VCELL.hoard1, VCELL.hoard2, VCELL.hoard3, VCELL.hoard4,
+  VCELL.hoard5, VCELL.hoard6, VCELL.hoard7, VCELL.hoard8, VCELL.hoard9,
+];
+
+/** UV rect of a venue-atlas cell. `span` widens it across `span` columns. */
+function vcellUV(i: number, out: { u0: number; v0: number; u1: number; v1: number }, span = 1) {
+  const col = i % VCOLS, row = (i / VCOLS) | 0;
+  out.u0 = col / VCOLS; out.u1 = (col + span) / VCOLS;
+  // v flipped: CanvasTexture has flipY, so canvas row 0 lands at v = 1.
+  out.v0 = 1 - (row + 1) / VROWS; out.v1 = 1 - row / VROWS;
+  return out;
+}
+
+function buildVenueAtlas(size: number): THREE.Texture {
+  const { c, ctx } = makeCanvas(size);
+  const cw = size / VCOLS, ch = size / VROWS;
+  ctx.clearRect(0, 0, size, size);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const at = (i: number) => ({ x: (i % VCOLS) * cw, y: ((i / VCOLS) | 0) * ch });
+
+  /** Fit a string to a box by shrinking the em size until it measures inside. */
+  const text = (s: string, cx: number, cy: number, em: number, maxW: number, weight = 'bold') => {
+    let px = em;
+    for (let k = 0; k < 12; k++) {
+      ctx.font = `${weight} ${Math.round(px)}px sans-serif`;
+      if (ctx.measureText(s).width <= maxW) break;
+      px *= 0.9;
+    }
+    ctx.fillText(s, cx, cy);
+  };
+
+  // ── 4:1 hoardings ────────────────────────────────────────────────────────
+  // Deliberately graphic: a field, a contrasting flash, a wordmark. At 60 m a
+  // hoarding is 14 px tall and only the two-colour block survives; the legend
+  // is for the frames where the car is beside it.
+  const boards: { bg: string; fg: string; ink: string; word: string; flash: number }[] = [
+    { bg: '#12325e', fg: '#f2f5ff', ink: '#f2f5ff', word: 'MERIDIAN', flash: 0.30 },
+    { bg: '#b4241f', fg: '#ffffff', ink: '#ffffff', word: 'VALEBRIDGE', flash: 0.0 },
+    { bg: '#f0f2f0', fg: '#101418', ink: '#101418', word: 'ASHFORD OIL', flash: 0.22 },
+    { bg: '#0d5c46', fg: '#e9f7ee', ink: '#e9f7ee', word: 'KESTREL', flash: 0.0 },
+    { bg: '#e8a415', fg: '#1a1408', ink: '#1a1408', word: 'HALCYON TYRES', flash: 0.26 },
+    { bg: '#1b1d22', fg: '#ff8a1e', ink: '#ff8a1e', word: 'NORTHGATE', flash: 0.18 },
+    { bg: '#5b2472', fg: '#f6ecff', ink: '#f6ecff', word: 'ORIEL', flash: 0.0 },
+    { bg: '#d8dde2', fg: '#0a2a55', ink: '#0a2a55', word: 'STANWICK BANK', flash: 0.24 },
+    { bg: '#0a6b8c', fg: '#eafaff', ink: '#eafaff', word: 'TIDEWAY', flash: 0.0 },
+    { bg: '#7a1230', fg: '#ffd9a0', ink: '#ffd9a0', word: 'CROWNFIELD', flash: 0.20 },
+  ];
+  for (let k = 0; k < HOARD_CELLS.length; k++) {
+    const { x, y } = at(HOARD_CELLS[k]);
+    const w = cw * 2, h = ch;
+    const b = boards[k];
+    ctx.fillStyle = b.bg;
+    ctx.fillRect(x, y, w, h);
+    if (b.flash > 0) {
+      // a raking flash of the accent colour: reads as a designed board rather
+      // than as a coloured rectangle, and it is what the eye catches at speed
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(x + w * (1 - b.flash), y);
+      ctx.lineTo(x + w, y);
+      ctx.lineTo(x + w, y + h);
+      ctx.lineTo(x + w * (1 - b.flash) - h * 0.42, y + h);
+      ctx.closePath();
+      ctx.fillStyle = b.fg;
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.fillStyle = b.ink;
+    text(b.word, x + w * (b.flash > 0 ? 0.42 : 0.5), y + h * 0.52, h * 0.44, w * 0.76);
+    // hairline top/bottom edge so adjacent bays read as separate panels
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(x, y, w, h * 0.035);
+    ctx.fillRect(x, y + h * 0.965, w, h * 0.035);
+  }
+
+  // ── distance boards ──────────────────────────────────────────────────────
+  // Black plate, white numerals and the FIA count of white bars. The BARS are
+  // the thing that reads at 200 m — the numeral is unreadable long before the
+  // board matters — so they are drawn large and hard-edged.
+  const distBoard = (cell: number, n: string, bars: number) => {
+    const { x, y } = at(cell);
+    ctx.fillStyle = '#0b0d10';
+    ctx.fillRect(x, y, cw, ch);
+    ctx.fillStyle = '#f4f6f8';
+    ctx.fillRect(x + cw * 0.045, y + ch * 0.07, cw * 0.91, ch * 0.86);
+    ctx.fillStyle = '#0b0d10';
+    ctx.fillRect(x + cw * 0.075, y + ch * 0.11, cw * 0.85, ch * 0.78);
+    // bars down the left
+    ctx.fillStyle = '#f4f6f8';
+    for (let i = 0; i < bars; i++) {
+      ctx.fillRect(x + cw * (0.12 + i * 0.095), y + ch * 0.2, cw * 0.055, ch * 0.6);
+    }
+    ctx.fillStyle = '#f4f6f8';
+    text(n, x + cw * (0.14 + bars * 0.095) + cw * 0.22, y + ch * 0.52, ch * 0.62, cw * 0.42);
+  };
+  distBoard(VCELL.dist200, '200', 4);
+  distBoard(VCELL.dist150, '150', 3);
+  distBoard(VCELL.dist100, '100', 2);
+  distBoard(VCELL.dist50, '50', 1);
+
+  // ── plain plates ─────────────────────────────────────────────────────────
+  {
+    const w = at(VCELL.white);
+    ctx.fillStyle = '#f2f4f5'; ctx.fillRect(w.x, w.y, cw, ch);
+    const d = at(VCELL.dark);
+    ctx.fillStyle = '#1a1c1f'; ctx.fillRect(d.x, d.y, cw, ch);
+    const p = at(VCELL.pitLane);
+    ctx.fillStyle = '#0f2f66'; ctx.fillRect(p.x, p.y, cw, ch);
+    ctx.fillStyle = '#eef4ff';
+    text('PIT LANE', p.x + cw * 0.5, p.y + ch * 0.5, ch * 0.44, cw * 0.86);
+    const g = at(VCELL.gridBoard);
+    ctx.fillStyle = '#12141a'; ctx.fillRect(g.x, g.y, cw, ch);
+    ctx.fillStyle = '#d8dee6';
+    text(venueLabel(), g.x + cw * 0.5, g.y + ch * 0.5, ch * 0.4, cw * 0.88);
+  }
+
+  // ── team fascia bands, for the garage frontage ───────────────────────────
+  const teams: [string, string, string][] = [
+    ['#0e2a52', '#e8eefc', 'ARDEN'],
+    ['#8c1723', '#ffe9d6', 'FALCONE'],
+    ['#123f2c', '#e2fff0', 'VERSTELL'],
+    ['#2a2d33', '#ffb547', 'MARLOW'],
+  ];
+  for (let k = 0; k < 4; k++) {
+    const { x, y } = at(VCELL.team0 + k);
+    ctx.fillStyle = teams[k][0]; ctx.fillRect(x, y, cw, ch);
+    ctx.fillStyle = teams[k][1];
+    ctx.fillRect(x, y + ch * 0.86, cw, ch * 0.09);
+    text(teams[k][2], x + cw * 0.5, y + ch * 0.44, ch * 0.42, cw * 0.86);
+  }
+
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = textures.anisotropy;
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  t.needsUpdate = true;
+  return t;
+}
+
+/**
+ * ── THE CROWD SHEET, AND WHY IT IS A TEXTURE ─────────────────────────────
+ * A 180 m stand at a 0.62 m seat pitch and 16 rows is 4 600 seats. Instancing
+ * a 50-triangle figure per seat is 230 000 triangles PER STAND and is simply
+ * not on the table in a frame that is already fill-bound.
+ *
+ * So the seating rake carries a banded albedo instead: blobs at seat pitch in
+ * clothing colours over a dark seat/shadow field, tiling 16 seats × 8 rows.
+ * At every distance past ~60 m that is indistinguishable from the instanced
+ * version, and instanced figures then go only where they earn their triangles
+ * — the front rows and the top rail, where the silhouette is against the sky.
+ */
+function buildCrowdTexture(size: number): THREE.Texture {
+  const { c, ctx } = makeCanvas(size);
+  const cols = 16, rows = 8;
+  const cw = size / cols, ch = size / rows;
+  // Seat field: dark, with a per-row value step so the terracing still reads
+  // where the crowd thins.
+  ctx.fillStyle = '#23262b';
+  ctx.fillRect(0, 0, size, size);
+  for (let r = 0; r < rows; r++) {
+    ctx.fillStyle = r % 2 ? 'rgba(0,0,0,0.16)' : 'rgba(255,255,255,0.03)';
+    ctx.fillRect(0, r * ch, size, ch);
+    // seat backs
+    ctx.fillStyle = 'rgba(30,52,96,0.55)';
+    for (let s = 0; s < cols; s++) ctx.fillRect(s * cw + cw * 0.1, r * ch + ch * 0.55, cw * 0.8, ch * 0.4);
+  }
+  const shirts = [
+    '#b23b3b', '#2d4a86', '#dcd6c8', '#3a6b40', '#c49128', '#4a4d55',
+    '#8f4d7e', '#d4622a', '#2f8391', '#e0e4ea', '#6d3a24', '#1f2b3d',
+  ];
+  const skin = ['#c99a72', '#8a5c3b', '#e4c0a0', '#6b4326', '#d8a882'];
+  // Deterministic: this texture must be identical on every boot or two chunks
+  // of the same stand would not match.
+  let seed = 0x9e3779b1 >>> 0;
+  const rnd = () => {
+    seed ^= seed << 13; seed >>>= 0;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5; seed >>>= 0;
+    return seed / 4294967296;
+  };
+  for (let r = 0; r < rows; r++) {
+    for (let s = 0; s < cols; s++) {
+      if (rnd() > 0.86) continue;                    // empty seat
+      const jx = (rnd() - 0.5) * cw * 0.22;
+      const cx = s * cw + cw * 0.5 + jx;
+      const cy = r * ch + ch * 0.62;
+      const w = cw * (0.52 + rnd() * 0.2);
+      const h = ch * (0.56 + rnd() * 0.16);
+      ctx.fillStyle = shirts[(rnd() * shirts.length) | 0];
+      // torso: a rounded blob, wider than tall at this scale
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, w * 0.5, h * 0.42, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = skin[(rnd() * skin.length) | 0];
+      ctx.beginPath();
+      ctx.ellipse(cx, cy - h * 0.42, w * 0.22, h * 0.24, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = textures.anisotropy;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.needsUpdate = true;
+  return t;
+}
+
+/**
+ * ── THE CATCH-FENCE WEAVE ────────────────────────────────────────────────
+ * The debris fence is ONE QUAD PER BAY. Everything that distinguishes an FIA
+ * catch fence from an airport perimeter — the woven wire, the three white
+ * tension bands, the darker top panel where it cants over the track — is in
+ * this texture, because a quad is two triangles and a modelled band is not.
+ *
+ * v does NOT repeat (ClampToEdge): the bands sit at fixed heights up the
+ * fence. u repeats at 2 m. `generate` writes row 0 first and CanvasTexture
+ * flips Y, so generate-space v = 0 is the TOP of the fence.
+ */
+function buildCatchMeshTexture(size: number): THREE.Texture {
+  const img = generate(size, (u, v, o) => {
+    const g = 20;                                   // wires per 2 m tile
+    const fu = Math.abs(((u * g) % 1) - 0.5) * 2;
+    const fv = Math.abs(((v * g * 1.6) % 1) - 0.5) * 2;
+    const wire = Math.max(fu, fv);
+    let a = wire > 0.78 ? 255 : 0;
+    let shade = 148 + (fu > fv ? 38 : 0);
+    // three tension bands, in generate-space (v = 0 is the fence top)
+    // UV v = 1 − generate v, and the canted top panel starts at UV 0.765, so
+    // all three bands must sit ABOVE generate v 0.235 or they land on the cant.
+    for (const bv of [0.32, 0.60, 0.88]) {
+      if (Math.abs(v - bv) < 0.030) { a = 255; shade = 236; }
+    }
+    // the canted top panel reads slightly darker — it faces the sky, so in the
+    // camera pass it is the part that would otherwise disappear against it
+    if (v < 0.235) shade *= 0.72;
+    o[0] = o[1] = o[2] = shade;
+    o[3] = a;
+  });
+  const t = toTexture(img, { srgb: true, anisotropy: textures.anisotropy });
+  t.wrapS = THREE.RepeatWrapping;
+  t.wrapT = THREE.ClampToEdgeWrapping;
+  return t;
+}
+
 // ───────────────────────────────────────────────────────── material set
 
 type MatKey =
   | 'render' | 'brick' | 'wood' | 'stone' | 'roof' | 'metal' | 'rust' | 'tyre'
   | 'sign' | 'glass' | 'lit' | 'decal' | 'banner' | 'fenceMesh' | 'flag' | 'emissive'
-  | 'galv' | 'board' | 'hedge' | 'floodLens';
+  | 'galv' | 'board' | 'hedge' | 'floodLens'
+  // ── the venue layer. See the VENUE block above `buildVenueBarriers`.
+  | 'hoarding' | 'crowdTex' | 'catchMesh';
 
 interface MatEntry {
   mat: THREE.Material;
@@ -1806,6 +2136,64 @@ class PropMaterials {
     });
     this.map.set('floodLens', { mat: floodLens, uvScale: 1, cast: false, receive: false });
     this.disposables.push(floodLens);
+
+    // ══════════════════════════════════════════════════════════════════════
+    //  THE VENUE MATERIALS. Three, and no more.
+    // ══════════════════════════════════════════════════════════════════════
+    // Every one of these is a program pair once its LOD-fading twin is built,
+    // so the whole track-furniture layer costs six programs against a 100-
+    // program baseline. Anything the venue needs that one of the twenty
+    // materials above can express, it reuses.
+
+    // ── advertising hoardings, distance boards, team fascias ────────────────
+    // One atlas, one FrontSide standard material, `decal`-free. The retro hook
+    // is deliberately weak (2.2 against a sign's 5.0): a hoarding is printed
+    // vinyl, not retroreflective sheeting, and at a floodlit venue there are
+    // 3 000 of them in frame — a strong flare turns the whole barrier line
+    // into a white bar. (That failure has already been paid for once: see the
+    // FLOODLIT VENUE note in `update`.)
+    {
+      const tex = buildVenueAtlas(tier === 'low' ? 1024 : 2048);
+      this.disposables.push(tex);
+      const mat = new THREE.MeshStandardMaterial({
+        map: tex, emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: 0,
+        roughness: 0.52, metalness: 0, vertexColors: true, side: THREE.FrontSide,
+      });
+      this.hookRetro(mat, 2.2, 'hoarding');
+      this.map.set('hoarding', { mat, uvScale: 1, cast: true, receive: true });
+      this.disposables.push(mat);
+    }
+
+    // ── the crowd sheet on the seating rake ────────────────────────────────
+    // Not emissive, not alpha-tested, no shadow: it IS the seating deck's
+    // albedo. `receive` stays on so the stand's own canopy darkens it, which
+    // is most of what makes a covered stand read as covered.
+    {
+      const tex = buildCrowdTexture(tier === 'low' ? 256 : 512);
+      this.disposables.push(tex);
+      const mat = new THREE.MeshStandardMaterial({
+        map: tex, roughness: 0.94, metalness: 0, vertexColors: true, side: THREE.FrontSide,
+      });
+      this.map.set('crowdTex', { mat, uvScale: 1, cast: false, receive: true });
+      this.disposables.push(mat);
+    }
+
+    // ── debris fencing ─────────────────────────────────────────────────────
+    // Separate from `fenceMesh`, which is the road-course catch fence over a
+    // drop and must keep its own look. This one carries the tension bands and
+    // the canted top panel, and it is the single biggest fill risk in the
+    // file: alpha-tested, double-sided, 5 m tall and 6.5 km long. It is held
+    // by DISTANCE, in `Props.buildVenueBarriers` — see the cutoff there.
+    {
+      const tex = buildCatchMeshTexture(tier === 'low' ? 128 : 256);
+      this.disposables.push(tex);
+      const mat = new THREE.MeshStandardMaterial({
+        map: tex, alphaTest: 0.42, roughness: 0.58, metalness: 0.65,
+        vertexColors: true, side: THREE.DoubleSide,
+      });
+      this.map.set('catchMesh', { mat, uvScale: 1, cast: false, receive: false });
+      this.disposables.push(mat);
+    }
   }
 
   /**
@@ -1926,6 +2314,28 @@ interface BuildOpts {
   lod?: LodEntry[];
   /** Metres beyond which a chunk of this material stops casting. */
   shadowCutoff?: (k: MatKey) => number;
+  /**
+   * ── METRES BEYOND WHICH A CHUNK OF THIS MATERIAL IS NOT DRAWN AT ALL ──────
+   *
+   * MERGED GEOMETRY HAD NO DRAW CUTOFF OF ANY KIND BEFORE THIS. `build` pushed
+   * a `LodEntry` only when the material CAST and a `shadowCutoff` was supplied,
+   * and it pushed it with `cutoff: Infinity` — so a merged batch was drawn at
+   * every distance forever, and a batch whose material does not cast (a mesh
+   * fence, a hoarding) got no entry at all and could not be culled even in
+   * principle.
+   *
+   * That is survivable for masonry. It is not survivable for 6.5 km of
+   * alpha-tested, double-sided, 5 m tall debris fence: an alpha-test fragment
+   * that discards still runs the whole fragment shader, and at 130 m a 50 mm
+   * wire subtends 0.09 px at 1080p/58°, so every fragment past that is cost
+   * with no image attached to it.
+   *
+   * The entry now dissolves over the last `drawBand` metres before the cutoff
+   * (the same dither twin the roadside boundary uses) and `update()` hides it
+   * after, so nothing pops. Materials with no entry here keep the old
+   * behaviour exactly.
+   */
+  drawCutoff?: (k: MatKey) => number;
 }
 
 /** One RawBuilder per material; baked into meshes per material (and per chunk). */
@@ -1955,6 +2365,7 @@ class Merger {
         ? b.geometryChunks(name, opts.chunk, opts.chunkMin)
         : [b.geometry(name)];
       const shadowCutoff = cast && opts.shadowCutoff ? opts.shadowCutoff(k) : Infinity;
+      const drawCutoff = opts.drawCutoff ? opts.drawCutoff(k) : Infinity;
       for (let p = 0; p < parts.length; p++) {
         const g = parts[p];
         geos.push(g);
@@ -1965,7 +2376,7 @@ class Merger {
         mesh.name = parts.length > 1 ? `${name}#${p}` : name;
         if (k === 'decal') mesh.renderOrder = 1;
         parent.add(mesh);
-        if (opts.lod && shadowCutoff < 1e5 && g.boundingSphere) {
+        if (opts.lod && (shadowCutoff < 1e5 || drawCutoff < 1e5) && g.boundingSphere) {
           const c = g.boundingSphere.center;
           // A merged chunk has no per-prop origin to shrink about, so its shadow
           // dissolves instead. Nothing changes in the camera pass — only the
@@ -1976,10 +2387,21 @@ class Merger {
               e.mat, 'dither', sd1 - shadowBand(shadowCutoff), sd1,
             );
           }
+          // The draw cutoff dissolves in the CAMERA pass, so it needs the
+          // dithering twin bound while the chunk is inside the band. Same
+          // mechanism the roadside boundary uses; `update()` drives the swap
+          // and only binds the discarding material when it can be seen.
+          let swap: { m: THREE.Mesh; plain: THREE.Material; fade: THREE.Material }[] | null = null;
+          let fadeStart = Infinity;
+          if (drawCutoff < 1e5) {
+            const d1 = drawCutoff * FADE_END;
+            fadeStart = d1 - drawBand(drawCutoff);
+            swap = [{ m: mesh, plain: e.mat, fade: this.mats.fade(e.mat, 'dither', fadeStart, d1) }];
+          }
           opts.lod.push({
             mesh, casters: [mesh], cx: c.x, cy: c.y, cz: c.z, radius: g.boundingSphere.radius,
-            cutoff: Infinity, shadowCutoff, cast,
-            swap: null, fadeStart: Infinity, swapped: false,
+            cutoff: drawCutoff < 1e5 ? drawCutoff : Infinity, shadowCutoff, cast,
+            swap, fadeStart, swapped: false,
           });
         }
       }
@@ -2286,6 +2708,89 @@ const HEDGE_PROFILE = [
 /** Pit-wall / bridge-parapet section with a coping overhang. */
 const PARAPET_PROFILE = [-0.16, 0, 0.16, 0, 0.16, 0.82, 0.22, 0.86, 0.22, 0.98, -0.22, 0.98, -0.22, 0.86, -0.16, 0.82];
 
+// ══════════════════════════════════════════════════════════════════════════
+//  VENUE GEOMETRY CONSTANTS
+// ══════════════════════════════════════════════════════════════════════════
+/**
+ * ONE BAY. Debris-fence posts, hoarding panels, Armco rows and barrier
+ * colliders all step at this pitch, and that is not a coincidence — it is the
+ * only way the four stay registered with each other over 6.5 km. A hoarding
+ * that starts 1.3 m before its post reads as a bug from the cockpit.
+ *
+ * 4 m is also the real thing: FIA debris fencing runs 4 m bays and Armco is
+ * spliced at 4.0 m (2.0 m post spacing, every other post at a splice).
+ */
+const V_BAY = 4.0;
+/** Lateral clearance from the flat-bench edge to the barrier line, metres. */
+const V_BARRIER_CLEAR = 0.9;
+/** Barrier top above the ground at its own foot, metres. */
+const V_BARRIER_H = 1.00;
+/** Top of the debris fence above the ground at its foot, metres. */
+const V_FENCE_TOP = 5.20;
+/** Height at which the fence starts to cant back over the track. */
+const V_FENCE_CANT_Y = 4.04;
+/** Horizontal reach of the canted top panel, metres (1.2 m of post at 15°). */
+const V_FENCE_CANT_X = 0.31;
+/** Hoarding band: bottom, top, and how far inboard of the barrier line it sits. */
+const V_HOARD_Y0 = 0.02, V_HOARD_Y1 = 1.02, V_HOARD_IN = 0.22;
+/**
+ * Collider chord, metres. NOT `V_BAY`.
+ *
+ * `queryBarriers` writes into a physics-owned scratch sized 64 and returns
+ * early if it fills, and the barrier grid is 24 m. A continuous double-sided
+ * barrier at a 4 m chord puts 6 segments per line into every cell, so an 8 m
+ * query touching 4 cells could see 48 with both sides in range — a hairpin
+ * would be on the edge of losing segments. At 6 m it is 4 per line per cell,
+ * 32 worst case, and a 6 m chord is within 0.06 m of the arc on this world's
+ * tightest (65 m) corner.
+ */
+const V_COLLIDER_CHORD = 6.0;
+/**
+ * ── THE DEBRIS-FENCE DRAW CUTOFF, AND WHY IT IS THE NUMBER IT IS ──────────
+ *
+ * The fence mesh is alpha-tested and double-sided. An alpha-test fragment that
+ * discards still runs the entire fragment shader, and this is a 5.2 m tall,
+ * 6.5 km long band that stands between the camera and most of the frame. It is
+ * the single largest fill risk in this file.
+ *
+ * At 130 m a 50 mm wire subtends 0.09 px at 1080p / 58° hfov. There is no
+ * image past that — only aliasing — so the mesh is cut there and the POSTS,
+ * which are what actually carries the fence's silhouette at distance, run to
+ * 180 m. Beyond that the barrier line and the hoardings carry it.
+ */
+const V_FENCE_MESH_CUT = 130;
+const V_FENCE_POST_CUT = 180;
+/** Hoardings: a 4 m board is ~9 px wide at 260 m, which is still a colour. */
+const V_HOARD_CUT = 260;
+
+/**
+ * ── MEASURING THE BENCH EDGE ──────────────────────────────────────────────
+ * Probe pitch and the slope that counts as "no longer flat".
+ *
+ * The test is a SLOPE and not a height because the bench carries a 2 % crossfall
+ * — it has to drain — so a fixed height tolerance finds the edge 30 m early on a
+ * 55 m apron. The batter beyond runs at 20–80 %. 9 % is an order of magnitude
+ * clear of the crossfall and well under the shallowest batter.
+ */
+const V_ENV_STEP = 1.5;
+const V_ENV_SLOPE = 0.09;
+/** Widest bench this file will believe in, metres. Also the probe's stop. */
+const V_ENV_MAX = 70;
+/** The barrier is never closer to the tarmac edge than this, metres. */
+const V_BARRIER_MIN = 4.0;
+/** Concrete-wall height where the barrier is a wall, metres. */
+const V_WALL_H = 1.15;
+/** Barrier top-cap depth, metres — the visible thickness of the run. */
+const V_BARRIER_T = 0.34;
+/** Built radius, metres, at or below which the outside gets TecPro. */
+const V_TECPRO_RADIUS = 260;
+/** …and tyre stacks stacked against it. */
+const V_TYRE_RADIUS = 150;
+/** How many corners earn a full set of braking boards. */
+const V_BOARD_CORNERS = 3;
+/** Pit-lane width plus the wall, from the tarmac edge to the garage frontage. */
+const V_PIT_LANE_OUT = 13.0;
+
 interface Corner {
   /** peak arc-length */
   s: number;
@@ -2316,6 +2821,16 @@ export class Props {
    */
   private chunkMerger: Merger;
   /**
+   * The venue layer's own batch. Separate from `nearMerger` for one reason:
+   * it is the only batch that needs a per-material DRAW cutoff (the debris
+   * fence at 130 m, the hoardings at 260 m), and a cutoff is a property of the
+   * whole `build` call. Chunked tighter than the near batch too — 220 m rather
+   * than 300 — because everything in it is a thin ribbon along the lap, so a
+   * chunk's bounding sphere is almost exactly half its length and the culling
+   * is unusually effective.
+   */
+  private venueMerger: Merger;
+  /**
    * Everything emitted while this is true lands in the far-field batch: its own
    * bounding sphere (so it frustum-culls as a unit) and no shadow casting.
    */
@@ -2327,6 +2842,49 @@ export class Props {
   private len = 0;
   private corners: Corner[] = [];
   private railMask!: Uint8Array;
+
+  // ── the venue layer ───────────────────────────────────────────────────────
+  /** `circuit` or `road`. See the VENUE block at the top of this file. */
+  private venue: VenueStyle = 'road';
+  private get isCircuit() { return this.venue === 'circuit'; }
+  /**
+   * ── THE ENVELOPE, MEASURED ───────────────────────────────────────────────
+   * Half-width of DEAD-FLAT graded ground either side of the centreline, in
+   * metres from the centreline, per frame. `envL` is the `−r` side.
+   *
+   * IT IS MEASURED, NOT ASKED FOR, and that is the whole robustness argument
+   * for this file. Where the flat bench ends is exactly where the furniture
+   * has to stand, and the terrain already knows: walking outward until the
+   * ground leaves the verge datum finds it in ~30 probes per station. If the
+   * road agent grades a 55 m run-off, the measurement finds 55 m and every
+   * barrier, fence post and hoarding moves out to it with no coupling, no
+   * shared constant and no ordering requirement between two agents' work. If
+   * it grades nothing, the measurement finds the 9.3 m bench that is there
+   * today and the venue is built tight against it — which is a street circuit
+   * rather than Barcelona, but it is unmistakably still a circuit.
+   *
+   * A published `road.envelopeAt(s, side)` is preferred when it exists, purely
+   * because it is cheaper and authoritative; the probe is the fallback and the
+   * proof.
+   */
+  private envL!: Float32Array;
+  private envR!: Float32Array;
+  /**
+   * THE BARRIER LINE, resolved once. World x / z / foot-Y per frame per side
+   * (side index 0 = `−r`, 1 = `+r`).
+   *
+   * Every venue emitter reads this table and nothing recomputes it: the Armco
+   * sweep, the debris-fence posts, the fence mesh, the hoarding panels, the
+   * distance boards and the physics colliders are all the same line by
+   * construction. A collider that no longer lines up with a rail is worse than
+   * no collider, because the car bounces off nothing.
+   */
+  private vbx!: Float32Array;
+  private vbz!: Float32Array;
+  private vby!: Float32Array;
+  /** Barrier type per frame per side: 0 none, 1 Armco, 2 wall, 3 TecPro. */
+  private vtL!: Uint8Array;
+  private vtR!: Uint8Array;
   /** Footprints already taken by architecture, shared by every placer. */
   private claimed: { x: number; z: number; r: number }[] = [];
 
@@ -2437,7 +2995,9 @@ export class Props {
     this.nearMerger = new Merger(this.mats);
     this.farMerger = new Merger(this.mats);
     this.chunkMerger = new Merger(this.mats);
+    this.venueMerger = new Merger(this.mats);
     this.object.name = 'props';
+    this.venue = detectVenueStyle();
 
     this.buildFrames();
     this.buildRoadGrid();
@@ -2449,34 +3009,64 @@ export class Props {
     // Bridges run first: a valley span replaces the guardrail with its own
     // parapet and clears those frames from the rail mask.
     this.buildBridges();
-    this.buildGuardrail();
-    this.buildGuidePosts();
-    this.buildRoadsideFurniture();
-    this.buildLighting();
-    // Before the start complex, so `assertStartClear` at the end of this
-    // constructor sees the masts too — a 21 m rig is exactly the kind of thing
-    // that check exists for.
-    this.buildFloodlights();
-    this.buildStartFinish();
-    this.buildTechnicalSection();
-    this.buildDirectionSigns();
-    this.buildFieldBoundaries();
-    // Two hamlets on opposite sides of the lap: one settlement was never going
-    // to dress a 9 km circuit, and half the shots never see it.
-    this.buildVillage(this.villageS(), 0x0a11ce, [7, 0, 0, 4, 1, 2, 3, 6, 0, 3, 2, 5]);
-    this.buildVillage(this.len * 0.585, 0x0b22df, [0, 7, 3, 2, 1, 0, 3, 5, 0, 4]);
-    // Clusters take their pick of the sightlines before the random scatter fills
-    // the rest of the valley in.
-    this.buildLandmarkClusters();
-    this.buildOutlyingBuildings();
-    this.buildLandmarks();
-    // The horizon last: it claims whatever high ground is still free.
-    this.buildFarSilhouettes();
-    this.buildTelegraph();
-    // Last, so it can break its runs around every footprint already claimed:
-    // a boundary that stops at a farmyard gable is correct, one that goes
-    // through it is not.
-    this.buildRoadsideBoundary();
+
+    // ══════════════════════════════════════════════════════════════════════
+    //  ROAD COURSE  or  PERMANENT CIRCUIT. See the VENUE block at the top.
+    // ══════════════════════════════════════════════════════════════════════
+    //
+    // This is not a switch between "less" and "more". It is a switch between
+    // two kinds of place, and the suppression on the circuit side is what PAYS
+    // for the venue side: HANDOFF records 1 622 prop instances per km on the
+    // Grand Prix layout, of which the great majority is guardrail, delineators
+    // and guide posts — all three of which a circuit does differently or not at
+    // all. Hedgerow at the tarmac edge, telegraph poles, chevrons, km markers
+    // and a village on the racing line are the five things that say ROAD
+    // COURSE loudest, and every one of them goes.
+    if (this.isCircuit) {
+      this.buildEnvelope();
+      this.buildVenueBarriers();
+      this.buildVenueStands();
+      this.buildFloodlights();
+      this.buildStartFinish();
+      this.buildPitComplex();
+      this.buildVenueDressing();
+      this.buildTechnicalSection();
+      // The horizon still belongs to the landscape: a circuit sits in a place.
+      // What changes is that nothing is allowed inside the venue envelope.
+      this.buildLandmarkClusters();
+      this.buildOutlyingBuildings();
+      this.buildLandmarks();
+      this.buildFarSilhouettes();
+    } else {
+      this.buildGuardrail();
+      this.buildGuidePosts();
+      this.buildRoadsideFurniture();
+      this.buildLighting();
+      // Before the start complex, so `assertStartClear` at the end of this
+      // constructor sees the masts too — a 21 m rig is exactly the kind of
+      // thing that check exists for.
+      this.buildFloodlights();
+      this.buildStartFinish();
+      this.buildTechnicalSection();
+      this.buildDirectionSigns();
+      this.buildFieldBoundaries();
+      // Two hamlets on opposite sides of the lap: one settlement was never
+      // going to dress a 9 km circuit, and half the shots never see it.
+      this.buildVillage(this.villageS(), 0x0a11ce, [7, 0, 0, 4, 1, 2, 3, 6, 0, 3, 2, 5]);
+      this.buildVillage(this.len * 0.585, 0x0b22df, [0, 7, 3, 2, 1, 0, 3, 5, 0, 4]);
+      // Clusters take their pick of the sightlines before the random scatter
+      // fills the rest of the valley in.
+      this.buildLandmarkClusters();
+      this.buildOutlyingBuildings();
+      this.buildLandmarks();
+      // The horizon last: it claims whatever high ground is still free.
+      this.buildFarSilhouettes();
+      this.buildTelegraph();
+      // Last, so it can break its runs around every footprint already claimed:
+      // a boundary that stops at a farmyard gable is correct, one that goes
+      // through it is not.
+      this.buildRoadsideBoundary();
+    }
 
     // ── the near batches are CHUNKED, not global ────────────────────────────
     // See `RawBuilder.geometryChunks`. One mesh per material spans the whole
@@ -2497,6 +3087,18 @@ export class Props {
     // curve is paying calls for very little; above it, triangles come back fast.
     this.nearMerger.build(this.object, this.geos, {
       chunk: 300, chunkMin: 1200, lod: this.lod, shadowCutoff: (k) => this.shadowFar(k),
+    });
+    // ── the venue batch ─────────────────────────────────────────────────────
+    // 220 m columns and a real DRAW cutoff per material. Everything in here is
+    // a ribbon along the lap, so a column's bounding sphere is close to half
+    // its length and the frustum test bites hard; `chunkMin` is low because a
+    // 220 m length of hoarding is only ~110 triangles and must not be folded
+    // into a neighbour 400 m away, which would undo the whole point.
+    this.venueMerger.build(this.object, this.geos, {
+      chunk: 220, chunkMin: 240, lod: this.lod, tag: 'v.',
+      shadowCutoff: (k) => this.shadowFar(k),
+      drawCutoff: (k) => (k === 'catchMesh' ? V_FENCE_MESH_CUT
+        : k === 'hoarding' ? V_HOARD_CUT : Infinity),
     });
     this.farMerger.build(this.object, this.geos, { forceCast: false, forceReceive: false, tag: 'far.' });
     this.inst.build(this.object, this.lod, this.geos, this.mats);
@@ -3301,6 +3903,14 @@ export class Props {
       // flat plates a few millimetres thick
       case 'sign': case 'board': return 160;
       case 'tyre': return 200;
+      // ── the venue layer ────────────────────────────────────────────────
+      // A 5 m wire fence casting into three cascades for 6.5 km would be the
+      // most expensive single mistake available in this file, so `catchMesh`
+      // never casts at all (its material has `cast: false`). A hoarding is a
+      // 20 mm board — nothing a 162 mm cascade-2 texel can hold past ~120 m —
+      // and the crowd sheet is painted onto a deck that is already a caster.
+      case 'hoarding': return 120;
+      case 'catchMesh': case 'crowdTex': return 0;
       // buildings, walls, roofs, hedgerows — real occluders, keep them
       default: return sd * 1.3;
     }
@@ -5372,6 +5982,506 @@ export class Props {
       mesh.name = 'props.flag';
       this.object.add(mesh);
     }
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  //  THE VENUE LAYER
+  // ══════════════════════════════════════════════════════════════════════════
+  //
+  // Five methods, in the order the constructor calls them, and the order is the
+  // dependency order: everything below stands on the line `buildEnvelope`
+  // resolves, and nothing recomputes it. A collider that no longer lines up
+  // with a rail is worse than no collider, because the car bounces off nothing.
+
+  /**
+   * WHERE THE FLAT GROUND ENDS — resolved once, for everything else.
+   *
+   * Fills `envL` / `envR` (bench half-width per frame per side) and from them
+   * the barrier line `vbx` / `vbz` / `vby` and its type `vtL` / `vtR`.
+   *
+   * The road publishes `envelopeAt(s, side)` when the venue envelope has been
+   * graded, and that is authoritative and cheap. When it does not — an older
+   * road build, or a layout whose venue profile grades nothing — the ground is
+   * MEASURED instead, by walking outward until it stops being flat. The two
+   * must never disagree, and the fallback is what makes that checkable rather
+   * than assumed.
+   *
+   * The test is a SLOPE, not a height. The bench carries a 2 % crossfall (it
+   * has to drain), so a fixed height tolerance finds the bench edge 30 m early
+   * on a 55 m apron; the batter beyond it runs at 20–80 %. 9 % sits an order of
+   * magnitude clear of both.
+   */
+  private buildEnvelope() {
+    const N = this.frames.length;
+    this.envL = new Float32Array(N);
+    this.envR = new Float32Array(N);
+    this.vbx = new Float32Array(N * 2);
+    this.vbz = new Float32Array(N * 2);
+    this.vby = new Float32Array(N * 2);
+    this.vtL = new Uint8Array(N);
+    this.vtR = new Uint8Array(N);
+
+    const road = this.ctx.road as unknown as {
+      envelopeAt?: (s: number, side: number) => number;
+    };
+    const published = typeof road.envelopeAt === 'function';
+
+    /** Walk out until the ground stops being flat. ~30 probes, boot only. */
+    const measure = (i: number, side: -1 | 1) => {
+      const f = this.frames[i];
+      const start = f.hw + this.vergeLat;
+      let prev = this.sideHeight(i, side, start);
+      let w = start;
+      for (let d = start + V_ENV_STEP; d <= V_ENV_MAX; d += V_ENV_STEP) {
+        const h = this.sideHeight(i, side, d);
+        if (Math.abs(h - prev) > V_ENV_SLOPE * V_ENV_STEP) break;
+        prev = h;
+        w = d;
+      }
+      return w;
+    };
+
+    for (let i = 0; i < N; i++) {
+      const f = this.frames[i];
+      const floor = f.hw + this.vergeLat + 0.5;
+      for (const side of [-1, 1] as const) {
+        const raw = published ? road.envelopeAt!(f.s, side) : measure(i, side);
+        const env = Math.max(floor, Math.min(V_ENV_MAX, Number.isFinite(raw) ? raw : floor));
+        if (side < 0) this.envL[i] = env; else this.envR[i] = env;
+      }
+    }
+    // Smooth: a barrier line that inherits a per-frame measurement steps every
+    // 2 m, and a stepped barrier is the loudest possible tell.
+    for (let pass = 0; pass < 2; pass++) {
+      for (const arr of [this.envL, this.envR]) {
+        const tmp = new Float32Array(N);
+        for (let i = 0; i < N; i++) {
+          tmp[i] = (arr[(i - 2 + N) % N] + 2 * arr[(i - 1 + N) % N] + 3 * arr[i]
+            + 2 * arr[(i + 1) % N] + arr[(i + 2) % N]) / 9;
+        }
+        arr.set(tmp);
+      }
+    }
+
+    // ── the barrier line.
+    const sStart = this.startS();
+    for (let i = 0; i < N; i++) {
+      const f = this.frames[i];
+      for (let sIdx = 0; sIdx < 2; sIdx++) {
+        const side = (sIdx === 0 ? -1 : 1) as -1 | 1;
+        const env = sIdx === 0 ? this.envL[i] : this.envR[i];
+        // Inboard of the bench edge by the barrier's own clearance, and never
+        // closer to the tarmac than the run-off is wide enough to allow.
+        const want = Math.max(f.hw + V_BARRIER_MIN, env - V_BARRIER_CLEAR);
+        const lat = side * want;
+        const x = f.p.x + f.r.x * lat, z = f.p.z + f.r.z * lat;
+        // Foot: the LOW corner of a small footprint, buried slightly, so no
+        // undulation between frames can open daylight under the run.
+        const g = this.footprintGround(x, z, 1.2, 1.2, 0, 3, 3);
+        this.vbx[i * 2 + sIdx] = x;
+        this.vbz[i * 2 + sIdx] = z;
+        this.vby[i * 2 + sIdx] = Math.min(g.min, f.p.y + 0.2) - 0.10;
+      }
+      // Type. Concrete through the start complex (the pit wall and the main
+      // stand's frontage are both walls), TecPro on the outside of anything
+      // tight enough to be arrived at badly, Armco everywhere else.
+      const ds = Math.abs(this.startDs(f.s));
+      const t = ds < 130 ? 2 : 1;
+      this.vtL[i] = t; this.vtR[i] = t;
+    }
+    for (const c of this.corners) {
+      if (c.radius > V_TECPRO_RADIUS) continue;
+      const i0 = this.frameAt(c.s0 - 40), i1 = this.frameAt(c.s1 + 20);
+      const span = ((i1 - i0 + N) % N) + 1;
+      for (let k = 0; k < span; k++) {
+        const i = (i0 + k) % N;
+        if (Math.abs(this.startDs(this.frames[i].s)) < 130) continue;
+        if (c.outside < 0) this.vtL[i] = 3; else this.vtR[i] = 3;
+      }
+    }
+    void sStart;
+  }
+
+  /**
+   * CONTINUOUS PROTECTION, THE WHOLE LAP, ON BOTH SIDES.
+   *
+   * A road course's guardrail is intermittent and keyed to fall hazards — it is
+   * up where leaving the road means falling and absent everywhere else, which
+   * is correct for a mountain road and is the single loudest thing saying "this
+   * is not a circuit". A permanent venue is enclosed: barrier the entire lap,
+   * debris fencing above it wherever there is anything behind to protect, and
+   * advertising on its track face.
+   *
+   * ── WHAT IT COSTS AND HOW IT IS HELD ─────────────────────────────────────
+   *
+   * The fence mesh is the single largest fill risk in this file: alpha-tested,
+   * double-sided, 5.2 m tall and ~13 km long counting both sides. An alpha-test
+   * fragment that discards still runs the whole fragment shader. So it is held
+   * by DISTANCE — `V_FENCE_MESH_CUT` at 130 m, where a 50 mm wire subtends
+   * 0.09 px — and the posts, which are what actually carries the fence's
+   * silhouette further out, run to 180 m. Both dissolve rather than pop; see
+   * `drawCutoff` in `BuildOpts`.
+   */
+  private buildVenueBarriers() {
+    const N = this.frames.length;
+    const stride = Math.max(1, Math.round(V_BAY / FRAME_STEP));
+    const bArm = this.venueMerger.get('galv');
+    const bCon = this.venueMerger.get('render');
+    const bTec = this.venueMerger.get('metal');
+    const bMesh = this.venueMerger.get('catchMesh');
+    const bBoard = this.venueMerger.get('hoarding');
+    bArm.identity(); bCon.identity(); bTec.identity(); bMesh.identity(); bBoard.identity();
+
+    const armco = new THREE.Color(0.86, 0.88, 0.90);
+    const conc = new THREE.Color(0.78, 0.77, 0.74);
+    const tecA = new THREE.Color(0.10, 0.26, 0.62);
+    const tecB = new THREE.Color(0.92, 0.92, 0.90);
+    const meshC = new THREE.Color(0.72, 0.74, 0.76);
+    const white = new THREE.Color(1, 1, 1);
+    const postC = new THREE.Color(0.70, 0.72, 0.74);
+
+    for (let sIdx = 0; sIdx < 2; sIdx++) {
+      const side = (sIdx === 0 ? -1 : 1) as -1 | 1;
+      const types = sIdx === 0 ? this.vtL : this.vtR;
+      let bay = 0;
+      for (let i = 0; i < N; i += stride) {
+        const j = (i + stride) % N;
+        const f = this.frames[i];
+        const ax = this.vbx[i * 2 + sIdx], az = this.vbz[i * 2 + sIdx], ay = this.vby[i * 2 + sIdx];
+        const bx = this.vbx[j * 2 + sIdx], bz = this.vbz[j * 2 + sIdx], by = this.vby[j * 2 + sIdx];
+        // Inward normal — toward the track. This is the face everything the
+        // driver sees is mounted on.
+        const inX = -side * f.r.x, inZ = -side * f.r.z;
+        const type = types[i];
+        bay++;
+
+        // ── the barrier itself.
+        const h = type === 2 ? V_WALL_H : V_BARRIER_H;
+        const col = type === 2 ? conc : type === 3 ? (bay & 1 ? tecA : tecB) : armco;
+        const b = type === 2 ? bCon : type === 3 ? bTec : bArm;
+        // Track face, then the top. The back face is never seen from the track
+        // side and the fence stands on it, so it is not emitted — this is 6.5 km
+        // of geometry and every quad in it is paid for twice over two sides.
+        b.grime(Math.min(ay, by), 0.7, 0.45);
+        b.face(
+          ax, ay, az, bx, by, bz, bx, by + h, bz, ax, ay + h, az,
+          0, 0, V_BAY, h, col,
+        );
+        b.face(
+          ax, ay + h, az, bx, by + h, bz,
+          bx + inX * -V_BARRIER_T, by + h, bz + inZ * -V_BARRIER_T,
+          ax + inX * -V_BARRIER_T, ay + h, az + inZ * -V_BARRIER_T,
+          0, 0, V_BAY, V_BARRIER_T, _c3.copy(col).multiplyScalar(1.06),
+        );
+        b.grime(null);
+
+        // ── advertising on the track face.
+        // The hoarding sits proud of the barrier so it reads as a fixed panel
+        // rather than as paint, and it is the thing that makes a barrier line
+        // read as a VENUE at 200 m — a bare grey run does not.
+        if (type !== 3) {
+          const o = V_HOARD_IN;
+          vcellUV(HOARD_CELLS[bay % HOARD_CELLS.length], _uvr, 2);
+          bBoard.face(
+            ax + inX * o, ay + V_HOARD_Y0, az + inZ * o,
+            bx + inX * o, by + V_HOARD_Y0, bz + inZ * o,
+            bx + inX * o, by + V_HOARD_Y1, bz + inZ * o,
+            ax + inX * o, ay + V_HOARD_Y1, az + inZ * o,
+            _uvr.u0, _uvr.v0, _uvr.u1, _uvr.v1, white,
+          );
+        }
+
+        // ── debris fence: posts, then one quad per bay.
+        // Posts lean back over the track above `V_FENCE_CANT_Y`, which is what
+        // an FIA catch fence does and what distinguishes it in silhouette from
+        // an airport perimeter.
+        const pTop = ay + V_FENCE_TOP;
+        const cantX = inX * V_FENCE_CANT_X, cantZ = inZ * V_FENCE_CANT_X;
+        bArm.cyl(ax, ay + h * 0.4, az, ax, ay + V_FENCE_CANT_Y, az, 0.055, 0.048, 5, postC, false, false);
+        bArm.cyl(ax, ay + V_FENCE_CANT_Y, az, ax + cantX, pTop, az + cantZ, 0.048, 0.040, 5, postC, false, true);
+        // The mesh: lower panel vertical, upper panel canted, so two quads.
+        const y0 = ay + h, y1 = by + h;
+        const c0 = ay + V_FENCE_CANT_Y, c1 = by + V_FENCE_CANT_Y;
+        const uv1 = (V_FENCE_CANT_Y - h) / (V_FENCE_TOP - h);
+        bMesh.face(
+          ax, y0, az, bx, y1, bz, bx, c1, bz, ax, c0, az,
+          0, 1, V_BAY / 2, 1 - uv1 * 0.765, meshC,
+        );
+        bMesh.face(
+          ax, c0, az, bx, c1, bz,
+          bx + cantX, by + V_FENCE_TOP, bz + cantZ,
+          ax + cantX, ay + V_FENCE_TOP, az + cantZ,
+          0, 1 - uv1 * 0.765, V_BAY / 2, 0, meshC,
+        );
+      }
+
+      // ── colliders.
+      // Their own chord, NOT the bay: `queryBarriers` writes into a physics
+      // scratch sized 64 and the grid is 24 m, so a 4 m chord on a continuous
+      // double-sided barrier would put 48 segments in range at a hairpin and
+      // start dropping them. See `V_COLLIDER_CHORD`.
+      const cs = Math.max(1, Math.round(V_COLLIDER_CHORD / FRAME_STEP));
+      let px = 0, pz = 0, have = false;
+      for (let i = 0; i <= N; i += cs) {
+        const k = i % N;
+        const x = this.vbx[k * 2 + sIdx], z = this.vbz[k * 2 + sIdx];
+        // A concrete wall does not give; an Armco run does.
+        if (have) this.pushBarrier(px, pz, x, z, V_WALL_H, types[k] === 2 ? 0.45 : 0.38);
+        px = x; pz = z; have = true;
+      }
+    }
+
+    // ── tyre stacks, stacked against the barrier at the tightest corners.
+    // Cheap (instanced, already defined) and unmistakably motorsport.
+    for (const c of this.corners) {
+      if (c.radius > V_TYRE_RADIUS) continue;
+      const sIdx = c.outside < 0 ? 0 : 1;
+      const i0 = this.frameAt(c.s0 - 12), i1 = this.frameAt(c.s1 + 8);
+      const span = ((i1 - i0 + N) % N) + 1;
+      for (let k = 0; k < span; k += 2) {
+        const i = (i0 + k) % N;
+        const f = this.frames[i];
+        const inX = -c.outside * f.r.x, inZ = -c.outside * f.r.z;
+        const x = this.vbx[i * 2 + sIdx] + inX * 0.34;
+        const z = this.vbz[i * 2 + sIdx] + inZ * 0.34;
+        this.yawBasis(_m4, x, this.vby[i * 2 + sIdx], z, Math.atan2(f.t.x, f.t.z) + k);
+        this.inst.push('tyreStack', _m4);
+      }
+    }
+  }
+
+  /**
+   * GRANDSTANDS.
+   *
+   * Three, sited where a real circuit puts them: at the start/finish opposite
+   * the pits, and overlooking the two corners with the biggest speed change —
+   * which is where the overtaking is, and therefore where the seats are sold.
+   *
+   * The crowd is a TEXTURE on the seating rake, not instanced figures. A 180 m
+   * stand at 0.62 m seat pitch and 16 rows is 4 600 seats; a 50-triangle figure
+   * per seat is 230 000 triangles PER STAND, in a frame that is already fill-
+   * bound. Instanced figures then go only where they earn it — see `cfg.crowd`
+   * in `buildCrowd`, which the existing single stand still uses.
+   */
+  private buildVenueStands() {
+    const ranked = this.corners.slice().sort((a, b) => a.radius - b.radius);
+    const sites: { s: number; side: -1 | 1; bays: number }[] = [
+      // Main stand: opposite the pit lane, which `buildPitWall` puts on `+r`.
+      { s: this.startS() + 40, side: -1, bays: 46 },
+    ];
+    for (const c of ranked.slice(0, 2)) {
+      // Outside the corner, set back beyond the run-off, facing the apex.
+      sites.push({ s: c.s, side: c.outside, bays: 30 });
+    }
+    for (const site of sites) this.venueStand(site.s, site.side, site.bays);
+  }
+
+  /** One stand: plinth, rake, crowd sheet, canopy on trusses, back wall. */
+  private venueStand(sAt: number, side: -1 | 1, bays: number) {
+    const i0 = this.frameAt(sAt);
+    const f = this.frames[i0];
+    const rows = Math.max(8, this.cfg.seatRows * 2);
+    const seatW = 0.62, rise = 0.42, depth = 0.85;
+    const width = bays * seatW;
+    const yawFP = Math.atan2(f.t.x, f.t.z) + Math.PI / 2;
+
+    const zRoof = -1.8, zFront = -0.35, zBack = rows * depth + 0.5;
+    const halfX = width / 2 + 0.8;
+    const zMid = (zFront + zBack) * 0.5, halfZ = (zBack - zFront) * 0.5;
+
+    // Behind the barrier line, not behind a guessed setback: the stand's front
+    // face stands just outside the debris fence it looks over.
+    const env = side < 0 ? this.envL[i0] : this.envR[i0];
+    const lateral = side * (env + 2.2 + (-zRoof));
+    const ox = f.p.x + f.r.x * lateral, oz = f.p.z + f.r.z * lateral;
+    const fcx = ox + Math.sin(yawFP) * zMid, fcz = oz + Math.cos(yawFP) * zMid;
+    const g = this.footprintGround(fcx, fcz, halfX, halfZ, yawFP, 6, 5);
+    let gy = clamp(g.max, g.min, g.min + 2.6);
+    gy = clamp(gy, f.p.y - 3.0, f.p.y + 2.5);
+    const plinthFoot = Math.min(g.min, gy) - gy - 0.9;
+
+    _m4.makeRotationY(yawFP);
+    _m4.setPosition(ox, gy, oz);
+    const M = _m4.clone();
+
+    const bs = this.merger.get('render');
+    const bm = this.merger.get('metal');
+    const bc = this.merger.get('crowdTex');
+    bs.setMatrix(M); bm.setMatrix(M); bc.setMatrix(M);
+    const conc = new THREE.Color(0.76, 0.75, 0.72);
+    const steel = new THREE.Color(0.40, 0.42, 0.44);
+
+    bs.grime(g.min, 1.2, 0.44);
+    bs.box(0, plinthFoot / 2, zMid, halfX * 2, -plinthFoot, halfZ * 2,
+      _c3.copy(conc).multiplyScalar(0.93));
+    bs.grime(null);
+    this.pushBarrierBox(fcx, fcz, halfX, halfZ, yawFP, 2.5, 0.45);
+
+    // ── the rake, as ONE sloped quad carrying the crowd sheet.
+    // Terracing the concrete AND drawing the crowd on it would be two surfaces
+    // fighting over the same pixels; the steps are in the texture's per-row
+    // value break, and the silhouette that matters is the top rail.
+    const zTop = rows * depth, yTop = rows * rise;
+    bc.face(
+      -width / 2, 0, 0, width / 2, 0, 0, width / 2, yTop, zTop, -width / 2, yTop, zTop,
+      0, 0, bays / 16, rows / 8, new THREE.Color(1, 1, 1),
+    );
+    // side cheeks close the rake off, front barrier, rear wall
+    for (const sgn of [-1, 1] as const) {
+      bs.box(sgn * (width / 2 + 0.4), yTop / 2, zTop / 2, 0.4, yTop, zTop, conc);
+    }
+    bs.box(0, 0.6, -0.22, width + 0.8, 1.2, 0.34, conc);
+    bs.box(0, (yTop + 1.6) / 2, zTop + 0.25, width + 0.8, yTop + 1.6, 0.4, conc);
+
+    // ── canopy.
+    const canY = yTop + 3.6;
+    const trusses = Math.max(6, Math.round(bays / 6));
+    for (let k = 0; k <= trusses; k++) {
+      const x = -width / 2 + (width * k) / trusses;
+      bm.cyl(x, 0, zTop + 0.2, x, canY, zTop + 0.2, 0.13, 0.10, 6, steel);
+      bm.cyl(x, canY, zTop + 0.2, x, canY - 1.0, zRoof, 0.10, 0.075, 6, steel);
+      bm.cyl(x, canY - 0.4, zTop * 0.55, x, canY - 1.0, zRoof, 0.055, 0.055, 5, steel);
+    }
+    bm.box(0, canY - 0.6, (zTop + zRoof) / 2, width + 0.8, 0.16, zTop - zRoof + 0.6,
+      new THREE.Color(0.52, 0.54, 0.56));
+  }
+
+  /**
+   * THE PIT COMPLEX — a garage block, its apron, and the pit wall.
+   *
+   * Sited on `+r`, which is the side `buildPitWall` already builds on and the
+   * side `RoadNetwork` grades `envelopePit` for. A circuit without one reads as
+   * a closed road however good the rest of the venue is: it is the only piece
+   * of architecture on the lap that is unambiguously motorsport.
+   */
+  private buildPitComplex() {
+    const sStart = this.startS();
+    const N = this.frames.length;
+    const bays = 8;
+    const bayW = 13.5;
+    const total = bays * bayW;
+    const i0 = this.frameAt(sStart - total * 0.45);
+
+    const bs = this.merger.get('render');
+    const bm = this.merger.get('metal');
+    const bg = this.merger.get('glass');
+    const bf = this.merger.get('hoarding');
+    const conc = new THREE.Color(0.80, 0.79, 0.77);
+    const dark = new THREE.Color(0.22, 0.23, 0.25);
+    const glass = new THREE.Color(0.55, 0.62, 0.70);
+    const white = new THREE.Color(1, 1, 1);
+
+    for (let k = 0; k < bays; k++) {
+      const s = sStart - total * 0.45 + (k + 0.5) * bayW;
+      const i = this.frameAt(s);
+      const f = this.frames[i];
+      const yaw = Math.atan2(f.t.x, f.t.z);
+      const yawFP = yaw + Math.PI / 2;
+      // Behind the pit lane: the wall, the lane, then the garage frontage.
+      const lat = Math.max(f.hw + V_PIT_LANE_OUT,
+        this.envR[i] > 0 ? Math.min(this.envR[i] - 1.0, f.hw + V_PIT_LANE_OUT + 6) : f.hw + V_PIT_LANE_OUT);
+      const ox = f.p.x + f.r.x * lat, oz = f.p.z + f.r.z * lat;
+      const depth = 9.0, halfX = bayW / 2, halfZ = depth / 2;
+      const fcx = ox + Math.sin(yawFP) * halfZ, fcz = oz + Math.cos(yawFP) * halfZ;
+      const g = this.footprintGround(fcx, fcz, halfX, halfZ, yawFP, 4, 4);
+      const gy = clamp(g.max, g.min, g.min + 1.4);
+
+      _m4.makeRotationY(yawFP);
+      _m4.setPosition(ox, gy, oz);
+      const M = _m4.clone();
+      bs.setMatrix(M); bm.setMatrix(M); bg.setMatrix(M); bf.setMatrix(M);
+
+      const H = 6.4;
+      bs.grime(g.min, 1.0, 0.40);
+      // Shell, open to the lane: the −Z face is dropped so the garage reads as
+      // a garage rather than a shed.
+      bs.box(0, H / 2, halfZ, bayW, H, depth, conc, 0x3f & ~32);
+      bs.grime(null);
+      // The opening: a dark recess and a roller lintel.
+      bm.box(0, 2.1, 0.35, bayW - 2.2, 4.2, 0.5, dark);
+      bm.box(0, 4.5, 0.1, bayW, 0.5, 0.5, _c3.copy(conc).multiplyScalar(0.86));
+      // Upper storey: glazed hospitality, which is where the value is — it is
+      // the only reflective plane above the barrier line for a kilometre.
+      bg.box(0, H + 1.6, 0.55, bayW - 1.0, 2.6, 0.3, glass);
+      bs.box(0, H + 3.2, halfZ, bayW, 0.5, depth, conc);
+      // Team fascia band over the door.
+      vcellUV(VCELL.team0 + (k % 4), _uvr, 1);
+      bf.face(
+        -bayW / 2 + 0.6, 4.9, 0.02, bayW / 2 - 0.6, 4.9, 0.02,
+        bayW / 2 - 0.6, 6.1, 0.02, -bayW / 2 + 0.6, 6.1, 0.02,
+        _uvr.u0, _uvr.v0, _uvr.u1, _uvr.v1, white,
+      );
+      // Solid: a car that reaches the garages has had a very bad day, but it
+      // must not drive through them.
+      this.pushBarrierBox(fcx, fcz, halfX, halfZ, yawFP, 3.0, 0.45);
+    }
+
+    // The pit wall itself — the existing builder, which already solves the
+    // start-line keep-clear volume and the varying half-width.
+    this.buildPitWall(sStart);
+    void N;
+  }
+
+  /**
+   * WHAT MAKES IT LEGIBLE AS A RACE TRACK RATHER THAN A WALLED ROAD.
+   *
+   * Marshal posts at the corner entries, braking boards on the approach to the
+   * heavy stops, and a hoarding-faced pit-entry board. All of it instanced or
+   * atlased — the dressing must not cost a program or a batch.
+   */
+  private buildVenueDressing() {
+    const N = this.frames.length;
+    const bBoard = this.venueMerger.get('hoarding');
+    bBoard.identity();
+    const white = new THREE.Color(1, 1, 1);
+
+    // ── marshal posts, inside the barrier at every corner entry.
+    for (const c of this.corners) {
+      const i = this.frameAt(c.s0 - 24);
+      const f = this.frames[i];
+      const sIdx = c.outside < 0 ? 0 : 1;
+      const inX = -c.outside * f.r.x, inZ = -c.outside * f.r.z;
+      const x = this.vbx[i * 2 + sIdx] + inX * -1.4;
+      const z = this.vbz[i * 2 + sIdx] + inZ * -1.4;
+      this.yawBasis(_m4, x, this.terrainAt(x, z), z, Math.atan2(-inX, -inZ));
+      this.inst.push('marshalPost', _m4);
+    }
+
+    // ── braking boards.
+    // 200/150/100/50 m before the apex of the heaviest stops, on the outside,
+    // standing behind the barrier where the real ones are. The BARS are what
+    // reads at distance; see `distBoard` in the atlas.
+    const heavy = this.corners.slice()
+      .sort((a, b) => a.radius - b.radius)
+      .slice(0, V_BOARD_CORNERS);
+    const plates: [number, number][] = [
+      [200, VCELL.dist200], [150, VCELL.dist150], [100, VCELL.dist100], [50, VCELL.dist50],
+    ];
+    for (const c of heavy) {
+      const sIdx = c.outside < 0 ? 0 : 1;
+      for (const [dist, cell] of plates) {
+        const i = this.frameAt(c.s0 - dist);
+        const f = this.frames[i];
+        const inX = -c.outside * f.r.x, inZ = -c.outside * f.r.z;
+        const bx = this.vbx[i * 2 + sIdx], bz = this.vbz[i * 2 + sIdx];
+        const by = this.vby[i * 2 + sIdx] + V_BARRIER_H + 0.35;
+        // Face the oncoming car: across the road, cantered slightly back.
+        const w = 1.30, h = 0.65;
+        const tx = f.t.x, tz = f.t.z;
+        const x0 = bx - tx * w * 0.5, z0 = bz - tz * w * 0.5;
+        const x1 = bx + tx * w * 0.5, z1 = bz + tz * w * 0.5;
+        const o = 0.12;
+        vcellUV(cell, _uvr, 1);
+        bBoard.face(
+          x1 + inX * o, by, z1 + inZ * o,
+          x0 + inX * o, by, z0 + inZ * o,
+          x0 + inX * o, by + h, z0 + inZ * o,
+          x1 + inX * o, by + h, z1 + inZ * o,
+          _uvr.u0, _uvr.v0, _uvr.u1, _uvr.v1, white,
+        );
+      }
+    }
+    void N;
   }
 
   // ───────────────────────────────────────── bridges

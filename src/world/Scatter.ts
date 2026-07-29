@@ -3718,6 +3718,21 @@ export class Scatter {
     if (_surf.height < minAlt || _surf.height > maxAlt) return false;
     const s = _surf.surface;
     if (s === SurfaceType.Water || s === SurfaceType.Asphalt || s === SurfaceType.Kerb) return false;
+    // ── nothing grows on a run-off.
+    //
+    // `sampleSurface` cannot answer this on its own: a painted gravel trap
+    // reports `Sand` and so does a natural stream bed, which should absolutely
+    // still grow scrub. So ask whether the ground is AUTHORED. Codes 1 and 2
+    // (sealed apron, gravel trap) are swept bare every race weekend; code 3 is
+    // mown grass and keeps its ground cover, which is the whole point of it.
+    //
+    // Structural call, not a contract change — a terrain without it degrades to
+    // 0 and this is the behaviour that shipped.
+    const t = this.ctx.terrain as unknown as { paintedAt?: (x: number, z: number) => number };
+    if (typeof t.paintedAt === 'function') {
+      const painted = t.paintedAt(x, z);
+      if (painted === 1 || painted === 2) return false;
+    }
     return true;
   }
 

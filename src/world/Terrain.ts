@@ -1547,7 +1547,25 @@ export class Terrain implements ITerrain {
     const slope = Math.sqrt(this.sgx * this.sgx + this.sgz * this.sgz); // tan θ
 
     let t: SurfaceType;
-    if (slope > 0.58 || h > 160) t = SurfaceType.Gravel;             // scree / bare rock
+    // ── an authored surface wins outright.
+    //
+    // `surf` is null on a road course — nothing paints into it — so this is a
+    // null check and a return on every layout that shipped. On a circuit it is
+    // what makes the run-off REAL: a gravel trap the car merely drives across
+    // at racing speed is scenery, and scenery is the exact failure this whole
+    // feature exists to avoid.
+    //
+    // Note which SurfaceType a trap maps to. NOT `Gravel` — that is the scree
+    // the mountains are made of, grip 0.66 / drag 2.1, which a car crosses at
+    // speed. An FIA pea-gravel trap is built to STOP a car: `Sand`, grip 0.48
+    // and drag 3.4, is the row in the table that behaves like one.
+    const painted = this.surfAt(x, z);
+    if (painted !== 0) {
+      t = painted === 1 ? SurfaceType.Asphalt
+        : painted === 2 ? SurfaceType.Sand
+        : SurfaceType.Grass;
+    }
+    else if (slope > 0.58 || h > 160) t = SurfaceType.Gravel;        // scree / bare rock
     else if (this.dataAt(x, z, 3) > 0.42) t = SurfaceType.Dirt;      // graded verge
     // Stream bed: loose alluvium, and it drives like it.
     else if (slope < 0.26 && this.sampleFlow(x, z) > 0.60) t = SurfaceType.Sand;
@@ -1568,9 +1586,137 @@ export class Terrain implements ITerrain {
 
   // ─────────────────────────────────────────────────────── road integration
 
+  // ── the per-station corridor, and the surface classes painted into it ────
+
+  /**
+   * Surface-class overlay, one byte per heightfield cell. `null` until
+   * something paints into it, which on a road course is never.
+   *
+   *   0  classify normally (slope / corridor mask / biome cascade)
+   *   1  SEALED — asphalt run-off, pit lane. Grips like tarmac.
+   *   2  GRAVEL TRAP. Grips like a gravel trap, which is NOT the same thing as
+   *      the scree the mountains are made of; see `sampleSurface`.
+   *   3  MOWN. Grass, forced, regardless of what the biome thinks.
+   *
+   * It is a CPU-side mask only: nothing about it reaches the GPU, because the
+   * visible run-off is a MESH (RoadNetwork's fourth ribbon) and the shader
+   * therefore needs to know nothing. That split is deliberate — the heightfield
+   * cell is 1.95 m and no splat could give the run-off a crisp edge, while the
+   * ribbon gives it one for free. A ±1 m disagreement between where the gravel
+   * *looks* like it starts and where it *grips* is below anything a driver at
+   * 200 km/h can perceive.
+   */
+  private surf: Uint8Array | null = null;
+
+  /**
+   * Paint a surface class along a polyline with a per-station half-width.
+   *
+   * Called by `RoadNetwork` (the run-off apron and the pit lane) and by the
+   * venue's barrier module (gravel traps) AFTER `flattenCorridor`. Boot only —
+   * it rasterises, it does not sample.
+   *
+   * `halfWidths[i]` is the lateral reach at `points[i]`, metres. Overlapping
+   * calls overwrite, so paint in the order you want resolved: sealed first,
+   * then the traps on top.
+   */
+  paintSurface(points: THREE.Vector3[], halfWidths: Float32Array, code: 1 | 2 | 3): void {
+    if (!Array.isArray(points) || points.length < 2) return;
+    if (!halfWidths || halfWidths.length < points.length) return;
+    for (const p of points) {
+      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) return;
+    }
+    if (!this.surf) this.surf = new Uint8Array(this.res * this.res);
+    const S = this.surf, RES = this.res, cell = this.cell, inv = this.invCell;
+    // Densify to well under a cell so a 2 m control spacing cannot leave gaps
+    // on the inside of a hairpin.
+    const step = Math.min(cell * 0.5, 1.5);
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = points[i], b = points[i + 1];
+      const wa = halfWidths[i], wb = halfWidths[i + 1];
+      if (!(wa > 0) && !(wb > 0)) continue;
+      const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / step));
+      for (let k = 0; k < n; k++) {
+        const t = k / n;
+        const cx = a.x + (b.x - a.x) * t;
+        const cz = a.z + (b.z - a.z) * t;
+        const w = wa + (wb - wa) * t;
+        if (!(w > 0)) continue;
+        const w2 = w * w;
+        const i0 = Math.max(0, Math.floor((cx - w + EXTENT) * inv));
+        const i1 = Math.min(RES - 1, Math.ceil((cx + w + EXTENT) * inv));
+        const j0 = Math.max(0, Math.floor((cz - w + EXTENT) * inv));
+        const j1 = Math.min(RES - 1, Math.ceil((cz + w + EXTENT) * inv));
+        for (let j = j0; j <= j1; j++) {
+          const dz = -EXTENT + j * cell - cz;
+          const row = j * RES;
+          for (let ii = i0; ii <= i1; ii++) {
+            const dx = -EXTENT + ii * cell - cx;
+            if (dx * dx + dz * dz <= w2) S[row + ii] = code;
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Venue surface code at a point: 0 none, 1 sealed, 2 gravel trap, 3 mown.
+   *
+   * Public because `Scatter` needs to know that ground is AUTHORED, which
+   * `sampleSurface` cannot tell it: a painted gravel trap reports `Sand`, and
+   * so does a natural stream bed that should absolutely still grow scrub. Not
+   * on the frozen contract — callers reach it structurally and degrade to 0.
+   */
+  paintedAt(x: number, z: number): number { return this.surfAt(x, z); }
+
+  /** Nearest-cell read of the surface-class overlay. 0 when nothing painted. */
+  private surfAt(x: number, z: number): number {
+    const S = this.surf;
+    if (!S) return 0;
+    const m = this.res - 1;
+    const i = clamp(Math.round((x + EXTENT) * this.invCell), 0, m);
+    const j = clamp(Math.round((z + EXTENT) * this.invCell), 0, m);
+    return S[j * this.res + i];
+  }
+
   /**
    * Grade a smooth corridor along `points` (see the header block).
    * Idempotent-ish and designed to be called exactly once, at boot.
+   *
+   * ── PER-STATION WIDTH, AND WHY IT IS OPT-IN ──────────────────────────────
+   *
+   * `halfWidth` is one scalar for the whole lap, which is right for a road
+   * course — the bench is the built roadway and the built roadway barely
+   * changes width. A permanent racing circuit is the opposite case: it wants
+   * 22 m of flat ground on the straights, 38 m outside a corner and 55 m at a
+   * heavy braking zone, and grading the whole lap to 55 m would put a
+   * 110-metre-wide table across an alpine valley.
+   *
+   * So a caller may attach `envelope` (and optionally `maskWidth`) to each
+   * point and get a per-station bench. THE FIELD IS CHECKED BY PRESENCE, NOT BY
+   * VALUE, and that is the whole invariance argument: `RoadNetwork` already
+   * writes a per-point `halfWidth` on every layout, so keying off *that* would
+   * have quietly moved both road courses onto the new code path. Nothing writes
+   * `envelope` unless the venue is a circuit, so when it is absent the code
+   * below is the code that shipped, expression for expression, and the two
+   * Ashcombe heightfields are bit-identical. `tools/probe97.mjs` hashes all
+   * 2048² of them and fails on one differing bit rather than taking my word.
+   *
+   * On the per-station path two things also change, both of them consequences
+   * rather than choices:
+   *
+   *   · The claim rule becomes "minimise d − W" instead of "minimise d", where
+   *     W is that station's own bench half-width. Since the batter is a fixed
+   *     `falloff` metres wide, `(d − W)/falloff` IS the batter parameter, so
+   *     this claims each cell for the station whose batter is furthest along —
+   *     which is continuous across the medial axis between two branches of
+   *     unequal width, where plain nearest-point is not. (Plain nearest-point
+   *     puts natural ground on one side of that axis and a full-weight 55 m
+   *     bench on the other, i.e. a cliff.) With a constant W the two rules are
+   *     the same rule, which is why the road courses cannot notice.
+   *   · The bench carries a 2 % crossfall away from the road. A 55 m dead-level
+   *     apron does not drain and does not read as engineered ground; run-off is
+   *     built to a fall, and 2 % over 55 m is 1.1 m, which the eye reads as
+   *     flat and the water does not.
    */
   flattenCorridor(points: THREE.Vector3[], halfWidth = 9, falloff = 26): void {
     if (!Array.isArray(points) || points.length < 2) return;
@@ -1587,22 +1733,72 @@ export class Terrain implements ITerrain {
       if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return;
     }
 
+    // ── per-station envelope? Presence, never value — see the docstring.
+    //
+    // `envelope` is the symmetric width and the only field that switches the
+    // path on. `envelopeL` / `envelopeR` refine it per SIDE when the caller has
+    // them, because a circuit is not symmetric: the outside of a corner wants
+    // 38 m and the inside wants 16 m, and grading both to 38 would put a
+    // 76-metre table across the apex. L is the `−right` side, R is `+right`,
+    // where right = cross(tangent, up) — the HANDEDNESS block, not `+X`.
+    type EnvPoint = THREE.Vector3 & {
+      envelope?: number; envelopeL?: number; envelopeR?: number;
+      maskWidth?: number; maskWidthL?: number; maskWidthR?: number;
+    };
+    let variable = false;
+    for (const p of points) {
+      const e = (p as EnvPoint).envelope;
+      if (typeof e === 'number' && Number.isFinite(e) && e > 0) { variable = true; break; }
+    }
+    /** Per-side field, falling back to the symmetric one and then to a default. */
+    const sideW = (p: EnvPoint, k: keyof EnvPoint, sym: keyof EnvPoint, dflt: number) => {
+      const v = p[k], b = p[sym];
+      const base = typeof b === 'number' && Number.isFinite(b) && b > 0 ? b : dflt;
+      return Math.min(120, Math.max(cell,
+        typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : base));
+    };
+
     // Densify: the caller's control points may be metres apart, and a graded
     // surface built from chords would stair-step in plan view.
     const step = Math.min(cell * 0.75, 2);
     const px: number[] = [], py: number[] = [], pz: number[] = [];
+    // pw is the WIDER of the two sides and bounds the rasteriser; pwL/pwR are
+    // what the batter is actually shaped to.
+    const pw: number[] = [], pwL: number[] = [], pwR: number[] = [];
+    const pmL: number[] = [], pmR: number[] = [];
     for (let i = 0; i < points.length - 1; i++) {
-      const a = points[i], b = points[i + 1];
+      const a = points[i] as EnvPoint, b = points[i + 1] as EnvPoint;
       const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / step));
+      const al = variable ? sideW(a, 'envelopeL', 'envelope', halfWidth) : 0;
+      const ar = variable ? sideW(a, 'envelopeR', 'envelope', halfWidth) : 0;
+      const bl = variable ? sideW(b, 'envelopeL', 'envelope', halfWidth) : 0;
+      const br = variable ? sideW(b, 'envelopeR', 'envelope', halfWidth) : 0;
+      const aml = variable ? sideW(a, 'maskWidthL', 'maskWidth', al) : 0;
+      const amr = variable ? sideW(a, 'maskWidthR', 'maskWidth', ar) : 0;
+      const bml = variable ? sideW(b, 'maskWidthL', 'maskWidth', bl) : 0;
+      const bmr = variable ? sideW(b, 'maskWidthR', 'maskWidth', br) : 0;
       for (let k = 0; k < n; k++) {
         const t = k / n;
         px.push(a.x + (b.x - a.x) * t);
         py.push(a.y + (b.y - a.y) * t);
         pz.push(a.z + (b.z - a.z) * t);
+        if (variable) {
+          pw.push(Math.max(al + (bl - al) * t, ar + (br - ar) * t));
+          pwL.push(al + (bl - al) * t); pwR.push(ar + (br - ar) * t);
+          pmL.push(aml + (bml - aml) * t); pmR.push(amr + (bmr - amr) * t);
+        }
       }
     }
-    const last = points[points.length - 1];
+    const last = points[points.length - 1] as EnvPoint;
     px.push(last.x); py.push(last.y); pz.push(last.z);
+    if (variable) {
+      const ll = sideW(last, 'envelopeL', 'envelope', halfWidth);
+      const lr = sideW(last, 'envelopeR', 'envelope', halfWidth);
+      pw.push(Math.max(ll, lr));
+      pwL.push(ll); pwR.push(lr);
+      pmL.push(sideW(last, 'maskWidthL', 'maskWidth', ll));
+      pmR.push(sideW(last, 'maskWidthR', 'maskWidth', lr));
+    }
 
     // Nearest-point-on-polyline rasterised into transient buffers, so that
     // overlapping segments (hairpins) grade once from the closest one rather
@@ -1611,33 +1807,80 @@ export class Terrain implements ITerrain {
     const bestD = new Float32Array(cells).fill(Infinity);
     const tgtY = new Float32Array(cells);
     const inv = this.invCell;
+    // Per-station path only: the winner's bench half-width, its mask width, and
+    // the claim score `d − W` it won with.
+    const tgtW = variable ? new Float32Array(cells) : null;
+    const tgtM = variable ? new Float32Array(cells) : null;
+    const bestQ = variable ? new Float32Array(cells).fill(Infinity) : null;
 
     for (let s = 0; s < px.length - 1; s++) {
       const ax = px[s], ay = py[s], az = pz[s];
       const ex = px[s + 1] - ax, ey = py[s + 1] - ay, ez = pz[s + 1] - az;
       const ll = ex * ex + ez * ez;
-      const i0 = Math.max(0, Math.floor((Math.min(ax, ax + ex) - R + EXTENT) * inv));
-      const i1 = Math.min(RES - 1, Math.ceil((Math.max(ax, ax + ex) + R + EXTENT) * inv));
-      const j0 = Math.max(0, Math.floor((Math.min(az, az + ez) - R + EXTENT) * inv));
-      const j1 = Math.min(RES - 1, Math.ceil((Math.max(az, az + ez) + R + EXTENT) * inv));
-      for (let j = j0; j <= j1; j++) {
-        const wz = -EXTENT + j * cell;
-        const row = j * RES;
-        for (let i = i0; i <= i1; i++) {
-          const wx = -EXTENT + i * cell;
-          let t = ll > 1e-9 ? ((wx - ax) * ex + (wz - az) * ez) / ll : 0;
-          t = t < 0 ? 0 : t > 1 ? 1 : t;
-          const dxp = wx - (ax + ex * t), dzp = wz - (az + ez * t);
-          const dd = dxp * dxp + dzp * dzp;
-          const k = row + i;
-          if (dd < bestD[k]) { bestD[k] = dd; tgtY[k] = ay + ey * t; }
+      // This segment's reach. On the scalar path it is the global R and the two
+      // expressions below collapse to the ones that shipped.
+      const W = variable ? Math.max(pw[s], pw[s + 1]) : halfWidth;
+      const Rs = variable ? W + falloff : R;
+      const i0 = Math.max(0, Math.floor((Math.min(ax, ax + ex) - Rs + EXTENT) * inv));
+      const i1 = Math.min(RES - 1, Math.ceil((Math.max(ax, ax + ex) + Rs + EXTENT) * inv));
+      const j0 = Math.max(0, Math.floor((Math.min(az, az + ez) - Rs + EXTENT) * inv));
+      const j1 = Math.min(RES - 1, Math.ceil((Math.max(az, az + ez) + Rs + EXTENT) * inv));
+      if (!variable) {
+        for (let j = j0; j <= j1; j++) {
+          const wz = -EXTENT + j * cell;
+          const row = j * RES;
+          for (let i = i0; i <= i1; i++) {
+            const wx = -EXTENT + i * cell;
+            let t = ll > 1e-9 ? ((wx - ax) * ex + (wz - az) * ez) / ll : 0;
+            t = t < 0 ? 0 : t > 1 ? 1 : t;
+            const dxp = wx - (ax + ex * t), dzp = wz - (az + ez * t);
+            const dd = dxp * dxp + dzp * dzp;
+            const k = row + i;
+            if (dd < bestD[k]) { bestD[k] = dd; tgtY[k] = ay + ey * t; }
+          }
+        }
+      } else {
+        const Q = bestQ!, TW = tgtW!, TM = tgtM!;
+        const l0 = pwL[s], l1 = pwL[s + 1], r0 = pwR[s], r1 = pwR[s + 1];
+        const ml0 = pmL[s], ml1 = pmL[s + 1], mr0 = pmR[s], mr1 = pmR[s + 1];
+        for (let j = j0; j <= j1; j++) {
+          const wz = -EXTENT + j * cell;
+          const row = j * RES;
+          for (let i = i0; i <= i1; i++) {
+            const wx = -EXTENT + i * cell;
+            let t = ll > 1e-9 ? ((wx - ax) * ex + (wz - az) * ez) / ll : 0;
+            t = t < 0 ? 0 : t > 1 ? 1 : t;
+            const dxp = wx - (ax + ex * t), dzp = wz - (az + ez * t);
+            const dd = dxp * dxp + dzp * dzp;
+            const k = row + i;
+            // Which side of the centreline is this cell on? right =
+            // cross(tangent, up) = (−ez, 0, ex), so the sign of the offset
+            // dotted into it is `ex·dzp − ez·dxp`. See HANDEDNESS: this is the
+            // driver's right, and it is NOT +X.
+            const plus = (ex * dzp - ez * dxp) > 0;
+            const ws = plus ? r0 + (r1 - r0) * t : l0 + (l1 - l0) * t;
+            // `dd < (Q + ws)²` is `sqrt(dd) − ws < Q` without the square root,
+            // which matters: this is the innermost loop of the whole boot.
+            const lim = Q[k] + ws;
+            if (lim <= 0 || dd >= lim * lim) continue;
+            Q[k] = Math.sqrt(dd) - ws;
+            bestD[k] = dd;
+            tgtY[k] = ay + ey * t;
+            TW[k] = ws;
+            TM[k] = plus ? mr0 + (mr1 - mr0) * t : ml0 + (ml1 - ml0) * t;
+          }
         }
       }
     }
 
+    /** Bench crossfall, fraction. Run-off drains; a level 55 m apron does not. */
+    const RUNOFF_FALL = 0.02;
     const R2 = R * R;
     for (let k = 0; k < cells; k++) {
-      if (bestD[k] >= R2) continue;
+      const W = variable ? tgtW![k] : halfWidth;
+      const Rk = variable ? W + falloff : R;
+      const M = variable ? tgtM![k] : halfWidth;
+      if (bestD[k] >= (variable ? Rk * Rk : R2)) continue;
       const d = Math.sqrt(bestD[k]);
       const j = (k / RES) | 0, i = k - j * RES;
       const wx = -EXTENT + i * cell, wz = -EXTENT + j * cell;
@@ -1657,19 +1900,47 @@ export class Terrain implements ITerrain {
       // Clamped to (halfWidth + 2, R]: above R the outer `bestD >= R2` reject
       // would clip the toe along a hard circle, and below halfWidth the batter
       // would collapse to nothing and leave the bench edge as a vertical step.
-      const Rw = Math.max(halfWidth + 2,
-        R * (0.82 + 0.18 * fbm2(wx * 0.031, wz * 0.031, 2, 2711)));
-      const t = clamp((d - halfWidth) / Math.max(1e-3, Rw - halfWidth), 0, 1);
+      //
+      // W / Rk / M below are the per-station bench, batter reach and mask
+      // width. On the scalar path each is initialised to exactly `halfWidth`,
+      // `R` and `halfWidth`, so every expression here is the one that shipped,
+      // operation for operation and in the same order — which is what lets
+      // probe97 demand a bit-identical heightfield on the two road courses
+      // rather than a visually similar one.
+      const fb = 0.82 + 0.18 * fbm2(wx * 0.031, wz * 0.031, 2, 2711);
+      const Rw = Math.max(W + 2, Rk * fb);
+      const t = clamp((d - W) / Math.max(1e-3, Rw - W), 0, 1);
       const sm = 1 - t * t * (3 - 2 * t);
       const wg = (1 - t) * 0.75 + sm * 0.25;
-      H[k] += (tgtY[k] - CORRIDOR_DROP - H[k]) * wg;
+      // ── crossfall.
+      //
+      // The bench falls away from the built roadway at 2 %, measured from the
+      // scalar `halfWidth` — which is the road's OWN required bench and the one
+      // part of the corridor that must stay exactly where the road ribbon
+      // expects it. It is capped at the bench edge so the batter hinges from
+      // the elevation the apron actually ends at rather than being dragged on
+      // down its own slope.
+      //
+      // 2 % over a 55 m apron is 1.1 m. The eye reads that as flat; water does
+      // not, and a 55 m dead-level table reads as a car park.
+      const fall = variable ? (Math.min(d, W) - halfWidth) * RUNOFF_FALL : 0;
+      H[k] += (tgtY[k] - CORRIDOR_DROP - (fall > 0 ? fall : 0) - H[k]) * wg;
       // Excavation roughness on the batter only, held well clear of the built
       // ribbon (t > ~0.25 is at least 3 m outside the outer verge edge) so it
       // can never lift terrain into the roadway.
       H[k] += fbm2(wx * 0.085, wz * 0.085, 2, 2713) * 0.6
         * smoothstep(0.25, 0.50, t) * (1 - t * t);
       const ai = k * 4 + 3;
-      const mask = Math.round(255 * (1 - smoothstep(halfWidth * 0.6, Rw * 0.94, d)));
+      // ── the corridor mask has its own width, and that is the point of it.
+      //
+      // This channel is the graded-VERGE splat and the `Dirt` branch of
+      // `sampleSurface`. Grading 55 m of run-off must not paint 55 m of dirt
+      // verge — the apron is asphalt, gravel and mown grass, and it says so
+      // through the `surf` overlay and RoadNetwork's run-off ribbon. So the
+      // mask keeps the road's own verge width while the BENCH goes wide.
+      // `M` is `halfWidth` on the scalar path, so this is unchanged there.
+      const Mw = variable ? Math.max(M + 2, (M + falloff) * fb) : Rw;
+      const mask = Math.round(255 * (1 - smoothstep(M * 0.6, Mw * 0.94, d)));
       if (mask > D[ai]) D[ai] = mask;
     }
 

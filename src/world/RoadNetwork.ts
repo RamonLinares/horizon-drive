@@ -111,6 +111,7 @@ import type { GameContext, IRoadNetwork, RoadSample } from '../core/types';
 import { clamp, lerp, smoothstep } from '../core/types';
 import { createRoadMaterials, type RoadMaterials } from './roadMaterial';
 import { getCircuitElements, getCircuitId, integrateLayout, layoutClosure } from './circuits';
+import { getCircuitVenue, type VenueProfile } from './circuits';
 
 /**
  * THE CIRCUIT SCHEMA AND THE AUTHORED LAYOUTS NOW LIVE IN `./circuits.ts`.
@@ -288,6 +289,63 @@ const VERGE_WOBBLE = 0.46;
  * gorge stays steep, which is what a rock gorge is.
  */
 const BATTER_W = 26;
+
+// ══════════════════════════════════════════════════════════════════════════
+//  THE VENUE ENVELOPE
+// ══════════════════════════════════════════════════════════════════════════
+//
+// A permanent circuit's defining feature, seen from the cockpit, is not its
+// grandstands — it is the GROUND. Barcelona's Turn 1 has ~55 m of flat, sealed
+// run-off outside it; ours had 0.92 m of verge and then a hillside. Every piece
+// of track furniture added on top of that stands on an embankment one metre
+// from the tarmac, which is the definition of a mountain road, and it is why
+// the player said the F1 layouts still looked like the road courses.
+//
+// So the ground comes first and everything else stands in it. The widths come
+// from the layout's `VenueProfile`; what is NOT taken on faith is whether the
+// land will accept them.
+//
+// ── WHY IT IS MEASURED ────────────────────────────────────────────────────
+//
+// A real circuit is built on ground chosen for being flat. Ours cannot choose:
+// it is laid over an alpine valley whose mean cut/fill is 5.4 m (Thornbury) to
+// 19.9 m (Ashcombe GP), with a 47 m spike at one crossing. Asserting a 55 m
+// bench there does not produce Barcelona, it produces a flat-topped mesa across
+// a gorge — a worse lie than the narrow embankment it replaced.
+//
+// So `measureVenueEnvelope` walks outward from the centreline at every station
+// and stops where holding the ground flat would cost more earthwork than a
+// circuit builder would move. The envelope that comes back hugs the flat ground
+// and pinches in the gorges, which is what a circuit threaded through real
+// terrain actually looks like.
+/** Lateral probe pitch when walking out to find where the flat ground ends, m. */
+const V_PROBE_STEP = 3;
+/**
+ * Maximum rate the envelope may change, metres of width per metre of arc.
+ *
+ * The measurement is per-station and the terrain under it is noisy, so the raw
+ * result steps. A bench edge that steps is a scallop the eye follows all the
+ * way down the lap. 0.28 is a ~16° taper, which is about what a real run-off
+ * transition looks like, and it is applied forwards and backwards so a pinch
+ * point pulls its neighbours in rather than being widened back out.
+ */
+const V_TAPER_RATE = 0.28;
+/** Smoothing passes over the measured envelope, ±`V_SMOOTH_HALF` stations. */
+const V_SMOOTH_PASSES = 3;
+const V_SMOOTH_HALF = 6;
+/** Top speed used to cap the notional corner-entry speed, m/s. */
+const V_TOP_SPEED = 90;
+/** Lateral grip assumed when turning a corner radius into an entry speed. */
+const V_MU = 1.33;
+/** Longitudinal acceleration assumed when integrating an achievable speed, m/s². */
+const V_ACCEL = 6;
+/**
+ * How far before a corner the braking zone's wide run-off starts, metres.
+ *
+ * A heavy stop needs its run-off where the car would leave the road, which is
+ * under braking, not at the apex.
+ */
+const V_BRAKE_LEAD = 130;
 /** Vertical apron hung off the outer verge edge so no gap can ever show. */
 const APRON_DROP = 2.4;
 const APRON_W = 1.1;
@@ -1502,6 +1560,42 @@ export class RoadNetwork implements IRoadNetwork {
   /** Name of the terrain grading method that was found, for diagnostics. */
   gradedWith = 'none';
 
+  // ── the venue envelope. See the VENUE ENVELOPE block above. ──────────────
+  /** What kind of place this layout is. `road` on every layout that shipped. */
+  private venue: VenueProfile = getCircuitVenue();
+  /** Station pitch of the envelope tables, metres. */
+  private envStep = 6;
+  /** Half-width of dead-flat graded ground, per station, `−right` side. */
+  private envLw: Float32Array = new Float32Array(0);
+  /** …and `+right`. */
+  private envRw: Float32Array = new Float32Array(0);
+  /**
+   * Run-off SURFACE per station per side: 0 none (mown grass out to the
+   * envelope), 1 sealed asphalt, 2 gravel trap. Distinct from the envelope
+   * itself — a straight is graded flat but is not a run-off.
+   */
+  private envSurfL: Uint8Array = new Uint8Array(0);
+  private envSurfR: Uint8Array = new Uint8Array(0);
+
+  /**
+   * Half-width of dead-flat graded ground at arc-length `s`, metres from the
+   * centreline. `side` is −1 for the `−right` side and +1 for `+right`.
+   *
+   * Published for `Props`, which stands every piece of track furniture on this
+   * line. Props also knows how to MEASURE it by probing the terrain, and does
+   * when this is absent — so the two are never allowed to disagree by more than
+   * the terrain cell, and neither owns the other.
+   */
+  envelopeAt(s: number, side: number): number {
+    const w = side > 0 ? this.envRw : this.envLw;
+    if (w.length === 0) return this.halfWidthAt(s) + SHOULDER_W + VERGE_W + VERGE_WOBBLE;
+    const t = this.path.wrap(s) / this.envStep;
+    const i = Math.floor(t) % w.length;
+    const j = (i + 1) % w.length;
+    const f = t - Math.floor(t);
+    return w[i] + (w[j] - w[i]) * f;
+  }
+
   constructor(private ctx: GameContext) {
     const design = designCircuit((x, z) => ctx.terrain.sampleHeight(x, z));
     this.design = design;
@@ -1523,6 +1617,305 @@ export class RoadNetwork implements IRoadNetwork {
     this.object.name = 'road';
     this.object.matrixAutoUpdate = false;
     this.object.updateMatrix();
+  }
+
+  // ── the venue envelope ──────────────────────────────────────────────────
+  /**
+   * Decide how wide the flat ground is at every station, and write it onto the
+   * corridor points for `Terrain.flattenCorridor`. No-op on a road course, and
+   * the field it writes is one Terrain checks by PRESENCE — so a road course
+   * takes the code path that shipped, expression for expression.
+   *
+   * `pts` are the corridor points `gradeTerrain` has already built: world x/z,
+   * and a y that is the corridor DATUM (the underside of the built roadway),
+   * which is the elevation the bench has to hold.
+   */
+  private applyVenueEnvelope(pts: THREE.Vector3[]): void {
+    const v = this.venue;
+    if (v.style !== 'circuit') return;
+    const n = pts.length;
+    if (n < 8) return;
+    const step = this.length / n;
+    this.envStep = step;
+    const terrain = this.ctx.terrain;
+    const s = this.scratch;
+
+    // ── pass 1: the geometry of the lap.
+    const curv = new Float64Array(n);
+    const hw = new Float64Array(n);
+    const rgx = new Float64Array(n), rgz = new Float64Array(n);
+    /** Notional entry speed for the radius here, m/s — what ranks the stops. */
+    const vc = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      this.path.sample(i * step, s, null);
+      curv[i] = s.curvature;
+      hw[i] = s.halfWidth;
+      rgx[i] = s.right.x; rgz[i] = s.right.z;
+      const k = Math.abs(s.curvature);
+      const R = k > 1e-6 ? 1 / k : Infinity;
+      vc[i] = Number.isFinite(R) ? Math.min(V_TOP_SPEED, Math.sqrt(V_MU * 9.81 * R)) : V_TOP_SPEED;
+    }
+    /** Built roadway half-width here — the bench can never be narrower. */
+    const roadAt = (i: number) => hw[i] + SHOULDER_W + VERGE_W + VERGE_WOBBLE;
+
+    // ── how fast the car is ACTUALLY going.
+    //
+    // `vc` is the speed each radius allows in isolation, which is `V_TOP_SPEED`
+    // on every straight and therefore useless for ranking anything. A forward
+    // pass under a bounded acceleration turns it into an achievable speed: a
+    // short chute between two hairpins no longer reads as a 324 km/h approach.
+    // Two laps of it, because the first pass starts from a guess.
+    const va = Float64Array.from(vc);
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        const reach = Math.sqrt(va[i] * va[i] + 2 * V_ACCEL * step);
+        if (reach < va[j]) va[j] = reach;
+      }
+    }
+
+    // ── pass 2: corners, and which of them are the heavy stops.
+    //
+    // A corner is what `CORNER_MIN_RADIUS` says it is, so "corner" means the
+    // same thing here as it does to `countCorners` and to a driver. The heavy
+    // stops are ranked by the speed a car actually sheds — approach speed minus
+    // corner speed — because that, not radius alone, is where a car leaves the
+    // road and therefore where the run-off has to be.
+    const kMin = 1 / v.cornerR;
+    const corner = (i: number) => Math.abs(curv[(i % n + n) % n]) > kMin;
+    const runs: { i0: number; i1: number; apex: number; dv: number; vIn: number }[] = [];
+    for (let i = 0; i < n; i++) {
+      if (!corner(i) || corner(i - 1)) continue;
+      let len = 0;
+      while (len < n && corner(i + len)) len++;
+      let apex = i, best = 0;
+      for (let k = 0; k < len; k++) {
+        const j = (i + k) % n;
+        if (Math.abs(curv[j]) > best) { best = Math.abs(curv[j]); apex = j; }
+      }
+      // Approach speed: the fastest the car is ACTUALLY travelling in the
+      // stretch leading into the corner's entry — `va`, not `vc`. Reading `vc`
+      // here gives `V_TOP_SPEED` for any station that is not itself a corner,
+      // so every corner on the lap looks like it is arrived at flat out and
+      // every braking zone ranks identically.
+      const lead = Math.ceil((V_BRAKE_LEAD + 120) / step);
+      let vIn = 0;
+      for (let k = 1; k <= lead; k++) vIn = Math.max(vIn, va[((i - k) % n + n) % n]);
+      runs.push({ i0: i, i1: i + len - 1, apex, dv: vIn - vc[apex], vIn });
+    }
+    const heavy = new Set(
+      runs.slice().sort((a, b) => b.dv - a.dv).slice(0, v.brakingCount).map(r => r.apex),
+    );
+
+    // ── pass 3: what each side WANTS, before the land gets a say.
+    const outW = new Float64Array(n), outR = new Float64Array(n);
+    const innerL = new Uint8Array(n), innerR = new Uint8Array(n);
+    const surfL = new Uint8Array(n), surfR = new Uint8Array(n);
+    for (const r of runs) {
+      // Outside of the corner is away from the turn. Positive curvature turns
+      // right (types.ts), so a right-hander's outside is the `−right` side.
+      const outIsRight = curv[r.apex] < 0;
+      const braking = heavy.has(r.apex);
+      const width = braking ? v.envelopeBraking : v.envelopeCorner;
+      // Sealed run-off where the car is still carrying enough speed THROUGH the
+      // corner that steering out of it beats being stopped by it; a gravel trap
+      // everywhere else. The test is the CORNER's speed, not the approach's:
+      // every corner on a circuit is approached fast, and testing the approach
+      // seals the entire lap and leaves no gravel anywhere — which is exactly
+      // what the first run of this measured.
+      const code = vc[r.apex] > v.asphaltRunoffSpeed ? 1 : 2;
+      const lead = Math.ceil((braking ? V_BRAKE_LEAD : 45) / step);
+      const trail = Math.ceil(30 / step);
+      const len = r.i1 - r.i0 + 1;
+      for (let k = -lead; k < len + trail; k++) {
+        const j = ((r.i0 + k) % n + n) % n;
+        const w = outIsRight ? outR : outW;
+        if (width > w[j]) w[j] = width;
+        const sf = outIsRight ? surfR : surfL;
+        if (sf[j] === 0 || code < sf[j]) sf[j] = code;
+      }
+      for (let k = 0; k < len; k++) {
+        const j = (r.i0 + k) % n;
+        if (outIsRight) innerL[j] = 1; else innerR[j] = 1;
+      }
+    }
+    // The start complex: the pit lane needs its own width on the `+right` side,
+    // which is the side `Props.buildPitWall` builds on, and the opposite side
+    // carries the main grandstand.
+    {
+      const span = Math.ceil(240 / step), before = Math.ceil(260 / step);
+      for (let k = -before; k < span; k++) {
+        const j = ((k % n) + n) % n;
+        if (v.envelopePit > outR[j]) outR[j] = v.envelopePit;
+        if (v.envelopeBase > outW[j]) outW[j] = v.envelopeBase;
+      }
+    }
+
+    const wantL = new Float64Array(n), wantR = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      wantL[i] = Math.max(outW[i], innerL[i] ? v.envelopeInner : v.envelopeBase, roadAt(i));
+      wantR[i] = Math.max(outR[i], innerR[i] ? v.envelopeInner : v.envelopeBase, roadAt(i));
+    }
+
+    // ── pass 4: ask the land.
+    //
+    // Walk outward from the roadway and stop where holding the ground flat
+    // would cost more earthwork than a circuit builder would move. This is the
+    // whole robustness argument: assert 55 m across a 47 m gorge and you get a
+    // mesa, which is a worse lie than the embankment it replaced.
+    const gotL = new Float64Array(n), gotR = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const benchY = pts[i].y, x0 = pts[i].x, z0 = pts[i].z;
+      const road = roadAt(i);
+      for (let sgn = -1; sgn <= 1; sgn += 2) {
+        const want = sgn > 0 ? wantR[i] : wantL[i];
+        const rx = rgx[i] * sgn, rz = rgz[i] * sgn;
+        // ── the earthwork is MARGINAL, not absolute.
+        //
+        // The road already stands in its own cut or fill — mean 5.4 m on
+        // Thornbury, 19.9 m on Ashcombe GP — so the ground at the verge is
+        // usually already many metres off the datum. Testing the absolute
+        // deviation therefore trips on the very first probe and returns the
+        // bare roadway, which is exactly what the first run of this measured:
+        // Marchbank came back with a median envelope of 9.97 m, i.e. no venue
+        // at all. What the venue is being charged for is the EXTRA earthwork
+        // beyond what the road had already committed to.
+        const base = Math.abs(terrain.sampleHeight(x0 + rx * road, z0 + rz * road) - benchY);
+        let w = road;
+        for (let d = road; d <= want + 1e-3; d += V_PROBE_STEP) {
+          const depth = Math.abs(terrain.sampleHeight(x0 + rx * d, z0 + rz * d) - benchY) - base;
+          if (depth > v.earthworkMax) break;
+          w = d;
+          // Accept this station and stop: past `earthworkLimit` the bench is
+          // being held up on fill deep enough to read as a plinth.
+          if (depth > v.earthworkLimit) break;
+        }
+        if (sgn > 0) gotR[i] = Math.min(want, w); else gotL[i] = Math.min(want, w);
+      }
+    }
+
+    // ── pass 5: make it a shape rather than a measurement.
+    //
+    // The raw result steps, because the terrain under it is noisy and the test
+    // is a threshold. A bench edge that steps is a scallop the eye follows the
+    // whole way down the lap, so it is rate-limited (both directions, so a
+    // pinch pulls its neighbours in rather than being widened back out) and
+    // then box-smoothed.
+    const limit = (w: Float64Array) => {
+      const cap = V_TAPER_RATE * step;
+      for (let pass = 0; pass < 2; pass++) {
+        for (let k = 0; k < n; k++) {
+          const i = (k + 1) % n, h = k % n;
+          if (w[i] > w[h] + cap) w[i] = w[h] + cap;
+        }
+        for (let k = n; k > 0; k--) {
+          const i = (k - 1 + n) % n, h = k % n;
+          if (w[i] > w[h] + cap) w[i] = w[h] + cap;
+        }
+      }
+    };
+    const smooth = (w: Float64Array) => {
+      const tmp = new Float64Array(n);
+      for (let pass = 0; pass < V_SMOOTH_PASSES; pass++) {
+        for (let i = 0; i < n; i++) {
+          let acc = 0, cnt = 0;
+          for (let k = -V_SMOOTH_HALF; k <= V_SMOOTH_HALF; k++) {
+            acc += w[((i + k) % n + n) % n]; cnt++;
+          }
+          tmp[i] = acc / cnt;
+        }
+        w.set(tmp);
+      }
+    };
+    limit(gotL); limit(gotR);
+    smooth(gotL); smooth(gotR);
+    // Smoothing can dip a station below the roadway it has to carry.
+    for (let i = 0; i < n; i++) {
+      const road = roadAt(i);
+      if (gotL[i] < road) gotL[i] = road;
+      if (gotR[i] < road) gotR[i] = road;
+    }
+
+    this.envLw = Float32Array.from(gotL);
+    this.envRw = Float32Array.from(gotR);
+    this.envSurfL = surfL;
+    this.envSurfR = surfR;
+
+    // ── pass 6: onto the points.
+    //
+    // The MASK is what paints graded ground in the terrain splat, and it is not
+    // the envelope: a straight's run-off is mown grass and must stay green,
+    // while a corner's gravel trap must read as engineered ground. So the mask
+    // follows the envelope only where there is actually a run-off surface.
+    for (let i = 0; i < n; i++) {
+      const p = pts[i] as THREE.Vector3 & Record<string, number>;
+      const road = roadAt(i);
+      p.envelope = Math.max(gotL[i], gotR[i]);
+      p.envelopeL = gotL[i];
+      p.envelopeR = gotR[i];
+      p.maskWidthL = surfL[i] ? Math.max(road, gotL[i] * 0.97) : road;
+      p.maskWidthR = surfR[i] ? Math.max(road, gotR[i] * 0.97) : road;
+    }
+  }
+
+  /**
+   * Tell the physics what the run-off is made of.
+   *
+   * Must run AFTER the corridor is graded (`paintSurface` rasterises against
+   * the finished heightfield). Painted in the order the overlay resolves:
+   * mown grass over the whole envelope first, then the sealed aprons, then the
+   * gravel traps on top.
+   *
+   * A gravel trap the car merely drives across at racing speed is scenery. This
+   * is the part that makes it cost something.
+   */
+  private paintVenueRunoff(): void {
+    if (this.venue.style !== 'circuit') return;
+    const t = this.ctx.terrain as unknown as {
+      paintSurface?: (p: THREE.Vector3[], w: Float32Array, c: 1 | 2 | 3) => void;
+    };
+    if (typeof t.paintSurface !== 'function') return;
+    const n = this.envLw.length;
+    if (n === 0) return;
+    const step = this.envStep;
+    const s = this.scratch;
+
+    // One band per side per code, as an OFFSET polyline with half the band's
+    // width: `paintSurface` brushes a disc of `halfWidths[i]` at every station,
+    // so a band from d0 to d1 is a line at (d0+d1)/2 of half-width (d1−d0)/2.
+    for (let sgn = -1; sgn <= 1; sgn += 2) {
+      const env = sgn > 0 ? this.envRw : this.envLw;
+      const surf = sgn > 0 ? this.envSurfR : this.envSurfL;
+      for (const code of [3, 1, 2] as const) {
+        const pts: THREE.Vector3[] = [];
+        const half: number[] = [];
+        for (let i = 0; i <= n; i++) {
+          const j = i % n;
+          this.path.sample(j * step, s, null);
+          const road = s.halfWidth + SHOULDER_W + VERGE_W;
+          const outer = Math.max(road, env[j]);
+          // Mown grass is the base and covers the whole envelope; the sealed
+          // and gravel bands cover only where that code is in force.
+          const on = code === 3 ? true : surf[j] === code;
+          const d0 = road, d1 = on ? outer : road;
+          if (d1 - d0 < 0.75) {
+            // Nothing to paint here: close the run so the brush does not bridge
+            // across a gap and paint a corner's trap down the next straight.
+            if (pts.length > 1) t.paintSurface(pts, Float32Array.from(half), code);
+            pts.length = 0; half.length = 0;
+            continue;
+          }
+          const mid = (d0 + d1) * 0.5;
+          pts.push(new THREE.Vector3(
+            s.position.x + s.right.x * sgn * mid,
+            s.position.y,
+            s.position.z + s.right.z * sgn * mid,
+          ));
+          half.push((d1 - d0) * 0.5);
+        }
+        if (pts.length > 1) t.paintSurface(pts, Float32Array.from(half), code);
+      }
+    }
   }
 
   // ── terrain corridor grading ────────────────────────────────────────────
@@ -1584,6 +1977,10 @@ export class RoadNetwork implements IRoadNetwork {
       p.s = (i / n) * this.length;
       pts.push(p);
     }
+    // On a permanent circuit the bench is not the roadway — it is the venue.
+    // Writes `envelopeL/R` and `maskWidthL/R` onto the points above; on a road
+    // course it writes nothing and Terrain takes the path that shipped.
+    this.applyVenueEnvelope(pts);
     const names = [
       'flattenCorridor', 'carveCorridor', 'carveRoadCorridor', 'flattenRoadCorridor',
       'applyRoadCorridor', 'gradeCorridor', 'gradeRoadCorridor', 'setRoadCorridor',
@@ -1604,10 +2001,18 @@ export class RoadNetwork implements IRoadNetwork {
         try {
           call.apply(this.ctx.terrain, args);
           this.gradedWith = `${nm}(${args.length})`;
-          return;
         } catch {
-          /* try the next shape */
+          continue;                             // try the next shape
         }
+        // OUTSIDE the try, and deliberately. Inside it, a throw from the paint
+        // would be caught as "this argument shape did not work" and the next
+        // shape would grade the corridor a SECOND time — a bug that would show
+        // up as a doubled batter and nothing in the console.
+        //
+        // After the grade, too: the overlay is rasterised against the finished
+        // heightfield, not the natural one.
+        this.paintVenueRunoff();
+        return;
       }
     }
   }
