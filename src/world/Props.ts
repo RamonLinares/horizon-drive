@@ -7505,7 +7505,19 @@ export class Props {
       }
     }
 
-    // cones: chicane markers, pit entry funnel, apex guards
+    // cones: chicane markers, pit entry funnel, apex guards.
+    //
+    // ROAD COURSES ONLY. On a permanent circuit nothing sits loose beside the
+    // racing line — apex work is done by kerbs and tyre walls, and the user
+    // called both faults at once: "the cones in this curve seem to be
+    // floating... and in an F1 circuit there shouldn't be cones so close to
+    // the road". The float was real, not perceptual — probe98 measured 28 of
+    // the Autodrome's 40 cones up to 0.99 m off the ground, because
+    // `shoulderY` models the road-course shoulder and sits above the venue's
+    // regraded run-off bench. Suppressing them on circuits fixes the design
+    // error and the measurement in one move; road courses keep their cones
+    // (gaps there measure ≤ 0.11 m).
+    if (this.isCircuit) return;
     const coneCols = [new THREE.Color(1, 1, 1), new THREE.Color(1, 1, 1), new THREE.Color(0.9, 0.95, 1.0)];
     let placed = 0;
     const budget = this.cfg.cones;

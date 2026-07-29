@@ -1145,7 +1145,7 @@ const ASSIST_PRESETS: Readonly<Record<AssistLevel, AssistPreset>> = {
    */
   novice: {
     tc: true, abs: true, esc: true,
-    tcSlip: 0.045, tcSlipDrift: 0.32, tcGain: 6.0, tcMaxCut: 0.95,
+    tcSlip: 0.045, tcSlipDrift: 0.50, tcGain: 6.0, tcMaxCut: 0.95,
     escGain: 11000, escMaxTorque: 2000, escDeadband: 0.04,
     escYawGain: 6000, escYawMax: 4800,
     driftRelease: 0.05,
@@ -1168,7 +1168,7 @@ const ASSIST_PRESETS: Readonly<Record<AssistLevel, AssistPreset>> = {
    */
   casual: {
     tc: true, abs: true, esc: true,
-    tcSlip: 0.06, tcSlipDrift: 0.35, tcGain: 4.2, tcMaxCut: 0.92,
+    tcSlip: 0.06, tcSlipDrift: 0.50, tcGain: 4.2, tcMaxCut: 0.92,
     escGain: 9000, escMaxTorque: 1500, escDeadband: 0.06,
     escYawGain: 5200, escYawMax: 4200,
     driftRelease: 0.15,

@@ -358,6 +358,30 @@ export class Audio implements IAudio {
 
   // ───────────────────────────────────────────────── lifecycle
 
+  /**
+   * The PAUSE seam, for whoever owns a pause (today: the HUD settings panel).
+   * `update()` stops being called the moment `ctx.paused` goes true, so the
+   * engine loop keeps sounding at its last state unless the pauser says so
+   * explicitly — the same reason `onVisibility` exists for hidden tabs.
+   * Optional on the consumer side (the HUD feature-tests it through a
+   * structural cast), so either file ships alone. Suspend/resume of a closed
+   * or missing context is a no-op, and a hidden document is never resumed —
+   * that pause belongs to `onVisibility`.
+   */
+  suspendForPause(): void {
+    const ac = this.ac;
+    try {
+      if (ac && ac.state === 'running') void ac.suspend();
+    } catch { /* never let audio break the game */ }
+  }
+
+  resumeFromPause(): void {
+    const ac = this.ac;
+    try {
+      if (ac && ac.state === 'suspended' && !document.hidden) void ac.resume();
+    } catch { /* never let audio break the game */ }
+  }
+
   /** Safe to call as often as you like, from any gesture handler. */
   async resume(): Promise<void> {
     if (this.failed) return;

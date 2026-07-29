@@ -159,7 +159,15 @@ const ASSIST_DESC: readonly string[] = [
  * `ASSIST_KEY` wins over this.
  */
 const ASSIST_DEFAULT: AssistLevel = 'novice';
-const ASSIST_KEY = 'horizondrive.assist';
+/**
+ * KEY BUMPED ('.assist' → '.assist2') when Novice became the default the
+ * player actually meets: anyone who had ever opened the panel carried a stored
+ * 'casual' from the era when that was the default, and a stored value wins —
+ * so the default change reached only brand-new browsers. The bump re-defaults
+ * every existing player to Novice ONCE; choices made from here on persist
+ * under the new key exactly as before.
+ */
+const ASSIST_KEY = 'horizondrive.assist2';
 
 function isAssistLevel(v: unknown): v is AssistLevel {
   return v === 'novice' || v === 'casual' || v === 'sport' || v === 'simulation';
@@ -923,6 +931,27 @@ export class HUD implements IHUD {
       mk('span', 'a', row, kb.action);
     }
 
+    // ── back to the main screen ──────────────────────────────────────────
+    // The panel is the only in-race UI, so it is where "pick another circuit"
+    // has to live. A full navigation, not a state teardown: the boot sequence
+    // decides the circuit before RoadNetwork exists, so the only honest way
+    // back to the selector is a reload. `?menu=1` forces the menu even under
+    // automation, and location.pathname keeps the base path (GitHub Pages
+    // serves under /<repo>/, so a bare '/' would 404).
+    {
+      const mSec = mk('div', 'hd-set-sec', card);
+      mk('div', 'hd-lab', mSec, 'Race');
+      const mBtn = mk('button', 'hd-set-opt', mSec);
+      mBtn.type = 'button';
+      mk('span', 'n', mBtn, 'Change circuit');
+      mk('span', 'd', mBtn, 'Leave this race and return to the main menu');
+      const onMenu = () => {
+        try { location.assign(location.pathname + '?menu=1'); } catch { /* navigation is best-effort */ }
+      };
+      mBtn.addEventListener('click', onMenu);
+      this.cleanup.push(() => mBtn.removeEventListener('click', onMenu));
+    }
+
     const setFoot = mk('div', 'hd-set-foot', card);
     mk('b', 'hd-key', setFoot, 'Esc');
     mk('b', 'hd-key', setFoot, 'O');
@@ -1111,6 +1140,10 @@ export class HUD implements IHUD {
       this.ctx.paused = true;
       this.pausedByPanel = true;
     }
+    // Silence the engine while paused: audio.update stops being called the
+    // moment ctx.paused goes true, so the loops otherwise drone on at their
+    // last state. Optional seam — see Audio.suspendForPause.
+    (this.ctx.audio as unknown as { suspendForPause?: () => void }).suspendForPause?.();
     this.setNote.set('game paused');
     this.setWrap.className = 'hd-set on';
     // Focus the CARD, not a button: a focused button would swallow Enter/Space,
@@ -1131,6 +1164,9 @@ export class HUD implements IHUD {
       this.pausedByPanel = false;
       if (!document.hidden) this.ctx.paused = false;
     }
+    // The other half of the pause silence. A hidden document stays suspended —
+    // resumeFromPause checks, and that pause belongs to Audio.onVisibility.
+    (this.ctx.audio as unknown as { resumeFromPause?: () => void }).resumeFromPause?.();
     this.setWrap.className = 'hd-set';
     // Hand the keyboard back to the game rather than leaving focus parked on a
     // HUD control that would then absorb Enter/Space.
