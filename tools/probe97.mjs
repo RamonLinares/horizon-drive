@@ -173,7 +173,9 @@ for (const id of LIST) {
     const N = Math.floor(L / 20);
     const envHist = [];
     let flatOk = 0, flatN = 0, worst = 0, worstS = 0;
-    let stepSum = 0, stepN = 0, stepMax = -Infinity, stepMaxS = 0;
+    let stepSum = 0, stepN = 0;
+    let stepAbove = -Infinity, stepAboveS = 0, stepAboveD = 0;
+    let stepBelow = -Infinity, stepBelowS = 0, stepBelowD = 0;
     const surfCount = {};
     const surfNames = ['Asphalt', 'Dirt', 'Grass', 'Gravel', 'Sand', 'Water', 'Kerb'];
     const byGrip = {};
@@ -187,22 +189,31 @@ for (const id of LIST) {
       for (const side of [-1, 1]) {
         const e = envAt ? envAt(s, side) : sample.halfWidth + 4.21;
         if (side === 1) envHist.push(e);
-        // ── THE STEP AT THE TARMAC EDGE.
+        // ── THE PROFILE ACROSS THE RUN-OFF, IN BOTH DIRECTIONS.
         //
         // The player: "there should not be any height difference between the
         // road pavement and the sides of the road... that would break F1 cars".
-        // This is that number. `py` is the centreline; the edge sits one crown
-        // (1 % of the half-width) below it, and the ground is probed just
-        // outside the built verge ribbon so the ribbon's own section is not
-        // what is being measured.
+        //
+        // The first version of this measured ONE point at halfWidth + 4 m and
+        // tracked only the maximum, i.e. only the direction where the tarmac
+        // stands PROUD. It reported a healthy 0.23 m while the player was
+        // looking at a two-metre bank of earth standing ABOVE the track — the
+        // metric was structurally incapable of seeing the defect it was built
+        // for, which is HANDOFF section 6 lesson 3 almost word for word.
+        //
+        // So: walk the whole envelope, and keep both signs. `above` is ground
+        // standing over the track edge — the one that stops a car dead. `below`
+        // is the track standing over the ground, the drop-off.
         {
           const edgeY = py - sample.halfWidth * 0.010;
-          const m = sample.halfWidth + 4.0;
-          const gx = px + sample.right.x * side * m;
-          const gz = pz + sample.right.z * side * m;
-          const st = edgeY - terrain.sampleHeight(gx, gz);
-          stepSum += st; stepN++;
-          if (st > stepMax) { stepMax = st; stepMaxS = s; }
+          for (let d = sample.halfWidth + 1.0; d <= e; d += 2.0) {
+            const gx = px + sample.right.x * side * d;
+            const gz = pz + sample.right.z * side * d;
+            const dy = terrain.sampleHeight(gx, gz) - edgeY;
+            stepSum += Math.abs(dy); stepN++;
+            if (dy > stepAbove) { stepAbove = dy; stepAboveS = s; stepAboveD = d; }
+            if (-dy > stepBelow) { stepBelow = -dy; stepBelowS = s; stepBelowD = d; }
+          }
         }
         // ── FLATNESS IS PLANARITY, NOT LEVELNESS.
         //
@@ -250,9 +261,12 @@ for (const id of LIST) {
       fracOver50: +(envHist.filter((v) => v >= 50).length / envHist.length).toFixed(3),
     };
     out.edgeStep = {
-      mean: +(stepN ? stepSum / stepN : 0).toFixed(3),
-      max: +(stepMax === -Infinity ? 0 : stepMax).toFixed(3),
-      maxS: Math.round(stepMaxS),
+      meanAbs: +(stepN ? stepSum / stepN : 0).toFixed(3),
+      above: +(stepAbove === -Infinity ? 0 : stepAbove).toFixed(2),
+      aboveS: Math.round(stepAboveS), aboveD: +stepAboveD.toFixed(1),
+      below: +(stepBelow === -Infinity ? 0 : stepBelow).toFixed(2),
+      belowS: Math.round(stepBelowS), belowD: +stepBelowD.toFixed(1),
+      samples: stepN,
     };
     out.flatFrac = +(flatN ? flatOk / flatN : 0).toFixed(4);
     out.flatWorst = +worst.toFixed(2);
@@ -292,8 +306,9 @@ for (const id of LIST) {
   console.log(`   envelope  ${data.hasEnvelope ? 'per-station' : 'LEGACY (halfWidth + 4.21)'} — ` +
     `min ${e.min}  p10 ${e.p10}  med ${e.median}  p90 ${e.p90}  max ${e.max} m ` +
     `[>=20 ${(e.fracOver20 * 100).toFixed(0)}%  >=34 ${(e.fracOver34 * 100).toFixed(0)}%  >=50 ${(e.fracOver50 * 100).toFixed(0)}%]`);
-  console.log(`   edge step tarmac stands ${data.edgeStep.mean} m proud of the ground beside it ` +
-    `(worst ${data.edgeStep.max} m at s=${data.edgeStep.maxS})`);
+  console.log(`   run-off    mean |dY| ${data.edgeStep.meanAbs} m across ${data.edgeStep.samples} probes`);
+  console.log(`              ground ABOVE track worst ${data.edgeStep.above} m at s=${data.edgeStep.aboveS}, ${data.edgeStep.aboveD} m out`);
+  console.log(`              ground BELOW track worst ${data.edgeStep.below} m at s=${data.edgeStep.belowS}, ${data.edgeStep.belowD} m out`);
   console.log(`   flatness  ${(data.flatFrac * 100).toFixed(1)} % planar to 0.55 m after removing the 2 % crossfall ` +
     `(worst ${data.flatWorst} m at s=${data.flatWorstS})`);
   console.log(`   surfaces  ${JSON.stringify(data.envSurfaces)}`);

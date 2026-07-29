@@ -843,14 +843,31 @@ export class RoadPath {
     //
     //  The run-out blur is also shortened to 13 m: it IS the taper length, so it
     //  is also how far the run bleeds past the corner it belongs to.
+    //  ── AND ON A PERMANENT CIRCUIT, ALL OF THAT IS WRONG.
+    //
+    //  Everything above is a public road's reasoning, and it is right for one:
+    //  a closed road is kerbed only where a village or a hairpin demands it.
+    //  A circuit kerbs EVERY corner. The player: "I am missing also many more
+    //  'kerb' in all the turns". Barcelona, Suzuka and Silverstone put a
+    //  red/white apex kerb on every turn they have, fast sweepers included,
+    //  and exit kerbing on both sides of anything slow enough to be attacked.
+    //
+    //  So a circuit takes its threshold from its own venue profile — the same
+    //  `cornerR` that decides what gets run-off — and everything the driver
+    //  would call a corner is kerbed. `bothR` is deliberately generous: a
+    //  circuit's exit kerb is as characteristic as its apex kerb.
+    const kerbVenue = getCircuitVenue();
+    const kerbCircuit = kerbVenue.style === 'circuit';
+    const kerbR = kerbCircuit ? Math.max(120, kerbVenue.cornerR) : 165;
+    const kerbBothR = kerbCircuit ? 240 : 95;
     for (let i = 0; i < n; i++) {
       const k = Math.abs(cur[i]);
       rubRaw[i] = clamp(k * 250, 0, 1);
-      if (k > 1 / 165) {
+      if (k > 1 / kerbR) {
         // Inside of the corner: positive curvature turns RIGHT, so the inside is
         // the +right side, which is the side-1 kerb ribbon (`kbR`).
         if (cur[i] > 0) kRRaw[i] = 1; else kLRaw[i] = 1;
-        if (k > 1 / 95) { kRRaw[i] = 1; kLRaw[i] = 1; }        // hairpins: both sides
+        if (k > 1 / kerbBothR) { kRRaw[i] = 1; kLRaw[i] = 1; }   // both sides
       }
     }
     const rub = boxBlur(rubRaw, Math.max(1, Math.round(20 / ds)));

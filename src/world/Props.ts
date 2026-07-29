@@ -6146,10 +6146,22 @@ export class Props {
     col: THREE.Color,
   ) {
     if (side > 0) {
+      // NOTE the UVs are passed in NORMAL order here, not swapped.
+      //
+      // Reversing the vertex order ALREADY reverses which end of the run gets
+      // u0, so swapping u as well cancels out and the artwork comes back
+      // mirrored — which is what shipped for one commit, with every wordmark
+      // down the +r side reading backwards in the frame.
+      //
+      // The check, done properly rather than by eye: a viewer on the track
+      // looking at the −r barrier has view direction −r, so their right is
+      // cross(−r, up) = +t and the run reads left-to-right. Looking at the +r
+      // barrier the view is +r, their right is cross(r, up) = −t, so the run
+      // reads right-to-left and this side must map start→u1.
       b.face(
         x1, yb1, z1, x0, yb0, z0,
         x0 + offX, yt0, z0 + offZ, x1 + offX, yt1, z1 + offZ,
-        u1, v0, u0, v1, col,
+        u0, v0, u1, v1, col,
       );
     } else {
       b.face(
@@ -6287,8 +6299,20 @@ export class Props {
       for (let i = 0; i <= N; i += cs) {
         const k = i % N;
         const x = this.vbx[k * 2 + sIdx], z = this.vbz[k * 2 + sIdx];
-        // A concrete wall does not give; an Armco run does.
-        if (have) this.pushBarrier(px, pz, x, z, V_WALL_H, types[k] === 2 ? 0.45 : 0.38);
+        // ── the collider is as tall as the FENCE, not as tall as the rail.
+        //
+        // Physics gates a barrier by height: solid from the ground to `height`,
+        // faded over ±0.12 m, so a car whose underside rises above it passes
+        // clean over. At the rail's own 1.15 m that is reachable — the player
+        // photographed the car beached on the 6 m embankment behind the inside
+        // barrier at s≈1260, having gone over a barrier that measurement then
+        // confirmed was present and continuous the whole way round.
+        //
+        // A permanent circuit is ENCLOSED: rail, then 4 m of debris fencing
+        // above it, and the whole point of the fence is that nothing gets out.
+        // So the collider is the fence top. It changes no impulse — `height`
+        // only sets the vertical gate — it just stops the car leaving.
+        if (have) this.pushBarrier(px, pz, x, z, V_FENCE_TOP, types[k] === 2 ? 0.45 : 0.38);
         px = x; pz = z; have = true;
       }
     }

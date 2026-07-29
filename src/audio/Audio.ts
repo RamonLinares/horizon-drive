@@ -40,7 +40,7 @@
  */
 import * as THREE from 'three';
 import type { GameContext, IAudio } from '../core/types';
-import { clamp, damp, lerp, smoothstep } from '../core/types';
+import { clamp, damp, lerp, smoothstep, SurfaceType } from '../core/types';
 
 // ───────────────────────────────────────────────────────── engine constants
 // Mirrors of VehiclePhysics' published behaviour (read-only knowledge, not a
@@ -70,6 +70,12 @@ const N_HARMONICS = 96;
 const SURF_ROUGH = [0.13, 0.62, 0.48, 0.9, 0.4, 0.3, 0.72];
 const SURF_LOOSE = [0.0, 0.9, 0.7, 1.0, 0.85, 0.45, 0.15];
 const SURF_SQUEAL = [1.0, 0.22, 0.3, 0.16, 0.12, 0.08, 0.85];
+/**
+ * Kerb ridge pitch, metres. An FIA sawtooth kerb runs 0.50 m ridges, so a wheel
+ * crossing one at 40 m/s is struck at 80 Hz. This is the number the whole rumble
+ * is built on — see the KERB RUMBLE block.
+ */
+const KERB_RIDGE_M = 0.5;
 
 // ───────────────────────────────────────────────────────── module scratch
 const _pos = new THREE.Vector3();
@@ -256,6 +262,9 @@ interface Graph {
   wheels: WheelVoice[];
   rollLP: BiquadFilterNode; rollGain: GainNode;
   treadBand: BiquadFilterNode; treadGain: GainNode;
+  /** Kerb ridges: a rate, not a texture. See the KERB RUMBLE block. */
+  kerbOsc: OscillatorNode; kerbLP: BiquadFilterNode; kerbGain: GainNode;
+  kerbSlapBand: BiquadFilterNode; kerbSlapGain: GainNode;
   sprayHP: BiquadFilterNode; sprayGain: GainNode;
 
   // wind
@@ -620,6 +629,35 @@ export class Audio implements IAudio {
     nPink.connect(treadBand);
     treadBand.connect(treadGain);
     treadGain.connect(tyreBus);
+    // ── KERB RUMBLE ────────────────────────────────────────────────────
+    //
+    // A kerb does not sound like a rough surface, it sounds like a RATE. The
+    // sawtooth ridges are at a fixed pitch in metres, so a wheel crossing them
+    // produces impacts at speed/pitch Hz — 80 Hz at 40 m/s on a 0.5 m kerb —
+    // and that rising, drilling "brrrrap" is the entire character of it.
+    // Feeding the existing wide noise band from the Kerb row of SURF_ROUGH can
+    // never produce it: noise has no rate.
+    //
+    // So: a sawtooth oscillator AT the impact rate, lowpassed so it reads as a
+    // series of thuds rather than a buzzer, plus a noise band gated by the same
+    // envelope for the tyre slap on top. Both are driven in `update` from
+    // whether any wheel actually reports SurfaceType.Kerb, which the physics
+    // already publishes.
+    const kerbOsc = ac.createOscillator();
+    kerbOsc.type = 'sawtooth';
+    kerbOsc.frequency.value = 60;
+    const kerbLP = biq('lowpass', 320, 1.4);
+    const kerbGain = gain(0);
+    kerbOsc.connect(kerbLP);
+    kerbLP.connect(kerbGain);
+    kerbGain.connect(tyreBus);
+    kerbOsc.start();
+    const kerbSlapBand = biq('bandpass', 1100, 2.2);
+    const kerbSlapGain = gain(0);
+    nWhite2.connect(kerbSlapBand);
+    kerbSlapBand.connect(kerbSlapGain);
+    kerbSlapGain.connect(tyreBus);
+
     const sprayHP = biq('highpass', 2400, 0.7);
     const sprayGain = gain(0);
     nWhite2.connect(sprayHP);
@@ -715,6 +753,7 @@ export class Audio implements IAudio {
       turbo1, turbo2, turboGain, bovBand, bovFlutter, bovGain, bovLfo, bovDepth,
       popBand, popGain,
       tyreBus, wheels, rollLP, rollGain, treadBand, treadGain, sprayHP, sprayGain,
+      kerbOsc, kerbLP, kerbGain, kerbSlapBand, kerbSlapGain,
       windBus, windBand, windShelf,
       fxBus, metal, thuds, hornA, hornB, hornLP, hornGain,
       ambBus, treesLP, treesGain, cricketBand, cricketAM, cricketGain, cricketLfo, cricketDepth,
@@ -857,6 +896,7 @@ export class Audio implements IAudio {
     let roughMax = 0;
     const wheels = t.wheels;
     const rolling = smoothstep(0.4, 6, speed);
+    let kerbLoad = 0;
     for (let i = 0; i < 4; i++) {
       const w = wheels && wheels.length > i ? wheels[i] : null;
       const v = g.wheels[i];
@@ -890,6 +930,33 @@ export class Audio implements IAudio {
       // land at the same loudness. Measured, not guessed.
       const lvl = (squeal * 1.2 + grit * 0.5) * (0.4 + 0.6 * loadN);
       v.gain.gain.setTargetAtTime(clamp(lvl, 0, 1.5) * tyreMul, now, lvl > 0.02 ? 0.02 : 0.08);
+      // How much of the car is on a kerb, and how hard. Load-weighted, so
+      // clipping an apex with one unloaded inside wheel is a tick and dropping
+      // two loaded wheels onto an exit kerb is a bang.
+      if (st === SurfaceType.Kerb && w.grounded) kerbLoad += 0.25 + 0.35 * loadN;
+    }
+
+    // ── kerb rumble.
+    //
+    // Rate first: ridges at KERB_RIDGE_M produce speed/pitch impacts per second,
+    // clamped to a musical range so a crawl does not become an LFO thump and a
+    // straight-line 300 km/h does not turn into a whine. Then the level, which
+    // needs the car to actually be ROLLING — a stationary car parked on a kerb
+    // is silent, and without that gate the rumble sits under the idle for as
+    // long as the player leaves it there.
+    {
+      const kl = clamp(kerbLoad, 0, 1);
+      const rate = clamp(speed / KERB_RIDGE_M, 22, 190);
+      g.kerbOsc.frequency.setTargetAtTime(rate, now, 0.02);
+      // The ridges are square-edged: the faster they arrive the more high end
+      // survives, which is what makes a kerb sound different at 80 and at 200.
+      g.kerbLP.frequency.setTargetAtTime(clamp(180 + rate * 3.6, 180, 900), now, 0.04);
+      const moving = smoothstep(1.5, 7, speed);
+      const lvl = kl * moving * 0.5;
+      g.kerbGain.gain.setTargetAtTime(clamp(lvl, 0, 0.8) * tyreMul, now, lvl > 0.01 ? 0.012 : 0.05);
+      g.kerbSlapBand.frequency.setTargetAtTime(clamp(700 + speed * 14, 700, 3000), now, 0.05);
+      g.kerbSlapGain.gain.setTargetAtTime(clamp(kl * moving * 0.22, 0, 0.4) * tyreMul,
+        now, 0.02);
     }
 
     const wet = ctx.env && ctx.env.state ? clamp(ctx.env.state.rain, 0, 1) : 0;
