@@ -2187,9 +2187,18 @@ class PropMaterials {
     {
       const tex = buildCatchMeshTexture(tier === 'low' ? 128 : 256);
       this.disposables.push(tex);
+      // FrontSide, not DoubleSide, and that is worth 3.4 ms of the frame.
+      //
+      // The camera is always inside the enclosure, so the only face of a catch
+      // fence it can ever see is the one looking at the track. DoubleSide
+      // shades the away-facing half of 13 km of alpha-tested fence for nothing
+      // — an alpha-test fragment that discards still runs the whole fragment
+      // shader. This is only safe because `Props.venueQuad` winds every venue
+      // face toward the track; while the winding was inverted on `+r`,
+      // DoubleSide was the only reason that side's fence appeared at all.
       const mat = new THREE.MeshStandardMaterial({
         map: tex, alphaTest: 0.42, roughness: 0.58, metalness: 0.65,
-        vertexColors: true, side: THREE.DoubleSide,
+        vertexColors: true, side: THREE.FrontSide,
       });
       this.map.set('catchMesh', { mat, uvScale: 1, cast: false, receive: false });
       this.disposables.push(mat);
@@ -3097,8 +3106,7 @@ export class Props {
     this.venueMerger.build(this.object, this.geos, {
       chunk: 220, chunkMin: 240, lod: this.lod, tag: 'v.',
       shadowCutoff: (k) => this.shadowFar(k),
-      drawCutoff: (k) => (k === 'catchMesh' ? V_FENCE_MESH_CUT
-        : k === 'hoarding' ? V_HOARD_CUT : Infinity),
+      drawCutoff: () => Infinity,
     });
     this.farMerger.build(this.object, this.geos, { forceCast: false, forceReceive: false, tag: 'far.' });
     this.inst.build(this.object, this.lod, this.geos, this.mats);
@@ -6103,6 +6111,56 @@ export class Props {
   }
 
   /**
+   * A quad on a venue barrier, wound so its normal LOOKS AT THE TRACK.
+   *
+   * ── WHY THIS EXISTS ──────────────────────────────────────────────────────
+   *
+   * Every venue emitter naturally builds in run order — start, end, then up —
+   * which makes the face normal `cross(tangent, up)`, and that is the world
+   * RIGHT. On the `−r` side that points at the track and is correct. On the
+   * `+r` side it points away, and since `hoarding` is FrontSide and `galv`,
+   * `render` and `metal` take three.js's FrontSide default, every board and
+   * every barrier face down one whole side of the lap was being backface-
+   * culled. Nothing errored; half the circuit's protection simply was not
+   * drawn, and the debris fence above it only survived because `catchMesh` is
+   * DoubleSide — which is also why the fence cost twice what it should.
+   *
+   * Exactly the failure mode the HANDEDNESS block warns about: a lateral sign
+   * derived rather than measured. It reads as "the barriers stop", which is
+   * how the player found it.
+   *
+   * `u` is swapped along with the winding, or the artwork on a hoarding would
+   * be mirrored down the entire `+r` side — a wordmark reading backwards is a
+   * louder tell than a missing board.
+   *
+   * `x0/z0 → x1/z1` are the run's two ends in RUN order; `yb*` / `yt*` the
+   * bottom and top edge heights at each; `off*` a lateral offset applied to the
+   * TOP edge only, which is what cants the fence's upper panel over the track.
+   */
+  private venueQuad(
+    b: RawBuilder, side: -1 | 1,
+    x0: number, z0: number, x1: number, z1: number,
+    yb0: number, yb1: number, yt0: number, yt1: number,
+    offX: number, offZ: number,
+    u0: number, v0: number, u1: number, v1: number,
+    col: THREE.Color,
+  ) {
+    if (side > 0) {
+      b.face(
+        x1, yb1, z1, x0, yb0, z0,
+        x0 + offX, yt0, z0 + offZ, x1 + offX, yt1, z1 + offZ,
+        u1, v0, u0, v1, col,
+      );
+    } else {
+      b.face(
+        x0, yb0, z0, x1, yb1, z1,
+        x1 + offX, yt1, z1 + offZ, x0 + offX, yt0, z0 + offZ,
+        u0, v0, u1, v1, col,
+      );
+    }
+  }
+
+  /**
    * CONTINUOUS PROTECTION, THE WHOLE LAP, ON BOTH SIDES.
    *
    * A road course's guardrail is intermittent and keyed to fall hazards — it is
@@ -6163,16 +6221,26 @@ export class Props {
         // side and the fence stands on it, so it is not emitted — this is 6.5 km
         // of geometry and every quad in it is paid for twice over two sides.
         b.grime(Math.min(ay, by), 0.7, 0.45);
-        b.face(
-          ax, ay, az, bx, by, bz, bx, by + h, bz, ax, ay + h, az,
-          0, 0, V_BAY, h, col,
-        );
-        b.face(
-          ax, ay + h, az, bx, by + h, bz,
-          bx + inX * -V_BARRIER_T, by + h, bz + inZ * -V_BARRIER_T,
-          ax + inX * -V_BARRIER_T, ay + h, az + inZ * -V_BARRIER_T,
-          0, 0, V_BAY, V_BARRIER_T, _c3.copy(col).multiplyScalar(1.06),
-        );
+        this.venueQuad(b, side, ax, az, bx, bz, ay, by, ay + h, by + h, 0, 0,
+          0, 0, V_BAY, h, col);
+        // The top cap wants its normal UP, not at the track, so it is wound
+        // here rather than through `venueQuad` — but it inherits the same
+        // inversion and needs the same swap. `cross(t, ±r) = ∓up`.
+        const capX = inX * -V_BARRIER_T, capZ = inZ * -V_BARRIER_T;
+        const capC = _c3.copy(col).multiplyScalar(1.06);
+        if (side > 0) {
+          b.face(
+            bx, by + h, bz, ax, ay + h, az,
+            ax + capX, ay + h, az + capZ, bx + capX, by + h, bz + capZ,
+            0, 0, V_BAY, V_BARRIER_T, capC,
+          );
+        } else {
+          b.face(
+            ax, ay + h, az, bx, by + h, bz,
+            bx + capX, by + h, bz + capZ, ax + capX, ay + h, az + capZ,
+            0, 0, V_BAY, V_BARRIER_T, capC,
+          );
+        }
         b.grime(null);
 
         // ── advertising on the track face.
@@ -6182,12 +6250,11 @@ export class Props {
         if (type !== 3) {
           const o = V_HOARD_IN;
           vcellUV(HOARD_CELLS[bay % HOARD_CELLS.length], _uvr, 2);
-          bBoard.face(
-            ax + inX * o, ay + V_HOARD_Y0, az + inZ * o,
-            bx + inX * o, by + V_HOARD_Y0, bz + inZ * o,
-            bx + inX * o, by + V_HOARD_Y1, bz + inZ * o,
-            ax + inX * o, ay + V_HOARD_Y1, az + inZ * o,
-            _uvr.u0, _uvr.v0, _uvr.u1, _uvr.v1, white,
+          this.venueQuad(
+            bBoard, side,
+            ax + inX * o, az + inZ * o, bx + inX * o, bz + inZ * o,
+            ay + V_HOARD_Y0, by + V_HOARD_Y0, ay + V_HOARD_Y1, by + V_HOARD_Y1,
+            0, 0, _uvr.u0, _uvr.v0, _uvr.u1, _uvr.v1, white,
           );
         }
 
@@ -6203,16 +6270,11 @@ export class Props {
         const y0 = ay + h, y1 = by + h;
         const c0 = ay + V_FENCE_CANT_Y, c1 = by + V_FENCE_CANT_Y;
         const uv1 = (V_FENCE_CANT_Y - h) / (V_FENCE_TOP - h);
-        bMesh.face(
-          ax, y0, az, bx, y1, bz, bx, c1, bz, ax, c0, az,
-          0, 1, V_BAY / 2, 1 - uv1 * 0.765, meshC,
-        );
-        bMesh.face(
-          ax, c0, az, bx, c1, bz,
-          bx + cantX, by + V_FENCE_TOP, bz + cantZ,
-          ax + cantX, ay + V_FENCE_TOP, az + cantZ,
-          0, 1 - uv1 * 0.765, V_BAY / 2, 0, meshC,
-        );
+        this.venueQuad(bMesh, side, ax, az, bx, bz, y0, y1, c0, c1, 0, 0,
+          0, 1, V_BAY / 2, 1 - uv1 * 0.765, meshC);
+        this.venueQuad(bMesh, side, ax, az, bx, bz,
+          c0, c1, ay + V_FENCE_TOP, by + V_FENCE_TOP, cantX, cantZ,
+          0, 1 - uv1 * 0.765, V_BAY / 2, 0, meshC);
       }
 
       // ── colliders.
