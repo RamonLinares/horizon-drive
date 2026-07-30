@@ -11423,6 +11423,7 @@ void main() {
   justify-self: start;
   width: min(92vw, calc(var(--u) * 78));
   max-width: 100%;
+  max-height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -11468,7 +11469,13 @@ void main() {
 /* ── THE CARD LIST ────────────────────────────────────────────────────────
    .ms-scroll is the ONLY scrolling box on the screen, it contains ONLY the
    cards, and it is padded by the focus ring's reach. */
-.ms-list { position: relative; display: flex; flex-direction: column; min-height: 0; }
+.ms-list {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
 .ms-scroll {
   min-height: 0;
   overflow-y: auto;
