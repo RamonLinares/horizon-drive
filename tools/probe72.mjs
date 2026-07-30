@@ -295,7 +295,7 @@ await desk.waitForFunction('!!window.__menu', null, { timeout: 30000, polling: 1
 await desk.waitForTimeout(2600); // entry animation + open trace + ms-anim removal
 
 let s = await menuState(desk);
-check('menu mounts', s.present && s.count === 2, `${s.count} cards`);
+check('menu mounts', s.present && s.count === 4, `${s.count} cards`);
 check('radiogroup role', s.role === 'radiogroup', s.role);
 check('one card selected', s.checked.filter((c) => c === 'true').length === 1, s.checked.join(','));
 check(
@@ -319,7 +319,7 @@ check(
 );
 check(
   'cards carry the layout name, not the venue twice',
-  s.names.join('|') === 'Grand Prix|Club',
+  s.names.join('|') === 'Grand Prix|Club|Night Circuit|Autodrome',
   s.names.join(' / '),
 );
 // ONE RAIL — masthead, card row, primary action and footer on one left edge.
@@ -489,7 +489,7 @@ k = await menuState(desk);
 check('ArrowLeft moves back', k.selected === before, `→ ${k.selected}`);
 await desk.keyboard.press('End');
 await desk.waitForTimeout(80);
-check('End selects the last circuit', (await menuState(desk)).selected === 1);
+check('End selects the last circuit', (await menuState(desk)).selected === s.count - 1);
 await desk.keyboard.press('Home');
 await desk.waitForTimeout(80);
 check('Home selects the first circuit', (await menuState(desk)).selected === 0);
@@ -555,7 +555,7 @@ await desk.keyboard.press('Tab');
 await desk.waitForTimeout(120);
 check('Tab returns focus to the card row',
   /ms-card/.test(await desk.evaluate(() => document.activeElement.className)));
-for (const cardIdx of [0, 1]) {
+for (const cardIdx of [0, s.count - 1]) {
   await desk.keyboard.press(cardIdx === 0 ? 'Home' : 'End');
   await desk.waitForTimeout(220);
   const box = await desk.evaluate((i) => {
@@ -757,7 +757,12 @@ await phone.goto(`${URL_}?menu=1`, { waitUntil: 'domcontentloaded' });
 await phone.waitForFunction('!!window.__menu', null, { timeout: 30000, polling: 100 });
 await phone.waitForTimeout(2200);
 let ps = await menuState(phone);
-check('phone: menu mounts', ps.present && ps.count === 2);
+check('phone: menu mounts', ps.present && ps.count === 4);
+check('phone: START RACE is pinned inside the viewport', ps.startInFrame,
+  `bottom ${ps.startBox?.bottom} of 844`);
+check('phone: four-card list scrolls with a visible affordance',
+  ps.canScroll === true && ps.fadeShown === true,
+  `canScroll=${ps.canScroll} fade=${ps.fadeShown}`);
 check('phone: no horizontal overflow', ps.overflowX <= 0, `${ps.overflowX}px`);
 check('phone: plan outlines drew', ps.ink.every((n) => n > 300), ps.ink.join(' / '));
 check('phone: no name is ellipsised', ps.nameClipped.every((d) => d <= 1), ps.nameClipped.join(' / '));
@@ -986,7 +991,7 @@ try {
     cards: document.querySelectorAll('.ms-card').length,
     selected: window.__menu.selected,
   }));
-  check('webkit: the menu mounts', wkMount.cards === 2, JSON.stringify(wkMount));
+  check('webkit: the menu mounts', wkMount.cards === 4, JSON.stringify(wkMount));
   await wp.click('.ms-card[data-id="ashcombe-club"]');
   await wp.waitForTimeout(250);
   const wkClick = await wp.evaluate(() => {
