@@ -2286,23 +2286,24 @@ export class RoadNetwork implements IRoadNetwork {
     // ground stays over the bore. `coveredS` is non-empty only on the street
     // venue's 'Tunnel' element, so on every shipped circuit no point gains the
     // field and Terrain's shipped path is untouched expression for expression.
-    // THE TERRAIN WINDOW IS NARROWER THAN THE PUBLISHED SPAN, and the inset is
-    // the portal cut. The corridor carve blends back to natural hillside at
-    // whatever station the skip begins, so with the skip starting exactly at
-    // the element boundary the hillside face crossed the bore INTERIOR ~1 m
-    // behind the portal (measured: terrain +2.8..3.8 m over the road at
-    // ds = −2, +9 m by ds = +2) and the mouth read as a blocked wall — the
-    // user-reported "side of a mountain". Grading PORTAL_CUT metres INTO each
-    // end carves an open notch through the head wall; Props' throat drape
-    // auto-retires via its poke gate, and physics/props still consume the
-    // FULL span through `coveredRanges()`, which is deliberately untouched.
-    const PORTAL_CUT = 10;
+    // THE SKIP WINDOW IS THE FULL SPAN, AND A "PORTAL CUT" INSET WAS TRIED
+    // AND REVERTED — read this before re-trying it. A heightfield cannot be
+    // holed, so the natural hillside must cross the bore's interior heights
+    // SOMEWHERE; the only choice is where. With the skip starting at the
+    // element boundary the crossing sits at the mouth, in the bore's own
+    // murk, where Props' unlit throat drape covers it (pixel-verified
+    // reading as an open, lit interior). Insetting the skip by 10 m moved
+    // the crossing 10-26 m INSIDE the bore — past the drape's span, lit by
+    // the low sun straight through the arch — and the user immediately
+    // reported a striped wall "visible from outside, invisible from
+    // inside": sunlit terrain strata, exactly the artefact the drape
+    // exists to hide, now standing where nothing hides it.
     const cov = this.path.coveredS;
     if (cov.length > 0) {
       for (const p of pts) {
         const sv = (p as THREE.Vector3 & Record<string, number>).s;
         for (const r of cov) {
-          if (sv >= r.s0 + PORTAL_CUT && sv <= r.s1 - PORTAL_CUT) {
+          if (sv >= r.s0 && sv <= r.s1) {
             (p as THREE.Vector3 & { covered?: boolean }).covered = true;
             break;
           }
