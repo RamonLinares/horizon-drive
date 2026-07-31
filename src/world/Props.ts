@@ -8428,12 +8428,100 @@ export class Props {
           ? lerp(0.68, 1.12, clamp((pyv - 0.3) / 3.5, 0, 1))
           : lerp(1.12, 0.85, clamp((pyv - 3.8) / 1.7, 0, 1));
       }
+      // the throat: the first metres inside each mouth stay near-black, so
+      // from outside the opening reads as a DARK bore — the strongest
+      // "this is a hole, not a wall" cue on approach (live QA: the entrance
+      // read as "the side of a mountain") — before the pre-lit interior
+      // takes over.
       sweep(bs, local, 0, local.length - 1, prof, norm, arc, 0, 0,
-        (_i, out) => out.setRGB(0.70, 0.665, 0.62), undefined, false, shade,
+        (i, out) => {
+          const sl = local[i].s;
+          const dEnd = Math.min(sl, span - sl);
+          const kT = lerp(0.22, 1, clamp((dEnd - 1.5) / 14, 0, 1));
+          return out.setRGB(0.70 * kT, 0.665 * kT, 0.62 * kT);
+        }, undefined, false, shade,
         (i) => local[i].p.y, 1.3, 0.38);
 
-      this.tunnelPortal(rg.s0, -1, wIn, spring, crownIn, wOut);
-      this.tunnelPortal(rg.s1, 1, wIn, spring, crownIn, wOut);
+      this.tunnelPortal(rg.s0, -1, wIn, spring, crownIn, wOut, glowB, warm);
+      this.tunnelPortal(rg.s1, 1, wIn, spring, crownIn, wOut, glowB, warm);
+
+      // ── THE THROAT DRAPE (live QA: "the side of a mountain across the
+      // opening"). The terrain sheet is not carved at the mouth: its surface
+      // crosses the bore interior as a rising ramp through the first metres
+      // of each span, and from the approach that ramp — in terrain's strata
+      // material — is what fills the arch. Terrain is not this file's to cut,
+      // so, the way a real portal's soffit is blackened, an opaque near-black
+      // skin is draped 7 cm OVER the intruding sheet, strictly inside the
+      // arch: the mountainside reads as the dark of the bore. Clamped under
+      // the road where the terrain dips and under the crown where it climbs,
+      // and emitted double-sided so it stays opaque driven through from
+      // either direction.
+      {
+        const dark = new THREE.Color(0.10, 0.095, 0.09);
+        const lim = wIn + 0.45;
+        const nS = 12, nX = 18;
+        bs.identity();
+        for (const [sEnd, dr] of [[rg.s0, 1], [rg.s1, -1]] as const) {
+          // gate per end on a MEASURED intrusion just outside the mouth,
+          // where the corridor is supposed to be carved open: the entrance
+          // headwall trips this, an end whose ground truly falls away (the
+          // harbour-side exit) must not get a curtain it never had
+          const fG = this.exactAt(sEnd - dr * 2);
+          let poke = -1e9;
+          for (const lx of [-4, 0, 4]) {
+            const tG = this.terrainAt(fG.p.x + fG.r.x * lx, fG.p.z + fG.r.z * lx);
+            poke = Math.max(poke, tG - fG.p.y);
+          }
+          // the terrain sheet is single-sided: its top face is what intrudes.
+          // An end with a real headwall OUTSIDE the mouth (the entrance ramp)
+          // gets a two-sided drape — it is driven through. An end open at the
+          // threshold still shows the sheet's sunlit top INSIDE the bore from
+          // outside, so it gets the top-facing winding only; adding the
+          // underside there curtained an exit that was visually open.
+          const twoSided = poke >= 1.2;
+          const sA = sEnd - dr * 4.8, sB = sEnd + dr * 5.0;
+          // grid rows share frames: precompute one frame per row, then plain
+          // number triples per corner (exactAt reuses scratch state, so
+          // nothing may be held across calls by reference)
+          const rows: { x: number; y: number; z: number; ty: number; ry: number }[][] = [];
+          for (let iS = 0; iS <= nS; iS++) {
+            const fD = this.exactAt(sA + ((sB - sA) * iS) / nS);
+            const row: { x: number; y: number; z: number; ty: number; ry: number }[] = [];
+            for (let jX = 0; jX <= nX; jX++) {
+              const lx = -lim + (2 * lim * jX) / nX;
+              const px = fD.p.x + fD.r.x * lx, pz = fD.p.z + fD.r.z * lx;
+              const ty = this.terrainAt(px, pz) + 0.28;
+              row.push({ x: px,
+                y: clamp(ty, fD.p.y - 0.35, fD.p.y + crownIn - 0.15),
+                z: pz, ty, ry: fD.p.y });
+            }
+            rows.push(row);
+          }
+          for (let iS = 0; iS < nS; iS++) {
+            for (let jX = 0; jX < nX; jX++) {
+              const a = rows[iS][jX], b = rows[iS][jX + 1];
+              const c = rows[iS + 1][jX + 1], d = rows[iS + 1][jX];
+              // only where the sheet truly crosses the visible bore: cells
+              // wholly below the road are buried, cells wholly above the
+              // crown are behind the shell — draping either would wall the
+              // opening (the exit read as a black curtain from inside)
+              const cell = [a, b, c, d];
+              if (cell.every((q) => q.ty < q.ry - 0.3)) continue;
+              if (cell.every((q) => q.ty > q.ry + crownIn + 0.4)) continue;
+              // the reversed order (d,c,b,a) is the side seen from OUTSIDE
+              // the mouth (verified in pixels: the other one curtained the
+              // exit seen from inside) — that side always; the inside-facing
+              // one only where the end is genuinely walled and driven through
+              bs.face(d.x, d.y, d.z, c.x, c.y, c.z, b.x, b.y, b.z,
+                a.x, a.y, a.z, 0, 0, 2, 2, dark);
+              if (twoSided) {
+                bs.face(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z,
+                  d.x, d.y, d.z, 0, 0, 2, 2, dark);
+              }
+            }
+          }
+        }
+      }
 
       // ── the luminaire chain (fixtures + published emitters) ──────────────
       const stepL = 12;
@@ -8505,14 +8593,23 @@ export class Props {
    */
   private tunnelPortal(
     s: number, dir: -1 | 1, wIn: number, spring: number, crownIn: number, wOut: number,
+    glowB?: RawBuilder, warm?: THREE.Color,
   ) {
-    const f = this.exactAt(s + dir * 0.3);
-    const bst = this.merger.get('stone');
+    // PROUD of the terrain cut (live QA: the entrance read as "the side of a
+    // mountain" — the face sat flush in the headwall, same hue as the rock).
+    // Real portals project: the face stands 3.1 m ahead of the bore end, the
+    // arch reveal spans the gap, and roof/side returns close it to the cut.
+    const proud = 3.1;
+    const f = this.exactAt(s + dir * proud);
+    // smooth cream masonry — 'render', NOT 'stone': the rock texture reads as
+    // raw strata at portal scale, which is exactly the mountainside the QA
+    // report complained about. Constructed vs natural is the whole point.
+    const bst = this.merger.get('render');
     // local +Z faces AWAY from the bore, toward the approaching camera
     this.basis(_m4, f.p.x, f.p.y, f.p.z, f.t.x * dir, 0, f.t.z * dir);
     const M = _m4.clone();
-    const stone = new THREE.Color(0.64, 0.60, 0.55);
-    const ring = new THREE.Color(0.72, 0.69, 0.63);
+    const stone = new THREE.Color(0.82, 0.78, 0.72);
+    const ring = new THREE.Color(0.94, 0.91, 0.84);
 
     // arch outline, left → right (so the annulus ring winds toward +Z)
     const wA = wIn + 0.3, sprA = spring + 0.15, crA = crownIn + 0.35;
@@ -8526,7 +8623,7 @@ export class Props {
     ax.push(wA); ay.push(-0.3);
 
     // matching outer boundary: the rectangle perimeter, walked proportionally
-    const W = wOut + 5.0, H = crA + 2.6;
+    const W = wOut + 5.0, H = crA + 3.0;
     const cum: number[] = [0];
     for (let k = 1; k < ax.length; k++) {
       cum.push(cum[k - 1] + Math.hypot(ax[k] - ax[k - 1], ay[k] - ay[k - 1]));
@@ -8541,7 +8638,7 @@ export class Props {
       else { ox.push(W); oy.push(H - (dAlong - H - 0.3 - 2 * W)); }
     }
     bst.setMatrix(M);
-    bst.grime(f.p.y - 0.2, 1.2, 0.4);
+    bst.grime(f.p.y - 0.2, 1.0, 0.26);
     // Radiating ashlar: alternate the course tint per segment so the face
     // reads as fitted STONE from the approach, not one continuous render.
     const courseA = stone;
@@ -8559,8 +8656,8 @@ export class Props {
     for (let k = 1; k + 2 < ax.length; k++) {
       const n0 = Math.hypot(ax[k], ay[k] - ccy) || 1;
       const n1 = Math.hypot(ax[k + 1], ay[k + 1] - ccy) || 1;
-      const r0x = ax[k] + (ax[k] / n0) * 0.72, r0y = ay[k] + ((ay[k] - ccy) / n0) * 0.72;
-      const r1x = ax[k + 1] + (ax[k + 1] / n1) * 0.72, r1y = ay[k + 1] + ((ay[k + 1] - ccy) / n1) * 0.72;
+      const r0x = ax[k] + (ax[k] / n0) * 1.05, r0y = ay[k] + ((ay[k] - ccy) / n0) * 1.05;
+      const r1x = ax[k + 1] + (ax[k + 1] / n1) * 1.05, r1y = ay[k + 1] + ((ay[k + 1] - ccy) / n1) * 1.05;
       bst.face(ax[k], ay[k], 0.14, ax[k + 1], ay[k + 1], 0.14,
         r1x, r1y, 0.14, r0x, r0y, 0.14,
         0, 0, 0.9, 0.72, ring);
@@ -8577,11 +8674,53 @@ export class Props {
       bst.box(px2, H + 0.92, 0.08, 0.17, 0.52, 0.17, ring);
     }
     bst.box(0, H + 1.22, 0.08, W * 2 + 0.7, 0.13, 0.26, ring);            // top rail
+
+    // ── the arch REVEAL: an annular soffit from the face arch back to the
+    // bore mouth. It gives the opening visible wall THICKNESS and frames the
+    // dark throat — without it the proud face is a stage flat with a hole.
+    {
+      const depth = proud + 0.5;
+      const sxr = wIn / wA;
+      const revealCol = _c3.setRGB(0.36, 0.335, 0.30).clone();
+      const iy = (y: number) => y <= sprA
+        ? y
+        : spring + (y - sprA) * ((crownIn - spring) / (crA - sprA));
+      bst.setMatrix(M);
+      for (let k = 0; k + 1 < ax.length; k++) {
+        bst.face(ax[k + 1], ay[k + 1], 0, ax[k], ay[k], 0,
+          ax[k] * sxr, iy(ay[k]), -depth,
+          ax[k + 1] * sxr, iy(ay[k + 1]), -depth,
+          0, 0, 2.0, depth, revealCol);
+      }
+    }
+
+    // roof slab + side returns closing the proud face back to the terrain
+    // cut, so the projection reads as a solid massif from oblique angles
+    {
+      const back = proud + 1.6;
+      bst.setMatrix(M);
+      bst.box(0, H - 0.4, -back / 2, W * 2 + 0.6, 0.8, back, stone);
+      for (const sgn of [-1, 1] as const) {
+        bst.box(sgn * (W - 0.6), H * 0.5 - 0.3, -back / 2, 1.2, H, back, stone);
+      }
+    }
+
+    // flanking lanterns on the face — same always-on tunnelGlow family as
+    // the luminaire chain: a lit pair marks "entrance" at any hour, and the
+    // first in-bore fixtures already glow through the opening behind them
+    if (glowB && warm) {
+      glowB.setMatrix(M);
+      for (const sgn of [-1, 1] as const) {
+        glowB.box(sgn * (wA + 1.6), sprA + 1.5, 0.32, 0.30, 0.55, 0.22, warm);
+      }
+    }
+
     // stepped wing walls raking back over the bore
     for (const sgn of [-1, 1] as const) {
-      bst.grime(f.p.y - 0.2, 1.2, 0.42);
-      bst.box(sgn * (W + 2.2), H * 0.36 - 0.3, -1.4, 4.6, H * 0.72, 1.3, stone);
-      bst.box(sgn * (W + 5.7), H * 0.22 - 0.3, -2.3, 3.6, H * 0.44, 1.3, stone);
+      bst.setMatrix(M);
+      bst.grime(f.p.y - 0.2, 1.2, 0.30);
+      bst.box(sgn * (W + 2.2), H * 0.36 - 0.3, -2.2, 4.6, H * 0.72, 3.0, stone);
+      bst.box(sgn * (W + 5.7), H * 0.22 - 0.3, -3.0, 3.6, H * 0.44, 3.0, stone);
       bst.grime(null);
     }
 
@@ -8603,10 +8742,10 @@ export class Props {
           lwx(sgn * W, 0.1), lwz(sgn * W, 0.1), crA, 0.42,
         );
         // stepped wing walls raking back over the bore
-        this.pushBarrierBox(lwx(sgn * (W + 2.2), -1.4), lwz(sgn * (W + 2.2), -1.4),
-          2.3, 0.65, yawP, H, 0.42);
-        this.pushBarrierBox(lwx(sgn * (W + 5.7), -2.3), lwz(sgn * (W + 5.7), -2.3),
-          1.8, 0.65, yawP, H * 0.5, 0.42);
+        this.pushBarrierBox(lwx(sgn * (W + 2.2), -2.2), lwz(sgn * (W + 2.2), -2.2),
+          2.3, 1.5, yawP, H, 0.42);
+        this.pushBarrierBox(lwx(sgn * (W + 5.7), -3.0), lwz(sgn * (W + 5.7), -3.0),
+          1.8, 1.5, yawP, H * 0.5, 0.42);
       }
     }
   }

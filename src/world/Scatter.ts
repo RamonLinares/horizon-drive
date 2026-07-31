@@ -541,83 +541,112 @@ float scDither(vec2 fc, float seed) {
  *     identical field and carried a pixel-identical pattern. See the note on
  *     the vScLocal varying.
  *
- * The fix is a low-frequency vector domain warp, p' = p + W*sin(dot(kw,p)),
+ * The first fix was a low-frequency vector domain warp, p' = p + W*sin(dot(kw,p)),
  * shared by all three carriers, plus a shallow carrier-to-carrier phase
- * modulation. The warp wavenumber is deliberately BELOW the carriers (1.15 m
- * against 0.52 / 0.33 / 0.20 m): that bends the ridges into wandering curves
- * without pushing energy up the spectrum. Warping a carrier with something at or
- * above its own frequency also destroys the lattice, but it multiplies the
- * gradient's effective wavenumber by the modulation depth — measured at 11x here
- * — and the gradient is what drives the normal perturbation, so that route trades
- * a lattice for shimmer at range. Measured on the replacement:
+ * modulation. Its lag-autocorrelation and spectral-bin numbers measured clean
+ * (max|rho| 0.138, top bin 0.0274 — Perlin-class), BUT those statistics are
+ * blind to the thing the eye locks onto: a warped plane wave still has ridges
+ * that are LOCALLY PARALLEL everywhere — bending straight crosshatch into
+ * wandering curves is the definition of a fingerprint. When a later wave raised
+ * the mottle strengths (albedo 0.30 -> 0.38, normal 0.55 -> 0.80) to fix the
+ * "moss boulder" mid-field read, that latent ridge structure crossed the
+ * legibility threshold, and a live-play user report from Ashcombe named it
+ * exactly: "canopies covered in a repeating wavy zigzag chevron pattern, like a
+ * 60s perm". Pixel-verified: the perm renders identically at the pre-street
+ * commit and at HEAD, i.e. it was never a venue regression — it is the ridge
+ * structure of summed plane waves, warped or not.
  *
- *              max |rho| over 13 lag directions      AC power in the top bin
- *   old                     0.805                            0.2541
- *   new                     0.138                            0.0274
- *   3-octave Perlin         0.140                            0.0495
+ * SO: the carriers are no longer plane waves at all. Each octave is now the
+ * PRODUCT of two non-parallel waves of the same magnitude,
+ * sin(dot(ka,p'))*sin(dot(kb,p')), which is a lattice of alternating-sign BLOBS
+ * (a Gabor-like cell), not a ridge set — the same construction scDryness has
+ * always used for its meso clumps, and locally isotropic to the eye: there is no
+ * direction along which the pattern stays coherent for more than one cell. The
+ * shared domain warp is kept (it decorrelates the three octaves' cell lattices),
+ * with per-wave depths dj = dot(kj, W) so it remains a genuine spatial warp.
+ * The fine pair's depths are deliberately near zero — warping a carrier at or
+ * above its own frequency multiplies the gradient's effective wavenumber by the
+ * modulation depth, and the gradient drives the normal perturbation, so deep
+ * warp on the 0.20 m octave trades pattern for shimmer at range.
  *
- * i.e. the replacement is no more directionally structured than a real gradient
- * noise field of the same feature size, and is 1.8x *less* spectrally peaked than
- * one. Effective wavenumber rises 12.77 -> 22.07 (feature size 0.49 m -> 0.285 m),
- * which is inside the band the LOD leafDetailScale steps already handle.
+ * Every phase is still an exact differentiable function of p, so the gradient
+ * below is the true analytic gradient (chain rule through the warp), not a
+ * dFdx approximation, and does not degrade with triangle size.
  *
- * The extra sin/cos pair is not gratuitous: 360 parameterisations of the
- * cost-neutral two-carrier form (same 3 sin + 3 cos as before, sweeping warp
- * wavelength, warp direction, warp depth, modulation depth and the octave
- * weights) were measured, and NONE reached max|rho| <= 0.20 with peak bin
- * <= 0.035 — the best cost-neutral form stalls at |rho| = 0.30, which is still a
- * periodicity signal at exactly one wavelength. Given this artifact survived three
- * visual review passes, that residual is not worth keeping to save two SFU ops on
- * canopy shells alone (cards, billboards, grass, sward, ferns, rock and bark do
- * not run this function at all, and tier 'low' compiles it out entirely).
- *
- * Because dot(kj, W) is constant, the warp costs one extra sin/cos pair and a
- * handful of multiply-adds; the phases stay exactly differentiable, so the
- * gradient is still analytic — verified against central differences at 6.3e-9
- * worst relative error over 8 000 points, i.e. exact. Unlike a dFdx/dFdy
- * approximation it does not degrade with triangle size.
- *
- * Amplitudes are re-normalised so the field's RMS is unchanged at 0.444 and its
- * mean stays at zero: this is strictly a change of *structure*, and it cannot
- * brighten, darken or strengthen the mottle relative to what was authored.
+ * Amplitudes are re-normalised for the product form (E[(sin a sin b)^2] = 1/4
+ * against a plane wave's 1/2), so the field's RMS is unchanged at 0.444 and its
+ * mean stays at zero: strictly a change of *structure*, it cannot brighten,
+ * darken or strengthen the mottle relative to what was authored.
  *
  * Returns the signed scalar in .w and its world-space gradient in .xyz.
  */
 vec4 scLeafMottle(vec3 p) {
-  // Carriers. Magnitudes 12.08 / 19.09 / 31.78 -> periods 0.52 / 0.33 / 0.20 m,
-  // ratios 1 : 1.58 : 2.63, chosen well clear of small-integer ratios.
+  // Wave pairs. |k| = |b| per octave: 12.08 / 19.09 / 31.78 -> cell sizes
+  // 0.52 / 0.33 / 0.20 m, ratios 1 : 1.58 : 2.63, clear of small-integer
+  // ratios. Each b is a signed permutation of its k (same magnitude for free),
+  // chosen 70-110 degrees off it so the product forms cells, not ridges.
   const vec3 k1 = vec3( 8.31,  6.90, -5.42);
+  const vec3 b1 = vec3(-5.42,  8.31,  6.90);
   const vec3 k2 = vec3(-7.65, 14.14, 10.31);
+  const vec3 b2 = vec3(10.31, -7.65, 14.14);
   const vec3 k3 = vec3(24.65, -7.82, 18.48);
-  // Warp wave: magnitude 5.46 -> period 1.15 m, i.e. 2.2x the coarsest carrier.
-  const vec3 kw = vec3( 2.2978, -3.9391, 3.0091);
-  // The warp displacement W = vec3(0.3283, 0.2045, -0.3768), |W| = 0.54 m, enters
-  // each carrier only through dot(kj, W), so those three are constants: 6.18 rad
-  // of phase swing on the dominant carrier is a full period of ridge wander.
-  // These are dot(k1..k3, W) for EXACTLY the W printed above, to 4 dp. If W is
-  // ever changed or re-rounded, recompute all three — an inconsistency here is
-  // silent, because the warp is only ever expressed through these constants.
-  const float d1 = 6.1815, d2 = -3.5047, d3 = -0.4699;
+  const vec3 b3 = vec3( 7.82, 24.65, 18.48);
+  // TWO warp waves, incommensurate and in decorrelated directions: magnitudes
+  // 5.46 / 3.78 -> periods 1.15 / 1.66 m, both above the coarsest cell. One
+  // warp at the plane-wave era's full 6.18 rad depth re-drew perm curls (the
+  // local wavevector k + kw*d*cw was dominated by kw for every wave at once —
+  // common-mode anisotropy), while one warp at 0.3x depth left the product
+  // lattice legible as a diagonal QUILT on the brightest crowns (pixel-verified
+  // both ways on the ashcombe woodland stand). Two moderate warps in different
+  // directions is the standard escape: each octave's cell lattice is bent along
+  // two independent axes, which kills the periodicity read, and neither warp is
+  // ever deep enough to drag the pattern into its own direction.
+  const vec3 kw  = vec3( 2.2978, -3.9391,  3.0091);
+  const vec3 kw2 = vec3( 2.63,    2.08,   -1.73);
+  // Warp displacements W = 0.5 * vec3(0.3283, 0.2045, -0.3768) (|W| = 0.27 m)
+  // and W2 = 0.18 * normalize(cross(k3, b3)) = vec3(-0.1136, -0.0589, 0.1266).
+  // Each enters each wave only through dot(k, W), so all twelve are constants,
+  // each dot(k, W) for EXACTLY the vectors printed above, to 4 dp. If either W
+  // is ever changed or re-rounded, recompute all twelve — an inconsistency here
+  // is silent, because the warps are only ever expressed through these
+  // constants. d3/e3 are small by sign choice on b3, and f3/h3 are ZERO by
+  // W2's construction: warping a carrier at or above its own frequency
+  // multiplies the gradient's effective wavenumber by the modulation depth and
+  // the 0.20 m octave would shimmer at range, so the fine pair takes almost
+  // none of the first warp and exactly none of the second.
+  const float d1 =  3.0908, d2 = -1.7524, d3 = -0.2350;
+  const float e1 = -1.3400, e2 = -1.7538, e3 =  0.3225;
+  const float f1 = -2.0366, f2 =  1.3414;
+  const float h1 =  0.9997, h2 =  1.0695;
 
   float aw = dot(kw, p) + 0.31;
   float sw = sin(aw), cw = cos(aw);
+  float aw2 = dot(kw2, p) - 1.9;
+  float sw2 = sin(aw2), cw2 = cos(aw2);
 
+  float a1 = dot(k1, p) + 0.7 + d1 * sw + f1 * sw2;
+  float u1 = dot(b1, p) + 2.0 + e1 * sw + h1 * sw2;
+  float a2 = dot(k2, p) + 2.3 + d2 * sw + f2 * sw2;
+  float u2 = dot(b2, p) - 1.4 + e2 * sw + h2 * sw2;
   float a3 = dot(k3, p) - 1.1 + d3 * sw;
-  float s3 = sin(a3), c3 = cos(a3);
-  float a2 = dot(k2, p) + 2.3 + d2 * sw + 0.9 * s3;
-  float s2 = sin(a2), c2 = cos(a2);
-  float a1 = dot(k1, p) + 0.7 + d1 * sw + 0.8 * s2;
-  float s1 = sin(a1), c1 = cos(a1);
+  float u3 = dot(b3, p) + 0.5 + e3 * sw;
+  float sa1 = sin(a1), ca1 = cos(a1), su1 = sin(u1), cu1 = cos(u1);
+  float sa2 = sin(a2), ca2 = cos(a2), su2 = sin(u2), cu2 = cos(u2);
+  float sa3 = sin(a3), ca3 = cos(a3), su3 = sin(u3), cu3 = cos(u3);
 
-  float n = s1 * 0.5115 + s2 * 0.3069 + s3 * 0.1637 + sw * 0.1125;
+  // Octave weights keep the authored coarse:mid:fine ratio (1 : 0.60 : 0.32);
+  // the x1.41 against the old plane-wave weights is exactly the product form's
+  // RMS renormalisation, keeping total RMS at 0.444.
+  float n = sa1 * su1 * 0.722 + sa2 * su2 * 0.433 + sa3 * su3 * 0.231
+          + sw * 0.1125;
 
-  // Chain rule. Each phase is an exact differentiable function of p, so this is
-  // the true gradient, not an approximation.
-  vec3 g3 = k3 + kw * (d3 * cw);
-  vec3 g2 = k2 + kw * (d2 * cw) + g3 * (0.9 * c3);
-  vec3 g1 = k1 + kw * (d1 * cw) + g2 * (0.8 * c2);
-  vec3 g = g1 * (c1 * 0.5115) + g2 * (c2 * 0.3069)
-         + g3 * (c3 * 0.1637) + kw * (cw * 0.1125);
+  // Chain rule: d/dp [sin(a)sin(u)] with a, u carrying both warp phases.
+  vec3 g1 = (k1 + kw * (d1 * cw) + kw2 * (f1 * cw2)) * (ca1 * su1)
+          + (b1 + kw * (e1 * cw) + kw2 * (h1 * cw2)) * (sa1 * cu1);
+  vec3 g2 = (k2 + kw * (d2 * cw) + kw2 * (f2 * cw2)) * (ca2 * su2)
+          + (b2 + kw * (e2 * cw) + kw2 * (h2 * cw2)) * (sa2 * cu2);
+  vec3 g3 = (k3 + kw * (d3 * cw)) * (ca3 * su3) + (b3 + kw * (e3 * cw)) * (sa3 * cu3);
+  vec3 g = g1 * 0.722 + g2 * 0.433 + g3 * 0.231 + kw * (cw * 0.1125);
   return vec4(g, n);
 }
 `;
