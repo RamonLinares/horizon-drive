@@ -51,6 +51,15 @@ export interface RoadMaterials {
   setDaylight(d: number): void;
   /** 1 on a permanent circuit: drops the centre line. See `uCircuit`. */
   setCircuit(on: boolean): void;
+  /**
+   * 1 on a STREET circuit (Monte Carlo). Additive on top of `setCircuit`:
+   * a street venue keeps the circuit register (no centre line, edge lines,
+   * start line and grid boxes stay) and layers the street differences on it —
+   * a lighter, warmer public-road tarmac base and Monaco-pitch kerb stripes.
+   * See `uStreet`. False on every shipped circuit, where the shader is
+   * bit-identical to what it was.
+   */
+  setStreet(on: boolean): void;
   dispose(): void;
 }
 
@@ -205,8 +214,23 @@ export function createRoadMaterials(ctx: GameContext, length: number): RoadMater
    * rather than being another id list to keep in sync.
    */
   const uCircuit = { value: 0 };
+  /**
+   * 1 on a STREET circuit, 0 everywhere else — the third surface register,
+   * riding on top of `uCircuit` (a street venue sets both).
+   *
+   * What it moves, and only this: (a) the tarmac base albedo, from the 4.8 %
+   * circuit black to a warmer ~7.3 % linear public-road bitumen — a street
+   * circuit races on the town's own tarmac, laid for buses and taxis and
+   * bleached by a decade of Mediterranean sun, not on fresh racing surface;
+   * (b) the kerb stripe pitch, 1.4 m → 1.0 m, which is the short Monaco unit.
+   * Everything gated on `uCircuit` keeps working unchanged: no centre line,
+   * edge lines / start line / grid boxes stay. At 0 every mix() below returns
+   * its first argument exactly, so the four shipped circuits render the same
+   * pixels they did.
+   */
+  const uStreet = { value: 0 };
 
-  const common = { uWet, uTime, uDay, uLength, uDetail, uCircuit };
+  const common = { uWet, uTime, uDay, uLength, uDetail, uCircuit, uStreet };
 
   const road = makeRoad(asphalt, line, common);
   const kerb = makeKerb(kerbTex, common);
@@ -215,6 +239,7 @@ export function createRoadMaterials(ctx: GameContext, length: number): RoadMater
   return {
     road, kerb, verge,
     setCircuit(on) { uCircuit.value = on ? 1 : 0; },
+    setStreet(on) { uStreet.value = on ? 1 : 0; },
     setWetness(w) { uWet.value = w; },
     setTime(t) { uTime.value = t; },
     setDaylight(d) { uDay.value = d; },
@@ -232,6 +257,7 @@ type Common = {
   uLength: { value: number };
   uDetail: { value: THREE.Vector2 };
   uCircuit: { value: number };
+  uStreet: { value: number };
 };
 
 /** Vertex-shader boilerplate shared by all three ribbons. */
@@ -421,7 +447,7 @@ function makeRoad(
         uniform sampler2D uAlbedo, uOrm, uNormal, uLine;
         uniform vec4 uTile;
         uniform vec2 uDetail;
-        uniform float uWet, uTime, uDay, uLength, uCircuit;
+        uniform float uWet, uTime, uDay, uLength, uCircuit, uStreet;
         varying vec2 vRUv;
         varying vec4 vRoad;
         varying vec3 vAlong;
@@ -574,7 +600,30 @@ function makeRoad(
         // aggTint 0.60 -> 0.45: the per-chip colour contrast of the library
         // map was the remaining half of the noon speckle once lvl and blotch
         // came down - quartz chips reading as pale dots under hard light.
-        vec3 alb = vec3(0.0500, 0.0475, 0.0445) * mix(vec3(1.0), aggTint, 0.45)
+        // ── the street register moves the LEVEL, nothing else. A street
+        //    circuit runs on the town's public tarmac: older, chip-polished,
+        //    sun-bleached, so it sits a stop and a half above circuit black —
+        //    ~7.3 % linear, warm — while every deviation term (aggregate,
+        //    blotch, wear) still works on the authored-not-inherited rule.
+        //    Expressed as a different BASE, never as a gain on the library
+        //    map, for exactly the reason the block above documents: a gain is
+        //    what blew the quartz chippings out to salt-and-pepper. At
+        //    uStreet = 0 the mix returns the circuit constant exactly.
+        //    STREET CHROMA, round 3: the level stays (~7.3 % linear) but the
+        //    warmth comes OUT. The old street base carried an R/B ratio of
+        //    1.21, and albedo warmth is MULTIPLICATIVE with light warmth: in
+        //    the tunnel the sodium flood (~3000 K, R/B ≈ 2) times a warm base
+        //    compounded to R/B ≈ 2.4 and the bore's carriageway rendered
+        //    clay-brown — the round-2 materials critic read it as a gravel
+        //    rally stage. Asphalt albedo is near-neutral grey whether it is
+        //    circuit-fresh or sun-bleached; the warmth of a street at golden
+        //    hour and of the bore under sodium must come from the LIGHT.
+        //    R/B is now 1.07 (a whisper of bleached-binder warmth), so the
+        //    bore reads as grey asphalt under warm lamps, identical in albedo
+        //    to the exterior — which is exactly what it is built from.
+        vec3 rdBase = mix(vec3(0.0500, 0.0475, 0.0445),
+                          vec3(0.0752, 0.0740, 0.0703), uStreet);
+        vec3 alb = rdBase * mix(vec3(1.0), aggTint, 0.45)
                  * lvl * (0.89 + 0.22 * blotch);
         // Dry dense-graded asphalt is ~0.75 rough. The library's roughness map
         // has real range (matte stone 0.88, bled binder 0.5, oil film 0.3) and
@@ -635,10 +684,21 @@ function makeRoad(
         // dropped rubber on the racing line through a corner — same machinery,
         // no new stripe: it rides on top of the tracks rather than beside them
         float apexShift = clamp(rdCurv * 900.0, -0.45, 0.45) * rdHW;
-        float rl = max(rdTrack(rdAcross - apexShift - 0.55, 0.30, wAcross),
-                       rdTrack(rdAcross - apexShift + 0.55, 0.30, wAcross));
-        float rub = rdRubber * rl * onTarmac;
-        alb *= mix(1.0, 0.74, rub * 0.85);
+        // On the STREET venue the pair sits at a car's true half-track
+        // (±0.80 m = 1.6 m apart) and each band tightens to a ~0.35 m ribbon
+        // (sigma 0.16): the round-2 fx critique read the old ±0.55 m sigma-0.30
+        // pair as one smeared stripe rather than two tyres. Intensity also
+        // wanders along the lap so the bands breathe instead of running at
+        // constant strength to the vanishing point, and they print darker —
+        // laid rubber on pale public tarmac has more contrast than on circuit
+        // black. At uStreet = 0 every mix returns the shipped constant.
+        float rlAxle = mix(0.55, 0.80, uStreet);
+        float rlSig = mix(0.30, 0.16, uStreet);
+        float rl = max(rdTrack(rdAcross - apexShift - rlAxle, rlSig, wAcross),
+                       rdTrack(rdAcross - apexShift + rlAxle, rlSig, wAcross));
+        float rlPatch = mix(1.0, 0.55 + 0.45 * rdNoise(vec2(rdAlong * 0.055, 7.7)), uStreet);
+        float rub = rdRubber * rl * onTarmac * rlPatch;
+        alb *= mix(1.0, mix(0.74, 0.58, uStreet), rub * 0.85);
         rough = mix(rough, 0.36, rub * 0.7);
 
         // ── construction joints. Dark, matte, slightly sunken. Transverse
@@ -701,9 +761,16 @@ function makeRoad(
         float wig = sin(rdAlong * 0.50 + sh2 * 6.2832) * 0.95
                   + sin(rdAlong * 1.70 + sh1 * 6.2832) * 0.30;
         float sealX = (sh1 * 2.0 - 1.0) * rdHW * 0.55 + wig;
+        // NOT on the street venue. A 7 cm meandering near-black bead is right
+        // for a cracked rural road, but on Monte Carlo's carriageway the
+        // round-2 fx critique read it 1:1 as "thin wandering squiggle lines
+        // that loop back on themselves... a dropped cable on the track" (03,
+        // 11) — and a resurfaced-every-season street circuit has no sealant
+        // snakes anyway. At uStreet = 0 the factor is exactly 1.
         float seal = step(0.45, sh2)
                    * rdSpan(sl0, 2.0, 12.0 + sh1 * 18.0, wAlong)
-                   * rdBand(rdAcross - sealX, 0.035, wAcross) * onTarmac * rdDetail;
+                   * rdBand(rdAcross - sealX, 0.035, wAcross) * onTarmac * rdDetail
+                   * (1.0 - uStreet);
         alb = mix(alb, vec3(0.021, 0.020, 0.020), seal * 0.9);
         rough = mix(rough, 0.60, seal * 0.9);
 
@@ -720,7 +787,12 @@ function makeRoad(
         // Toned down with the base level: at 0.118 this silt band was now more
         // than twice the albedo of the road it edges and drew a bright warm
         // line down both sides of the carriageway.
-        alb = mix(alb, vec3(0.086, 0.076, 0.060), silt * 0.46);
+        // Street: the wash-in is stone dust off a concrete gutter, not soil —
+        // near-neutral, or under the tunnel's sodium flood it compounds into
+        // the same clay-brown edge the base chroma fix removed from the
+        // carriageway.
+        vec3 siltCol = mix(vec3(0.086, 0.076, 0.060), vec3(0.072, 0.070, 0.066), uStreet);
+        alb = mix(alb, siltCol, silt * 0.46);
         alb *= mix(1.0, 0.60, smoothstep(0.16, 0.0, toEdge) * onTarmac);
         rough = mix(rough, 0.95, max(silt, crumble) * 0.85);
         ao *= mix(1.0, 0.70, smoothstep(0.28, 0.0, toEdge) * onTarmac);
@@ -731,7 +803,13 @@ function makeRoad(
         //    (Two lookups were reclaimed here and in the crack term below to pay
         //    for the second aggregate warp octave; net noise cost is unchanged.)
         float shN = edgeN * 0.55 + edgeN2 * 0.45;
-        alb = mix(alb, mix(vec3(0.052, 0.048, 0.042), vec3(0.104, 0.092, 0.073), shN), rdShoulder);
+        // Street: the sealed strip beyond the tarmac is a concrete gutter, not
+        // hardcore dirt — the tan endpoint (0.104, 0.092, 0.073) under warm
+        // flood light was the second contributor to the tunnel's dirt-brown
+        // read. Neutral grey pair on street; shipped pair everywhere else.
+        vec3 shLo = mix(vec3(0.052, 0.048, 0.042), vec3(0.057, 0.056, 0.053), uStreet);
+        vec3 shHi = mix(vec3(0.104, 0.092, 0.073), vec3(0.110, 0.107, 0.100), uStreet);
+        alb = mix(alb, mix(shLo, shHi, shN), rdShoulder);
         rough = mix(rough, 0.94, rdShoulder);
         ao = mix(ao, ao * 0.80, rdShoulder);
 
@@ -1035,6 +1113,26 @@ function makeRoad(
         #if defined( USE_ENVMAP ) && defined( STANDARD )
           reflectedLight.indirectSpecular *= computeSpecularOcclusion(
             saturate(dot(geometryNormal, geometryViewDir)), ao, material.roughness);
+          // ── shadow-gate the polished-band sky reflection. The wheel-track /
+          //    racing-line polish drops roughness to ~0.30-0.36 and flattens the
+          //    aggregate normal, which turns the bands into long sky mirrors —
+          //    and the sky-IBL specular has no occlusion awareness of its own,
+          //    so on a road in cast shadow the bands still ran at full sunlit
+          //    sky energy and rendered as GLOWING diagonal streaks (the wave-4
+          //    light-lens finding, frames 07/12/13; proven by toggling
+          //    scene.environment). csmShadowFrag is this fragment's sun-shadow
+          //    term, recorded by the CSM lights patch before this chunk runs;
+          //    in shadow the band keeps 30 % of its environment term — whatever
+          //    shadows the road also occludes most of the sky dome the polish
+          //    would mirror — and in full sun the factor is exactly 1.0, so the
+          //    sunlit racing-line sheen on every incumbent circuit is
+          //    bit-identical. Weighted by the same masks that drive the polish
+          //    roughness delta, so unpolished tarmac is untouched everywhere.
+          #if defined( CSM_ENABLED )
+            float rdPolish = clamp(max(track * 0.88, rub * 0.7), 0.0, 1.0);
+            reflectedLight.indirectSpecular *=
+              mix(1.0, mix(0.30, 1.0, csmShadowFrag), rdPolish);
+          #endif
         #endif
         `,
       );
@@ -1077,7 +1175,7 @@ function makeKerb(kerbTex: ReturnType<typeof textures.surface>, c: Common): THRE
         /* glsl */ `#include <common>
         uniform sampler2D uAlbedo, uNormal, uOrm;
         uniform vec2 uDetail;
-        uniform float uWet, uTime, uDay;
+        uniform float uWet, uTime, uDay, uStreet;
         varying vec2 vRUv;
         varying vec2 vKerb;
         varying vec3 vKAlong;
@@ -1095,8 +1193,13 @@ function makeKerb(kerbTex: ReturnType<typeof textures.surface>, c: Common): THRE
         float wAlong = fwidth(kAlong) * 0.8 + 1e-5;
         float kDetail = 1.0 - smoothstep(uDetail.x, uDetail.y, vRDist);
 
-        // 1.4 m red/white stripes, phase-flipped between the two sides
-        float ph = kAlong / 1.4 + (kSide > 0.0 ? 0.0 : 0.5);
+        // 1.4 m red/white stripes, phase-flipped between the two sides.
+        // On a STREET circuit the pitch shortens to 1.0 m — the Monaco unit:
+        // its kerbs are short precast segments painted one colour each, so the
+        // stripe beat is visibly quicker than a permanent circuit's. Same
+        // red/white; at uStreet = 0 the mix returns 1.4 exactly.
+        float kPitch = mix(1.4, 1.0, uStreet);
+        float ph = kAlong / kPitch + (kSide > 0.0 ? 0.0 : 0.5);
         float f = abs(fract(ph) - 0.5);
         float st = smoothstep(0.25 - fwidth(ph) * 0.9, 0.25 + fwidth(ph) * 0.9, f);
         vec3 col = mix(vec3(0.52, 0.045, 0.038), vec3(0.74, 0.73, 0.70), st);

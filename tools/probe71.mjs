@@ -148,6 +148,14 @@ const SIGHT_SIGNATURES = {
   // to the authored bump, and `circuits.ts` deliberately makes no claim about
   // blindness until it has.
   'marchbank-autodrome': { element: 'T5 Scythe II', before: 200, after: 120, maxSight: null, minSight: 55 },
+  // Monte Carlo authors its relief as Monaco's up-over-down bones (+28 m to the
+  // Casino plateau, back to sea level by Portier) but, like Thornbury and
+  // Marchbank, makes NO blindness claim until the built road has been measured
+  // — the Club's history shows an authored profile is not a built one. The
+  // window sits on T4 Mirabeau because that is where the descent from the
+  // plateau pitches over toward the hairpin: if the venue's landform delivers
+  // any genuinely blind entry, it is this one, and the recording will say so.
+  'monte-carlo': { element: 'T4 Mirabeau', before: 200, after: 60, maxSight: null, minSight: 55 },
 };
 
 /**
@@ -187,6 +195,11 @@ const CUT_BUDGET = {
   // place. 55 gates the regression without pretending the spike is not there.
   'thornbury-night': 55,
   'marchbank-autodrome': 60,
+  // Provisional: the street circuit is laid over a purpose-built coastal shelf
+  // (the harbour landform grades the ground to the road, not the road to an
+  // alpine valley), so its cut/fill should be the lowest of the five. Tighten
+  // to measured + margin once the venue terrain has shipped and been measured.
+  'monte-carlo': 45,
 };
 
 const num = (v, d = 1) => (typeof v === 'number' && isFinite(v) ? v.toFixed(d) : String(v));

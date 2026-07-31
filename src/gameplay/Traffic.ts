@@ -1416,6 +1416,10 @@ export class Traffic implements ITraffic {
   private wheelPos: THREE.Vector3[] = [];
   private mGlowF: THREE.InstancedMesh | null = null;
   private mGlowR: THREE.InstancedMesh | null = null;
+  /** The body batch carrying the shared paint, for the night albedo dim. */
+  private paintBatchRef: RivalBatch | null = null;
+  /** Last night-dim factor written to the paint colours (avoid re-uploads). */
+  private paintDimLast = -1;
   /**
    * Per-rival soft contact shadow: ONE shared vertex-alpha geometry (dark pools
    * at the four contact patches inside a superellipse falloff — no straight
@@ -1576,6 +1580,21 @@ export class Traffic implements ITraffic {
         if (paintMat) {
           const col = (paintMat as unknown as { color?: THREE.Color }).color;
           if (col) col.setHex(0xffffff);
+          // ── beam response. MEASURED (pass03 frame 04, and re-shot in
+          // isolation): the player's headlight SpotLights (intensity 110,
+          // decay 1.22) put ~1.2 sun-units on a rival 40 m ahead, and on the
+          // builder's metal-0.74 / rough-0.31 base layer the retro-reflected
+          // specular returns the instance colour at emissive-looking levels —
+          // the "self-glowing cyan ghost". Hiding the SpotLights in-page kills
+          // it; a rough dielectric base kills it too. The lights are not ours
+          // to tune, the rival paint is: trade the tight tinted metallic lobe
+          // for a rougher, mostly-dielectric base so a rival in the beams
+          // reads as painted metal catching light, not as a lamp. The (white,
+          // untinted) clearcoat lobe of the MeshPhysicalMaterial is kept, so
+          // the daytime gloss survives.
+          const pm = paintMat as unknown as { metalness?: number; roughness?: number };
+          if (pm.metalness !== undefined) pm.metalness = Math.min(pm.metalness, 0.4);
+          if (pm.roughness !== undefined) pm.roughness = Math.max(pm.roughness, 0.55);
         }
         for (const m of this.shared.values()) adopted.add(m);
       }
@@ -1653,10 +1672,13 @@ export class Traffic implements ITraffic {
       if (!this.mats.includes(g.mat)) this.mats.push(g.mat);
     }
 
-    // ── per-driver paint, on the one shared material.
+    // ── per-driver paint, on the one shared material. The batch is kept so
+    // `syncInstances` can dim the paint albedo after dark (see `paintBatchRef`
+    // use there for why).
     if (paintMat) {
       for (const b of this.bodyBatches) {
         if (b.mat !== paintMat) continue;
+        this.paintBatchRef = b;
         for (let i = 0; i < n; i++) {
           const id = b.inst[i];
           if (id < 0) continue;
@@ -2948,6 +2970,27 @@ export class Traffic implements ITraffic {
     // field dark-lensed at golden hour — and are hard OFF at noon (daylight 1).
     const nightLamp = smoothstep(0.55, 0.18, 1 - this.night);
     let colorsDirty = false;
+    // ── night paint dim. The second half of the frame-04 "cyan ghost" fix (the
+    // first is the metal/rough retune at adoption): even a rough dielectric
+    // returns the player's beam irradiance (~2 sun-units at 40 m, decay 1.22)
+    // times albedo, so a bright driver colour STILL reads emissive after dark.
+    // Scaling the instance colour toward black with nightLamp keeps the beam
+    // return under the exposure's emissive threshold while daytime paint is
+    // untouched (dim = 1 at nightLamp 0). Re-written only when the factor
+    // actually moves — dawn/dusk — so steady night costs nothing extra.
+    if (this.paintBatchRef) {
+      const dim = 1 - 0.7 * nightLamp;
+      if (Math.abs(dim - this.paintDimLast) > 0.004) {
+        this.paintDimLast = dim;
+        const pb = this.paintBatchRef;
+        for (let i = 0; i < this.count; i++) {
+          const id = pb.inst[i];
+          if (id < 0) continue;
+          _col.setHex(DRIVERS[i % DRIVERS.length].color).multiplyScalar(dim);
+          pb.mesh.setColorAt(id, _col);
+        }
+      }
+    }
     // Distance cull (see DRAW_DIST). Frustum culling is per instance inside each
     // batch and needs nothing here; this is the "not worth a pixel" test, and it
     // is measured against the camera the frame will actually be drawn from.
@@ -3131,10 +3174,32 @@ export class Traffic implements ITraffic {
           tb.mesh.setColorAt(id, _col);
         }
       }
+      // ── view-angle gate for the additive glows. Every corona quad is
+      // DoubleSide with `depthWrite: false`, and the car's glass writes no depth
+      // either, so from behind a rival the whole front glow assembly — the two
+      // lamp quads AND the 3.4×7 m ground pool ahead of the bumper — was visible
+      // THROUGH the cabin, additively, tinted by the rear glass: pass03 frame
+      // 04's "self-glowing cyan ghost". A headlamp corona is forward-directed
+      // light, so it fades out as the camera swings behind the car (and the tail
+      // glow symmetrically as the camera swings ahead), which also kills the
+      // ground pool where the body cannot occlude it. Horizontal-plane test on
+      // the road tangent — yawSlip is a couple of degrees and does not matter.
+      let toCamF = 1;
+      if (cam && vis) {
+        const dxh = cx - _v1.x;
+        const dzh = cz - _v1.z;
+        const dh2 = dxh * dxh + dzh * dzh;
+        if (dh2 > 1e-6) {
+          toCamF = (dxh * _fwd.x + dzh * _fwd.z) / Math.sqrt(dh2);
+        }
+      }
       // A culled car must not leave a corona hanging in the air at 1.5 km, so the
       // additive glows go dark with it rather than being left at their last value.
       if (this.mGlowF) {
-        const g = vis ? nightLamp * 0.9 : 0;
+        // 0.55, not the old 0.9: at 0.9 the rival's own pool outshone the
+        // player's SpotLight pool in frame 04 — the AI field should read a stop
+        // dimmer than the hero car, not brighter.
+        const g = vis ? nightLamp * 0.55 * smoothstep(-0.15, 0.3, toCamF) : 0;
         _col.setRGB(g, g, g);
         this.mGlowF.setColorAt(i, _col);
       }
@@ -3144,7 +3209,9 @@ export class Traffic implements ITraffic {
         // pass09 — a 1 m additive quad over the fascia. The daytime brake read
         // is the tail lamp's own emissive (brake·2.6 on the instance colour);
         // the corona is only for the glow a lens really has after dark.
-        const g = vis ? nightLamp * (0.38 + brake * 0.95) : 0;
+        const g = vis
+          ? nightLamp * (0.38 + brake * 0.95) * smoothstep(0.15, -0.3, toCamF)
+          : 0;
         _col.setRGB(g, g, g);
         this.mGlowR.setColorAt(i, _col);
       }
@@ -3208,6 +3275,8 @@ export class Traffic implements ITraffic {
     this.wheelPos.length = 0;
     this.mGlowF = null;
     this.mGlowR = null;
+    this.paintBatchRef = null;
+    this.paintDimLast = -1;
     this.mShadow = null;
     this.shadowMat = null;
     this.object.clear();

@@ -2208,7 +2208,20 @@ export class VehiclePhysics implements IVehiclePhysics {
     // reaches the road. `throttle` is still passed to the crank — that is the
     // whole point — but it is passed as ZERO to the brake logic so the
     // brake-hold keeps its full authority against the pedal being buried.
-    const engineTorque = this.updateDrivetrain(dt, throttle, holding ? 1 : input.clutch, speedAbs);
+    //
+    // THE HANDBRAKE DECLUTCHES, and this is what finally makes "handbrake +
+    // throttle" a drift entry rather than a torque fight. Measured on the
+    // drift-shot harness (driftDeg 0, slipMax 0.16–0.22 on every pass): at
+    // 73–95 km/h the crank pushes a comparable torque through the rear axle to
+    // the 3400 N·m the lever applies against it, the rears settle into balance
+    // still rolling, kappa never leaves the friction-circle's linear range and
+    // the car simply corners. A real handbrake entry is clutch-in by
+    // technique; every arcade racer models it implicitly. Raw `handbrake`
+    // rather than the latched hbIntent, so the clutch snaps back the instant
+    // the lever drops and the held throttle lands as power-over to sustain
+    // the slide the lock just started.
+    const engineTorque = this.updateDrivetrain(
+      dt, throttle, holding ? 1 : Math.max(input.clutch, handbrake), speedAbs);
     this.updateBrakes(dt, holding ? 1 : brake, handbrake, speedAbs, holding ? 0 : throttle);
     if (this.A.tc) this.applyTractionControl(dt, throttle, driftAngle);
     else {
@@ -2408,6 +2421,43 @@ export class VehiclePhysics implements IVehiclePhysics {
    *         burying the car in the terrain. The ±2 m sanity bands below only
    *         catch the gross version of that; this catches all of it.
    */
+  /**
+   * Built arc-length spans where the road runs UNDER natural ground — the
+   * tunnel bore on a street venue. Published by RoadNetwork.coveredRanges()
+   * (duck-typed; [] on every other circuit), read once on first use.
+   *
+   * Needed here because invariant 2 below ("the road may only ever RAISE the
+   * ground above the heightfield") is exactly wrong inside a tunnel: the
+   * heightfield is the HILL OVER THE BORE, 20+ m above the tarmac, so the
+   * wrong-branch rejection faded the ribbon to zero and every car in the
+   * tunnel was grounded on the hilltop — measured as a spawn 8.9 m off its
+   * requested pose and a car buried in the hillside at the portal. Inside a
+   * covered span the ribbon IS the ground and the terrain is a roof.
+   */
+  private coveredS: { s0: number; s1: number }[] | null = null;
+
+  private inCoveredSpan(s: number): boolean {
+    let c = this.coveredS;
+    if (c === null) {
+      const road = this.ctx.road as unknown as
+        { coveredRanges?: () => { s0: number; s1: number }[]; length?: number };
+      c = this.coveredS =
+        road && typeof road.coveredRanges === 'function' ? road.coveredRanges() : [];
+    }
+    if (c.length === 0) return false;
+    const L = this.ctx.road.length;
+    const sw = L > 1 ? ((s % L) + L) % L : s;
+    // ±18 m margin: the portal head wall rises just OUTSIDE the flagged span
+    // (the flag is the element's own range; the terrain program shapes the
+    // hill on its own terms), and without the margin a car arriving at the
+    // portal grounds on the rising rock face for a few metres and stops dead
+    // — measured live as "a mountain instead of a tunnel".
+    for (let i = 0; i < c.length; i++) {
+      if (sw >= c[i].s0 - 18 && sw <= c[i].s1 + 18) return true;
+    }
+    return false;
+  }
+
   private roadSurfaceAt(x: number, z: number, terrainH: number): number {
     this.rdWN = 0;
     this.rdWSurf = 0;
@@ -2471,6 +2521,11 @@ export class VehiclePhysics implements IVehiclePhysics {
     // and are felt in full, which is what makes dropping a wheel off cost you.
     let tilt = (2 * crown * u * ROAD_CROWN_TILT) / Math.max(0.5, hw);
 
+    // Inside a covered span (the tunnel bore) the terrain is the ROOF, not the
+    // ground, and every terrain-relative test below is answering the wrong
+    // question. The ribbon is authoritative there.
+    const covered = this.inCoveredSpan(this.roadS + along);
+
     // ── the roadside cross-section, outboard of the painted edge ─────────
     const off = alat - hw;
     if (off > 0) {
@@ -2486,26 +2541,32 @@ export class VehiclePhysics implements IVehiclePhysics {
       }
       // Structure guard (see ROAD_STRUCT_LIFT0): a ditch cut into the ground is
       // never metres above it. Where it would be, there is no verge to stand on.
-      w *= 1 - smoothstep(ROAD_STRUCT_LIFT0, ROAD_STRUCT_LIFT1, y - terrainH);
-      if (w <= 0.001) return 0;
+      if (!covered) {
+        w *= 1 - smoothstep(ROAD_STRUCT_LIFT0, ROAD_STRUCT_LIFT1, y - terrainH);
+        if (w <= 0.001) return 0;
+      }
     }
 
     // Wrong-branch rejection (see ROAD_BELOW_FADE0 above). Faded, not switched,
     // so a car straddling the ambiguous zone never gets a step in the ground.
-    w *= smoothstep(ROAD_BELOW_FADE0, ROAD_BELOW_FADE1, y - terrainH);
+    // Not under cover: tarmac 25 m below the hilltop is the tunnel working as
+    // built, not a wrong branch.
+    if (!covered) w *= smoothstep(ROAD_BELOW_FADE0, ROAD_BELOW_FADE1, y - terrainH);
     w *= 1 - smoothstep(ROAD_ABOVE_FADE0, ROAD_ABOVE_FADE1, y - this.surfaceRefY);
     if (w <= 0.001) return 0;
 
     n.addScaledVector(r, tilt).normalize();
 
     // Invariant 2. `lift` is how far the built ribbon stands above the ground the
-    // player can see; it may raise the contact plane, never lower it.
+    // player can see; it may raise the contact plane, never lower it — EXCEPT
+    // under cover, where the ribbon is the only ground there is.
     const lift = y - terrainH;
-    this.rdY = terrainH + w * (lift > 0 ? lift : 0);
+    this.rdY = covered ? y : terrainH + w * (lift > 0 ? lift : 0);
     // Below ROAD_LIFT_GATE of lift the tyre is on terrain, not on the ribbon, so
     // the ribbon's normal and its grip both fade out. Real tarmac clears this by
-    // an order of magnitude (the graded corridor alone drops 60 mm).
-    const gate = smoothstep(0, ROAD_LIFT_GATE, lift);
+    // an order of magnitude (the graded corridor alone drops 60 mm). Under
+    // cover the ribbon is the ground outright.
+    const gate = covered ? 1 : smoothstep(0, ROAD_LIFT_GATE, lift);
     this.rdWN = w * gate;
     // Surface PROPERTIES keep exactly the old feather, so grip, surface type and
     // the off-track transition all still happen at the painted edge — only the

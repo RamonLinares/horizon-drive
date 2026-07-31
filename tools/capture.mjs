@@ -292,7 +292,12 @@ const SHOTS = [
       // The money shot stays at golden hour on a daylight venue - that is the
       // lens it exists for - but a floodlit circuit photographed in sunlight is
       // simply a lie about the product, so there it takes its own declared hour.
-      if (!(circuitFloodlit() && venue())) { env.setTimeOfDay(17.6); env.setWeather(0.35, 0); }
+      // A STREET venue also keeps its authored conditions: it declares 17.6 h
+      // itself, and the 0.35-cloud override below was measured to collapse its
+      // clear-sky golden key into a milky neutral (the warm-key dial gates on
+      // clear sky).
+      const streetV = !!(window.__circuitVenue && window.__circuitVenue.street);
+      if (!((circuitFloodlit() || streetV) && venue())) { env.setTimeOfDay(17.6); env.setWeather(0.35, 0); }
       await spawnAt(0.15);
       cam(0);
       await autopilot({ seconds: 26, kmh: 185, offset: -1.5 });`,
@@ -315,9 +320,19 @@ const SHOTS = [
     setup: `
       hud(true);
       env.setTimeOfDay(12.4); env.setWeather(0.15, 0);
-      await spawnAt(0.52);
-      cam(0);
-      await autopilot({ seconds: 16, kmh: 200 });`,
+      // Street venue: 0.52 lands in the Portier complex, which a 9 fps
+      // harness autopilot cannot take at 200 km/h — it stalls against the
+      // armco and fails the motion gate. The quai straight shows the same
+      // noon light with a straight-line drive.
+      if (window.__circuitVenue && window.__circuitVenue.street) {
+        await spawnAt(0.72);
+        cam(0);
+        await autopilot({ seconds: 12, kmh: 140 });
+      } else {
+        await spawnAt(0.52);
+        cam(0);
+        await autopilot({ seconds: 16, kmh: 200 });
+      }`,
   },
   {
     name: '04-night-headlights',
@@ -380,15 +395,71 @@ const SHOTS = [
     setup: `
       hud(false);
       env.setTimeOfDay(6.4); env.setWeather(0.5, 0);
-      await spawnAt(0.24);
-      cam(0);
-      await autopilot({ seconds: 22, kmh: 150 });
-      await halt();
-      // pitch slightly UP: at -0.16 the frame was all ground and contained no sky,
-      // which defeats the entire point of a vista shot.
-      cam(5); orbit({ distance: 30, height: 11, azimuth: 2.3, pitch: 0.07 });`,
+      if (window.__circuitVenue && window.__circuitVenue.street) {
+        // A street venue's buildings stand where the alpine vista camera did:
+        // the incumbent station framed 90 % mansard roof. Shoot from the climb
+        // instead, high and half-outward, so town, harbour and sea layer up.
+        await spawnAt(0.28);
+        cam(0);
+        await autopilot({ seconds: 6, kmh: 110 });
+        await halt();
+        cam(5); orbit({ distance: 34, height: 17, azimuth: 0.7, pitch: 0.10 });
+      } else {
+        await spawnAt(0.24);
+        cam(0);
+        await autopilot({ seconds: 22, kmh: 150 });
+        await halt();
+        // pitch slightly UP: at -0.16 the frame was all ground and contained no
+        // sky, which defeats the entire point of a vista shot.
+        cam(5); orbit({ distance: 30, height: 11, azimuth: 2.3, pitch: 0.07 });
+      }`,
     expect: 'static',
     settle: 40,
+  },
+  {
+    name: '11-tunnel-run',
+    caption: 'Inside the tunnel bore at speed — luminaire wash, exposure adaptation, the exit mouth.',
+    street: true,
+    expect: 'moving',
+    setup: `
+      hud(true);
+      venue();
+      // Approach from OUTSIDE the portal and drive in — this exact station is
+      // the drive-through regression test for the covered-span physics margin.
+      await spawnAt(0.535);
+      cam(0);
+      await autopilot({ seconds: 9, kmh: 100 });`,
+  },
+  {
+    name: '12-harbour-vista',
+    caption: 'The harbour front — quay, yachts, basin and town rising behind.',
+    street: true,
+    expect: 'static',
+    settle: 40,
+    setup: `
+      hud(false);
+      venue();
+      await spawnAt(0.74);
+      cam(0);
+      await autopilot({ seconds: 6, kmh: 100 });
+      await halt();
+      cam(5); orbit({ distance: 14, height: 7, azimuth: 2.9, pitch: 0.02 });`,
+  },
+  {
+    name: '13-casino-square',
+    caption: 'The casino landmark from the plateau approach.',
+    street: true,
+    expect: 'static',
+    settle: 40,
+    setup: `
+      hud(false);
+      venue();
+      // The casino stands at lap fraction 0.336 (Props.casinoS, measured).
+      await spawnAt(0.325);
+      cam(0);
+      await autopilot({ seconds: 4, kmh: 80 });
+      await halt();
+      cam(5); orbit({ distance: 14, height: 6.5, azimuth: 3.5, pitch: 0.10 });`,
   },
   {
     name: '08-car-detail-3q',
@@ -433,6 +504,14 @@ const SHOTS = [
 
 /** Injected into the page: a tiny scripting API over the game context. */
 const HARNESS = `
+// The authored circuit conditions, for circuitFloodlit(). Fire-and-forget: it
+// resolves during boot, long before the first shot's setup evaluates.
+import('/src/world/circuits.ts')
+  .then((m) => {
+    window.__circuitConditions = m.getCircuitConditions();
+    window.__circuitVenue = m.getCircuitVenue();
+  })
+  .catch(() => {});
 window.__harness = (() => {
   const ctx = window.__game;
   if (!ctx) throw new Error('window.__game missing');
@@ -818,7 +897,21 @@ window.__harness = (() => {
       if (t.wheels[i].slipMagnitude > slipMax) slipMax = t.wheels[i].slipMagnitude;
     }
     ov.steer = st.v;
-    ov.handbrake = 0; ov.brake = 0;
+    ov.brake = 0;
+    // LEVER TAPS hold the slip the smoke and the gate both key on. With the
+    // handbrake declutching, a PARTIAL lever is a torque fight (half clutch
+    // against half handbrake) and re-grips the rears — measured on
+    // tools/driftprobe.mjs — so the hold is bang-bang: full lever for ~0.12 s
+    // whenever the slide is live but rear slip has decayed, released otherwise
+    // so the clutch-kick keeps feeding the angle.
+    let rearSlip = 0;
+    for (let i = 2; i < t.wheels.length; i++) {
+      if (t.wheels[i].slipMagnitude > rearSlip) rearSlip = t.wheels[i].slipMagnitude;
+    }
+    if (st.tap === undefined) st.tap = 0;
+    if (st.tap > 0) st.tap -= 1 / 60;
+    else if (slide > 0.14 && rearSlip < 0.5) st.tap = 0.12;
+    ov.handbrake = st.tap > 0 ? 1 : 0;
     // Throttle holds the angle: more to extend the slide, less to catch it.
     ov.throttle = slide < target ? 1 : slide > target * 1.5 ? 0.15 : 0.6;
     return { slide, slipMax, lateral: Math.abs(proj.lateral), hw, kmh: t.speedAbs * 3.6 };
@@ -852,8 +945,18 @@ window.__harness = (() => {
         await waitFrames(1);
       }
     }
+    // Pull until the SPEED comes down, not for a fixed time. The handbrake now
+    // declutches (VehiclePhysics), so the pull is a clean locked-rear scrub —
+    // and a locked-rear car is stable at speed: rotation only develops below
+    // ~65 km/h, and the release below that speed lands as a clutch-kick that
+    // breaks the tail loose. Measured on tools/driftprobe.mjs: a fixed-time
+    // pull released at 75+ km/h yields ~0.5 deg; released at 64 km/h it yields
+    // a 15-30 deg slide. hbTime survives as the CAP so a downhill entry that
+    // never slows still releases.
+    const relKmh = [68, 64, 60][level] || 60;
     const t0 = ctx.time;
-    while (ctx.time - t0 < hbTime) {
+    while (ctx.time - t0 < hbTime + 1.2) {
+      if (ctx.physics.telemetry.speedAbs * 3.6 <= relKmh) break;
       ov.steer = dir * hbSteer; ov.throttle = hbThr; ov.brake = 0; ov.handbrake = 1;
       await waitFrames(1);
     }
@@ -1019,6 +1122,13 @@ window.__harness = (() => {
    * circuit to compare against.
    */
   const circuitFloodlit = () => {
+    // The AUTHORED declaration decides, when the module is reachable. The
+    // props-emitter fallback below predates venues whose lamps are not stadium
+    // floodlights: monte-carlo publishes its TUNNEL luminaires through the
+    // same seam (conditions.floodAlwaysOn) while declaring floodlit: false —
+    // it is a daylight venue, and treating any published emitter as "night
+    // venue" photographed its night shot at golden hour.
+    if (window.__circuitConditions) return !!window.__circuitConditions.floodlit;
     const e = ctx.env;
     return !!(e && e.state && e.state.floodlit) ||
       !!(ctx.props && ctx.props.floodlights && ctx.props.floodlights.length);
@@ -1323,9 +1433,15 @@ async function run() {
     });
     report.programs = await page.evaluate(() => window.__game.renderer.info.programs.length);
 
-    const shots = WANT.includes('all')
+    const preselect = WANT.includes('all')
       ? SHOTS
       : SHOTS.filter((s) => WANT.some((w) => s.name.includes(w)));
+    // Street-venue signature stations (tunnel, harbour, casino) exist only
+    // where the venue builds those things; on every other circuit they are
+    // dropped from 'all' silently rather than failing their gates.
+    const isStreet = await page.evaluate(
+      () => !!(window.__circuitVenue && window.__circuitVenue.street));
+    const shots = preselect.filter((s) => !s.street || isStreet);
 
     for (const shot of shots) {
       // Retry loop. A shot is attempted, its frame is written, the frame is

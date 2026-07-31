@@ -2352,9 +2352,23 @@ export class CameraRig implements ICameraRig {
     if (!terrain) return;
     const g0 = terrain.sampleHeight(p.x, p.z);
     if (!Number.isFinite(g0)) return;
+    const carGround = p.y - CAR_DECK;
+    // UNDER A ROOF — the tunnel bore. The heightfield over a covered road span
+    // is the HILL ABOVE THE BORE, so every tap here is a ceiling, and the
+    // floor clamp built from ceilings shoved the whole boom on top of the
+    // tunnel roof (measured: the "tunnel interior" capture was a full-frame
+    // close-up of the bore's exterior). When the ground sample under the car
+    // itself stands well above the car, the terrain is overhead by
+    // construction: hold the boom to the road deck and ignore the taps.
+    if (g0 > carGround + 3.0) {
+      this.armMeanDrop = 0;
+      this.armFloorY = carGround + clear;
+      this.armRefWeight = 0;
+      return;
+    }
     // Is the car on the heightfield at all? See CHASE_REF_OFF_LO.
     this.armRefWeight =
-      1 - smoothstep(CHASE_REF_OFF_LO, CHASE_REF_OFF_HI, Math.abs(g0 - (p.y - CAR_DECK)));
+      1 - smoothstep(CHASE_REF_OFF_LO, CHASE_REF_OFF_HI, Math.abs(g0 - carGround));
     const ax = camX - p.x;
     const az = camZ - p.z;
     let mean = 0;
@@ -2363,6 +2377,8 @@ export class CameraRig implements ICameraRig {
       const u = ARM_TAP_U[i];
       let h = terrain.sampleHeight(p.x + ax * u, p.z + az * u);
       if (!Number.isFinite(h)) h = g0;
+      // A tap on the roof (or a portal head wall) is a ceiling, not a floor.
+      if (h > carGround + 3.0 && h > g0 + 2.0) h = g0;
       const f = h + clear * ARM_TAP_CLEAR[i];
       if (f > floor) floor = f;
       // Clamped per tap for the same reason the weight fades above: a tap that

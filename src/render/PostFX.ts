@@ -432,6 +432,25 @@ const TONE_HL_START = 0.3;
  * Exactly 0 in daylight by construction (scaled by the night fraction).
  */
 const NIGHT_TOE_LIFT = 0.02;
+/**
+ * Display-referred black-point restore at golden hour on the street venue,
+ * scaled by `Environment.goldenPunch` (0 everywhere but a low clear sun on a
+ * `street: true` venue — read duck-typed, same subsystem owner).
+ *
+ * The Monte Carlo hero was measured "milky and colorless — blacks are lifted
+ * grey": marine haze in-scatter is an ADDITIVE veil, a floor under every pixel
+ * past the near ramp, and no exposure change can remove a floor (it re-scales
+ * it). The scene-side fix (Environment's haze re-split) removes most of the
+ * veil; this removes the remainder exactly where the venue's identity depends
+ * on deep raking shadows. Applied as out = (out − d) / (1 − d) in display
+ * space: black-point down by d, white fixed, everything between gains ~1/(1−d)
+ * of slope — contrast, not darkness. 0.03 puts the deepest veil at 0 and costs
+ * a mid-grey under 4 codes. Exactly 0 whenever goldenPunch is 0 (all four
+ * incumbents, noon, night, overcast, rain), where the shader line is an IEEE
+ * identity — and NIGHT_TOE_LIFT cannot fight it, because goldenPunch carries a
+ * daylight factor and nightLift carries (1 − daylight).
+ */
+const GOLDEN_BLACK_DIG = 0.03;
 
 /**
  * Speed window that drives every motion-dependent uniform, in m/s.
@@ -1602,6 +1621,7 @@ uniform vec4 tone;   // (minEv, 1/(maxEv-minEv), toePower, shoulderPower)
 uniform vec3 pivot;  // (pivotT, pivotY, saturation)
 uniform vec2 hl;     // (highlight desaturation, start fraction pivot->white)
 uniform float nightLift;  // display-referred black pedestal, 0 in daylight
+uniform float blackDig;   // display-referred black restore, 0 off golden hour
 uniform vec2 toneKnee;    // (knee position in latitude units, remaining headroom)
 
 void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
@@ -1703,6 +1723,13 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
   // so a clear noon frame is bit-identical with or without this line.
   c = max(c, vec3(0.0));
   c = nightLift + c * (1.0 - nightLift);
+  // Golden-hour black restore — the pedestal's mirror image, for the street
+  // venue's hazed hero (see GOLDEN_BLACK_DIG). Black-point down by blackDig,
+  // white held exactly at white, slope up by 1/(1 − blackDig) in between. At
+  // blackDig = 0 this is (c − 0) / 1, bit-identical, and c is already ≥ 0
+  // from the max above so the outer max only clips what the subtraction sent
+  // negative.
+  c = max(c - vec3(blackDig), vec3(0.0)) * (1.0 / (1.0 - blackDig));
   c = pow(c, vec3(2.2));                            // display -> linear
   outputColor = vec4(clamp(HD_2020_TO_SRGB * c, 0.0, 1.0), inputColor.a);
 }
@@ -1744,6 +1771,7 @@ function toneCurveParams(): {
 class FilmicToneMappingEffect extends Effect {
   private readonly uExposure: THREE.Uniform<number>;
   private readonly uNightLift: THREE.Uniform<number>;
+  private readonly uBlackDig: THREE.Uniform<number>;
 
   constructor() {
     const p = toneCurveParams();
@@ -1755,11 +1783,13 @@ class FilmicToneMappingEffect extends Effect {
         ['pivot', new THREE.Uniform(new THREE.Vector3(p.pivotT, TONE_PIVOT_OUT, TONE_SATURATION))],
         ['hl', new THREE.Uniform(new THREE.Vector2(TONE_HL_DESAT, TONE_HL_START))],
         ['nightLift', new THREE.Uniform(0)],
+        ['blackDig', new THREE.Uniform(0)],
         ['toneKnee', new THREE.Uniform(new THREE.Vector2(TONE_KNEE, 1 - TONE_KNEE))],
       ]),
     });
     this.uExposure = this.uniforms.get('expo') as THREE.Uniform<number>;
     this.uNightLift = this.uniforms.get('nightLift') as THREE.Uniform<number>;
+    this.uBlackDig = this.uniforms.get('blackDig') as THREE.Uniform<number>;
   }
 
   setExposure(e: number): void {
@@ -1769,6 +1799,11 @@ class FilmicToneMappingEffect extends Effect {
   /** Display-referred black pedestal — see NIGHT_TOE_LIFT. */
   setNightLift(v: number): void {
     this.uNightLift.value = v;
+  }
+
+  /** Display-referred black restore — see GOLDEN_BLACK_DIG. */
+  setBlackDig(v: number): void {
+    this.uBlackDig.value = v;
   }
 }
 
@@ -2613,6 +2648,15 @@ export class PostFX implements IPostFX {
         this.toneMapping.setExposure(exposure);
         // Night floor — display-referred pedestal, exactly 0 in daylight.
         this.toneMapping.setNightLift(NIGHT_TOE_LIFT * night);
+        // Golden-hour black restore — driven by Environment's venue-gated
+        // punch dial (0 off the street venue and outside the low clear sun,
+        // so the tone curve is untouched everywhere the incumbents were
+        // calibrated). Duck-typed: goldenPunch is not on the frozen
+        // IEnvironment contract.
+        const punch = ctx.env
+          ? ((ctx.env as unknown as { goldenPunch?: number }).goldenPunch ?? 0)
+          : 0;
+        this.toneMapping.setBlackDig(GOLDEN_BLACK_DIG * clamp(punch, 0, 1));
       }
 
       // ── Chromatic aberration ────────────────────────────────────────────────

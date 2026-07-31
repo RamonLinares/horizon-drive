@@ -134,7 +134,15 @@
 import * as THREE from 'three';
 import type { GameContext, ITerrain, SurfaceSample } from '../core/types';
 import { SurfaceType, clamp, damp, smoothstep } from '../core/types';
-import { TerrainMaterial } from './terrainMaterial';
+import { TerrainMaterial, HarbourWaterMaterial } from './terrainMaterial';
+// circuits.ts is import-free by design, so this import is acyclic (Props reads
+// the same accessors). Terrain reads the venue ONCE, at construction, and the
+// street/harbour program below is armed only when `venue.street === true` — a
+// field no incumbent circuit declares, which is the probe97 invariance gate.
+import {
+  getCircuitVenue, getCircuitElements, layoutClosure, integrateLayout,
+  DESIGN_DS, SCALE,
+} from './circuits';
 
 /**
  * A tile mesh carrying its own bounding volume.
@@ -344,6 +352,13 @@ function valleyLine(a: number): number {
  * look at and impossible to drive.
  */
 function rawHeight(x: number, z: number): number {
+  // ── STREET VENUE. `HARBOUR` is armed in the Terrain constructor, before any
+  // build pass, and ONLY when the venue declares `street: true` — absent on
+  // every incumbent circuit, so this branch is provably inert there and the
+  // alpine program below runs expression-for-expression as shipped (probe97
+  // hashes the result rather than trusting this comment).
+  if (HARBOUR !== null) return harbourHeight(x, z);
+
   // Domain warp. Two low-frequency fields displace the sample point before the
   // hill/ridge noise is evaluated; this is the cheapest single trick for turning
   // obviously-synthetic ridges into meandering, geologically plausible ones.
@@ -503,6 +518,529 @@ function outcrop(x: number, z: number, slope: number): number {
   if (sel <= 0) return 0;
   const blk = smoothstep(0.38, 0.66, ridge2(x * 0.028, z * 0.028, 2, 1453));
   return blk * sel * g * 4.2;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  HARBOUR VENUE (street) — the Monte Carlo landform program
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Armed ONLY when `getCircuitVenue().street === true` (a field no incumbent
+// circuit declares), at construction, before any build pass runs. When
+// `HARBOUR` is null — every shipped circuit — `rawHeight` and every build pass
+// below execute the alpine program expression-for-expression, which is what
+// lets tools/probe97.mjs demand bit-identical heightfields on the Ashcombe
+// pair.
+//
+// The geometry is DERIVED from the selected circuit's road plan at boot
+// (contract seam 7 — never hard-coded): the plan is re-integrated with the
+// same closure solve RoadNetwork uses and recentred on its bbox midpoint,
+// exactly mirroring `designCircuit`. Measured facts of the recentred plan this
+// program is shaped around (derived live, quoted here for the reader):
+//
+//   · pit straight on the +X edge running north; the climb crests at the
+//     Casino plateau on the +Z side (~+28 m authored);
+//   · the tunnel hugs the −X edge — the open sea lies just beyond it, so the
+//     bore runs through a coastal headland whose seaward face is a cliff;
+//   · the harbour front (Quai des Etats-Unis → Piscine → Rascasse) crosses
+//     the southern interior, and the basin is the pocket it encloses against
+//     the pit straight;
+//   · the south coast runs just beyond the Rascasse quay, so the harbour
+//     front reads as a real seafront with the open sea behind its mole.
+//
+// The program rasterises one coarse control grid (256², 32 m cells, covering
+// the whole ±4096 m quadtree root) holding macro height, relief, flatness,
+// water and quay channels; `harbourHeight` then adds analytic Mediterranean
+// hill noise on top, so the same function feeds both the playfield and
+// `buildFarField` and the coastline continues to the horizon.
+
+interface HarbourProgram {
+  invCell: number;
+  /** Interleaved per cell: [macroH, relief, flat, water, quay]. */
+  g: Float32Array;
+  /** World Y of the water surface (published as `Terrain.seaLevelY`). */
+  seaLevel: number;
+  /** Coastal-shelf height — the quay deck target, seaLevel + 4. */
+  shelf: number;
+  /** East limit of the west sea sheet — everything at x below this can be sea. */
+  westEdge: number;
+  /** North limit of the south sea + basin sheet. */
+  southEdge: number;
+}
+
+let HARBOUR: HarbourProgram | null = null;
+
+const HB_RES = 256;
+const HB_ORG = -ROOT * 0.5;
+const HB_CELL = ROOT / (HB_RES - 1);
+const HB_STRIDE = 5;
+
+/** Bilinear read of one harbour-program channel. 0 when the program is off. */
+function hbChan(x: number, z: number, ch: number): number {
+  const P = HARBOUR;
+  if (!P) return 0;
+  const m = HB_RES - 1;
+  let gx = (x - HB_ORG) * P.invCell;
+  let gz = (z - HB_ORG) * P.invCell;
+  if (gx < 0) gx = 0; else if (gx > m) gx = m;
+  if (gz < 0) gz = 0; else if (gz > m) gz = m;
+  const i0 = gx | 0, j0 = gz | 0;
+  const i1 = i0 < m ? i0 + 1 : m, j1 = j0 < m ? j0 + 1 : m;
+  const fx = gx - i0, fz = gz - j0;
+  const G = P.g;
+  const r0 = (j0 * HB_RES + i0) * HB_STRIDE + ch, r1 = (j0 * HB_RES + i1) * HB_STRIDE + ch;
+  const r2 = (j1 * HB_RES + i0) * HB_STRIDE + ch, r3 = (j1 * HB_RES + i1) * HB_STRIDE + ch;
+  const t0 = G[r0] + (G[r1] - G[r0]) * fx, t1 = G[r2] + (G[r3] - G[r2]) * fx;
+  return t0 + (t1 - t0) * fz;
+}
+
+/** Scratch for the 4-channel bilinear read below (boot-time only). */
+const HB_S = new Float32Array(4);
+
+/** One weight computation, channels 0..3 into HB_S. */
+function hbSample4(x: number, z: number): void {
+  const P = HARBOUR!;
+  const m = HB_RES - 1;
+  let gx = (x - HB_ORG) * P.invCell;
+  let gz = (z - HB_ORG) * P.invCell;
+  if (gx < 0) gx = 0; else if (gx > m) gx = m;
+  if (gz < 0) gz = 0; else if (gz > m) gz = m;
+  const i0 = gx | 0, j0 = gz | 0;
+  const i1 = i0 < m ? i0 + 1 : m, j1 = j0 < m ? j0 + 1 : m;
+  const fx = gx - i0, fz = gz - j0;
+  const G = P.g;
+  const b00 = (j0 * HB_RES + i0) * HB_STRIDE, b10 = (j0 * HB_RES + i1) * HB_STRIDE;
+  const b01 = (j1 * HB_RES + i0) * HB_STRIDE, b11 = (j1 * HB_RES + i1) * HB_STRIDE;
+  for (let c = 0; c < 4; c++) {
+    const t0 = G[b00 + c] + (G[b10 + c] - G[b00 + c]) * fx;
+    const t1 = G[b01 + c] + (G[b11 + c] - G[b01 + c]) * fx;
+    HB_S[c] = t0 + (t1 - t0) * fz;
+  }
+}
+
+/**
+ * The street-venue landscape program. Same signature and soft-clamp behaviour
+ * as the alpine `rawHeight` body; called from it when `HARBOUR` is armed.
+ *
+ * Macro comes from the control grid; on top of it the hills get the same
+ * two-family treatment the alpine program earns its silhouettes with — an fbm
+ * base plus a ridged crest field — scaled by the per-cell relief channel so
+ * the coastal shelf, the quays and the seabed stay quiet. The macro read is
+ * domain-warped where relief allows, which is what makes the natural
+ * coastline ragged while the engineered basin edge stays put.
+ */
+function harbourHeight(x: number, z: number): number {
+  // Warp gated by relief: quays/basin (relief 0) keep a ~9 m wobble, hills a
+  // ~55 m one. Read relief un-warped first, then the real sample.
+  const rel0 = hbChan(x, z, 1);
+  const wAmp = 9 + 46 * rel0;
+  const wx = fbm2(x * 0.0016, z * 0.0016, 2, 5011) * wAmp;
+  const wz = fbm2(x * 0.0016 + 3.9, z * 0.0016 - 1.7, 2, 5023) * wAmp;
+  hbSample4(x + wx, z + wz);
+  let h = HB_S[0];
+  const rel = HB_S[1], flat = HB_S[2], wat = HB_S[3];
+  if (rel > 0.004) {
+    const px = x + fbm2(x * 0.00034, z * 0.00034, 2, 11) * 250;
+    const pz = z + fbm2(x * 0.00034 + 4.7, z * 0.00034 - 2.3, 2, 23) * 250;
+    h += fbm2(px * 0.0011, pz * 0.0011, 4, 5031) * 26 * rel;
+    const crest = ridge2(px * 0.0016, pz * 0.0016, 4, 5037);
+    h += (crest - 0.42) * 42 * rel;
+  }
+  // Gentle undulation on the town shelf so flat land is not glass; dead on
+  // the quays and offshore.
+  h += fbm2(x * 0.004, z * 0.004, 2, 5041) * 1.1 * (1 - flat) * (1 - wat);
+  // Same asymptotic ceilings/floors as the alpine program.
+  if (h > 186) h = 186 + 74 * (1 - Math.exp(-(h - 186) / 74));
+  if (h < -14) h = -14 - 8 * (1 - Math.exp((h + 14) / 8));
+  return h;
+}
+
+/** Erosion-strength mask for the street venue: sea and quays do not erode. */
+function hbErosionMask(x: number, z: number): number {
+  hbSample4(x, z);
+  const rel = HB_S[1], flat = HB_S[2], wat = HB_S[3];
+  return (1 - wat) * (1 - 0.9 * flat) * (0.30 + 0.70 * Math.min(1, rel * 1.6));
+}
+
+/**
+ * Build the harbour control grid from the SELECTED circuit's plan. Returns
+ * null (alpine fallback) if anything about the plan derivation fails —
+ * defensive, because this runs before any other subsystem exists.
+ */
+function buildHarbourProgram(): HarbourProgram | null {
+  try {
+    const els = getCircuitElements();
+    const cl = layoutClosure(els);
+    const path = integrateLayout(els, cl.lens, true);
+    const n = path.x.length;
+    if (n < 16) return null;
+
+    // Element index per design sample — mirrors integrateLayout's stepping.
+    const elOf = new Int32Array(n);
+    {
+      let i = 0, freeIdx = 0;
+      for (let e = 0; e < els.length; e++) {
+        const el = els[e];
+        const isTurn = el.angle !== undefined;
+        let len: number;
+        if (isTurn) {
+          len = (el.radius ?? 0) * SCALE * Math.abs((el.angle ?? 0) * (Math.PI / 180))
+              + (el.spiral ?? 0) * SCALE;
+        } else {
+          len = el.free ? cl.lens[freeIdx++] : (el.straight ?? 0) * SCALE;
+        }
+        const steps = Math.max(1, Math.round(len / DESIGN_DS));
+        for (let s = 0; s < steps && i < n; s++) elOf[i++] = e;
+      }
+      while (i < n) elOf[i++] = els.length - 1;
+    }
+
+    // Authored elevation, cumulative from the start line (the road solver
+    // reshapes this against terrain later; as a GUIDE it is exactly what the
+    // ground under the climb should support). `cumTotal` (the closure
+    // residual) and `cumMean` replicate the two numbers designCircuit derives
+    // from the SAME samples — the sea-level fixed point below needs them.
+    const cum = new Float32Array(n);
+    let cumTotal = 0, cumMean = 0;
+    {
+      let acc = 0;
+      for (let i = 0; i < n; i++) { cum[i] = acc; acc += path.dy[i]; }
+      cumTotal = acc;
+      for (let i = 0; i < n; i++) cumMean += cum[i];
+      cumMean /= n;
+    }
+
+    // Recentre exactly the way RoadNetwork.designCircuit does: bbox midpoint.
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const px = path.x[i], pz = path.z[i];
+      if (px < minX) minX = px; if (px > maxX) maxX = px;
+      if (pz < minZ) minZ = pz; if (pz > maxZ) maxZ = pz;
+    }
+    const ox = (minX + maxX) * 0.5, oz = (minZ + maxZ) * 0.5;
+    const X = new Float32Array(n), Z = new Float32Array(n);
+    for (let i = 0; i < n; i++) { X[i] = path.x[i] - ox; Z[i] = path.z[i] - oz; }
+    minX -= ox; maxX -= ox; minZ -= oz; maxZ -= oz;
+
+    // Named groups — contract seam 7: the tunnel element by exact name, the
+    // harbour front from 'Quai des Etats-Unis' onward.
+    const isTun = new Uint8Array(n);
+    let tunMinX = Infinity, hasTunnel = false, quaiStart = -1;
+    for (let i = 0; i < n; i++) {
+      const name = els[elOf[i]].name;
+      if (name === 'Tunnel') {
+        isTun[i] = 1;
+        hasTunnel = true;
+        if (X[i] < tunMinX) tunMinX = X[i];
+      }
+      if (quaiStart < 0 && name === 'Quai des Etats-Unis') quaiStart = i;
+    }
+    if (quaiStart < 0) quaiStart = (n * 0.6) | 0;
+    if (!hasTunnel) tunMinX = minX;
+    // Last station of the harbour front proper (contract seam 7: the quai runs
+    // 'Quai des Etats-Unis' → 'T15 Rascasse'). The deck/terrace treatment in
+    // `fillGrid` is gated to this span, feathered over ~45 stations each side.
+    let rascEnd = -1;
+    for (let i = 0; i < n; i++) if (els[elOf[i]].name === 'T15 Rascasse') rascEnd = i;
+    if (rascEnd < 0) rascEnd = n - 1;
+    const zoneW = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const before = quaiStart - i, after = i - rascEnd;
+      const d = Math.max(0, before, after);
+      zoneW[i] = clamp(1 - d / 45, 0, 1);
+    }
+
+    // Basin polygon: the chain from the quai through the pool complex,
+    // Rascasse and the last corners, up the pit straight to the quai's
+    // latitude, closed straight back — the pocket the harbour front encloses
+    // against the pit straight (contract seam 7).
+    const cxs: number[] = [], czs: number[] = [];
+    for (let i = quaiStart; i < n; i++) { cxs.push(X[i]); czs.push(Z[i]); }
+    for (let i = 0; i < n && elOf[i] === 0; i++) {
+      if (Z[i] > Z[quaiStart] + 40) break;
+      cxs.push(X[i]); czs.push(Z[i]);
+    }
+    const cn = cxs.length;
+    if (cn < 8) return null;
+    let bminX = Infinity, bmaxX = -Infinity, bminZ = Infinity, bmaxZ = -Infinity;
+    let basinMaxZ = -Infinity;
+    for (let i = 0; i < cn; i++) {
+      if (cxs[i] < bminX) bminX = cxs[i]; if (cxs[i] > bmaxX) bmaxX = cxs[i];
+      if (czs[i] < bminZ) bminZ = czs[i]; if (czs[i] > bmaxZ) bmaxZ = czs[i];
+      if (czs[i] > basinMaxZ) basinMaxZ = czs[i];
+    }
+    const pipChain = (x: number, z: number): boolean => {
+      let inside = false;
+      for (let a = 0, b = cn - 1; a < cn; b = a++) {
+        const za = czs[a], zb = czs[b];
+        if ((za > z) !== (zb > z)) {
+          const t = (z - za) / (zb - za);
+          if (x < cxs[a] + (cxs[b] - cxs[a]) * t) inside = !inside;
+        }
+      }
+      return inside;
+    };
+
+    /** Quay stand-off from the harbour-front centreline to the water edge. */
+    const QUAY_INSET = 24;
+    /**
+     * Town-shelf / road-guide datum. NOT the quay deck and NOT seaLevel+4 any
+     * more — the deck and the sea are both DERIVED below, from the road
+     * profile the solver will actually produce. See the fixed-point block.
+     */
+    const SHELF = 6;
+    const southZ = minZ - 85;
+    const westX = tunMinX - 62;
+    const gx0 = minX - 420, gx1 = maxX + 420, gz0 = minZ - 420, gz1 = maxZ + 420;
+
+    /**
+     * Predicted solved road height per design station (world Y). Starts as
+     * the guide itself; each fixed-point pass below replaces it with the
+     * profile RoadNetwork.designCircuit will derive from the current grid.
+     * `fillGrid` reads it to seat the quay deck and the sea.
+     */
+    const pred = new Float64Array(n);
+    for (let i = 0; i < n; i++) pred[i] = SHELF + cum[i];
+
+    const g = new Float32Array(HB_RES * HB_RES * HB_STRIDE);
+    const fillGrid = (SEA: number): void => {
+    for (let j = 0; j < HB_RES; j++) {
+      const z = HB_ORG + j * HB_CELL;
+      for (let i = 0; i < HB_RES; i++) {
+        const x = HB_ORG + i * HB_CELL;
+        const k = (j * HB_RES + i) * HB_STRIDE;
+
+        // ── signed coast distance, land positive. Two coasts — west beyond
+        // the tunnel, south beyond the harbour front — meeting in a smoothed
+        // 130 m corner. Both wander at two scales so neither is a ruled line;
+        // the wander is CAPPED landward (min) so the sea can never intrude
+        // past the derived stand-offs and swallow the tunnel or the Rascasse
+        // quay, while staying unbounded seaward for raggedness.
+        const wobW = Math.min(40,
+          fbm2(z * 0.00042, 9.1, 2, 6103) * 95 + fbm2(z * 0.0021, 3.7, 2, 6101) * 38);
+        const wobS = Math.min(50,
+          fbm2(x * 0.00042, 5.3, 2, 6107) * 95 + fbm2(x * 0.0021, 7.9, 2, 6109) * 38);
+        const sdW = x - (westX + wobW);
+        const sdS = z - (southZ + wobS);
+        const sm = clamp(0.5 + 0.5 * (sdS - sdW) / 130, 0, 1);
+        const sdLand = sdS + (sdW - sdS) * sm - 130 * sm * (1 - sm);
+
+        // ── distances to the plan (road-guide search only near the lap).
+        let dRoad2 = Infinity, dTun2 = Infinity, gi = -1;
+        if (x > gx0 && x < gx1 && z > gz0 && z < gz1) {
+          for (let s = 0; s < n; s++) {
+            const dx = x - X[s], dz = z - Z[s];
+            const dd = dx * dx + dz * dz;
+            if (isTun[s] === 1) {
+              if (dd < dTun2) dTun2 = dd;
+            } else if (dd < dRoad2) { dRoad2 = dd; gi = s; }
+          }
+        }
+        const dRoad = Math.sqrt(dRoad2);
+        const dTun = Math.sqrt(dTun2);
+
+        // ── basin: distance to the harbour-front chain + inside test.
+        let dChain2 = Infinity;
+        for (let s = 0; s < cn; s++) {
+          const dx = x - cxs[s], dz = z - czs[s];
+          const dd = dx * dx + dz * dz;
+          if (dd < dChain2) dChain2 = dd;
+        }
+        const dChain = Math.sqrt(dChain2);
+        const inB = x > bminX && x < bmaxX && z > bminZ && z < bmaxZ && pipChain(x, z);
+        const tB = dChain - QUAY_INSET;
+        const dBasinWater = inB ? Math.max(0, -tB) : dChain + QUAY_INSET;
+
+        // ── land distance to ANY water (open sea or basin) — the field the
+        // amphitheatre is keyed to, so the hills rise inland whichever way
+        // "inland" turned out to point.
+        const dWater = Math.min(Math.max(sdLand, 0), dBasinWater);
+
+        // ── the amphitheatre. First term is the Casino-plateau shelf (~+32,
+        // matching the +28 the climb authors); second and third are the walls
+        // and the far massifs the horizon is made of.
+        const rise = 32 * smoothstep(180, 700, dWater)
+                   + 128 * smoothstep(560, 1850, dWater)
+                   + 130 * smoothstep(1750, 3400, dWater);
+        // Road guide: near the lap the ground follows the authored profile
+        // (tunnel stations excluded — the bore must keep its cover).
+        const guideW = gi >= 0 ? 1 - smoothstep(70, 260, dRoad) : 0;
+        const guideH = gi >= 0 ? SHELF + cum[gi] : SHELF;
+        let landH = SHELF + rise;
+        landH += (guideH - landH) * guideW;
+        // Headland over the tunnel bore, applied AFTER the road guide so the
+        // guide (whose 260 m reach spans in from both portals) cannot flatten
+        // the cover away: the bore keeps ~20 m of rock along its whole run.
+        // flattenCorridor skips the covered stations (contract seam 1), so the
+        // ridge SURVIVES over the road; the two uncovered approach elements
+        // are graded straight through its tail, which is what cuts the portal
+        // trenches, and the sea carve below cuts the seaward face into cliff.
+        const head = hasTunnel ? 24 * Math.exp(-(dTun * dTun) * (1 / (120 * 120))) : 0;
+        landH += head;
+
+        // ── the quay deck and its backdrop terrace (harbour front only).
+        //
+        // The solver re-adds the mean-removed authored profile ON TOP of the
+        // sampled ground, so along the harbour front — where the authored
+        // profile sits ~7 m below its lap mean — the built road lands ~7 m
+        // BELOW any smooth ground authored here. That is an identity of
+        // designCircuit, not a tuning problem: the 240 m low-pass of the
+        // ground along the lap must exceed the road by (mean − authored),
+        // whatever the ground is. So instead of fighting it, the ground near
+        // the quai is SPLIT about that identity: seaward of the lap the deck
+        // drops to the predicted road (the quay apron the car drives beside,
+        // ~4 m above the derived sea), and landward the difference is banked
+        // as a town terrace ~|off| above the guide — their bilinear mix is
+        // what the solver's path samples read, which keeps the prediction
+        // self-consistent. `off` measures the sink from the CURRENT pred, so
+        // the fixed-point passes below converge instead of chasing.
+        if (gi >= 0 && zoneW[gi] > 0) {
+          const guideRef = SHELF + cum[gi];
+          const off = pred[gi] - guideRef;
+          if (off < -1) {
+            const gate = clamp((-off - 1) * 0.5, 0, 1) * zoneW[gi];
+            const tgt = inB ? pred[gi] + 0.6 : guideRef - off;
+            landH += (tgt - landH) * guideW * gate;
+          }
+        }
+
+        // ── sea carve: beach/cliff transition over ~60 m, then a WADING
+        // SHELF — the first 15 m of water are only 0.55 m deep (live QA: a
+        // car that runs wide must never vanish under the sea; at −0.55 m the
+        // hull is hub-deep, visibly floundering, and the Water surface class
+        // has long since dragged it to a stop) — shelving to ~−2.7 by 60 m
+        // and ~−12 within 380 m, everything above the soft floor. The shelf
+        // is also what the shallow-water absorption ramp and the foam band
+        // read as a real turquoise shore.
+        const seaIn = Math.max(-sdLand, 0);
+        const bedSea = SEA - (0.55 + 2.65 * smoothstep(15, 60, seaIn) + 9.5 * smoothstep(60, 380, seaIn));
+        const kSea = smoothstep(-34, 26, -sdLand);
+        let mH = landH + (bedSea - landH) * kSea;
+        // ── basin carve: deck holds to ~12 m from the water edge, then a
+        // steep submerged bank to the basin bed. The visible lip is Props'
+        // quay wall; terrain only owes it a clean face underwater.
+        let kB = 0;
+        if (inB) {
+          // Same wading shelf inside the basin: 0.55 m deep for the first
+          // 15 m off the quay face, reaching the old 2.6 m only by ~42 m and
+          // the 6 m bed by ~95 m. A car that clears the quay wall lands in
+          // water it cannot submerge in — within 20 m of the quay the sea is
+          // shallower than a wheel.
+          const tBw = Math.max(0, tB);
+          const bedB = SEA - (0.55 + 2.05 * smoothstep(15, 42, tBw) + 3.6 * smoothstep(42, 95, tBw));
+          kB = smoothstep(-12, 10, tB);
+          mH += (bedB - mH) * kB;
+        }
+
+        // Water flag at 0.35 m of column rather than 0.8: with the wading
+        // shelf the old threshold would have pushed `isHarbourWater` (and the
+        // yacht moorings keyed to it) ~20 m offshore. 0.35 keeps the flag
+        // hugging the visible waterline as the contract states.
+        const wat = mH < SEA - 0.35 ? 1 : 0;
+        const quay = (1 - wat)
+          * (1 - smoothstep(10, 46, dWater))
+          * (1 - smoothstep(70, 130, Math.min(dRoad, dTun)))
+          * (1 - kSea);
+        const rel = clamp((rise + head) * (1 / 150), 0, 1)
+          * (1 - kSea) * (1 - kB) * (1 - 0.85 * guideW);
+
+        g[k] = mH;
+        g[k + 1] = rel;
+        g[k + 2] = Math.max(wat, quay);
+        g[k + 3] = wat;
+        g[k + 4] = quay;
+      }
+    }
+    };
+
+    /**
+     * ── the sea level is DERIVED, not authored (contract seam 7: "Terrain
+     * decides the final sea level; nominal target: quay deck ~4 m above
+     * water").
+     *
+     * Wave-4 live QA found the whole Quai quarter 8–9 m under the drawn
+     * water: RoadNetwork.designCircuit builds the profile as
+     * lowpass₍₂₄₀ₘ₎(ground along the lap) + (authored − mean), i.e. it ADDS
+     * the mean-removed authored profile to ground that (via the road guide)
+     * already followed it — and along the harbour front the authored profile
+     * is ~7 m below its lap mean, so the solved road sank ~7 m below the
+     * guide and far below a sea authored at guide − 4. No guide shape can
+     * compensate (the solver re-adds the profile over whatever it samples),
+     * so the water is placed under the road the solver will build instead:
+     * replicate its step-1..3 arithmetic — the same 3-box-pass 240 m
+     * Gaussian, the same mean removal and drift spread, over bilinear reads
+     * of the very grid being built — and seat the sea 4 m under the lap's
+     * minimum. The grid ↔ prediction loop is a fixed point (the deck cells
+     * track `pred`, and the path samples read the deck), contractive because
+     * the terrace side rises exactly as much as the deck side falls; three
+     * passes settle it to centimetres. Everything downstream — beds, wading
+     * shelf, water flag, sheets, quay paint — is keyed to SEA, so the
+     * non-submersible guarantee (bed ≥ 0.55 m under the surface near every
+     * shore) rides along unchanged.
+     */
+    const rd0 = (x: number, z: number): number => {
+      const m = HB_RES - 1;
+      let gx = (x - HB_ORG) / HB_CELL;
+      let gz = (z - HB_ORG) / HB_CELL;
+      if (gx < 0) gx = 0; else if (gx > m) gx = m;
+      if (gz < 0) gz = 0; else if (gz > m) gz = m;
+      const i0 = gx | 0, j0 = gz | 0;
+      const i1 = i0 < m ? i0 + 1 : m, j1 = j0 < m ? j0 + 1 : m;
+      const fx = gx - i0, fz = gz - j0;
+      const r0 = g[(j0 * HB_RES + i0) * HB_STRIDE], r1 = g[(j0 * HB_RES + i1) * HB_STRIDE];
+      const r2 = g[(j1 * HB_RES + i0) * HB_STRIDE], r3 = g[(j1 * HB_RES + i1) * HB_STRIDE];
+      const t0 = r0 + (r1 - r0) * fx, t1 = r2 + (r3 - r2) * fx;
+      return t0 + (t1 - t0) * fz;
+    };
+    let dsSum = 0;
+    for (let i = 0; i < n; i++) {
+      const jn = (i + 1) % n;
+      dsSum += Math.hypot(X[jn] - X[i], Z[jn] - Z[i]);
+    }
+    const dsAvg = Math.max(0.5, dsSum / n);
+    // designCircuit: PROFILE_SIGMA = 240, r = round(sigma·1.5/√3), 3 passes.
+    const boxR = Math.max(1, Math.round((240 / dsAvg) * 1.5 / Math.sqrt(3)));
+    const predict = (): number => {
+      let a = new Float64Array(n), b = new Float64Array(n);
+      for (let i = 0; i < n; i++) a[i] = rd0(X[i], Z[i]);
+      for (let pass = 0; pass < 3; pass++) {
+        let sum = 0;
+        for (let k2 = -boxR; k2 <= boxR; k2++) sum += a[((k2 % n) + n) % n];
+        const inv = 1 / (2 * boxR + 1);
+        for (let i = 0; i < n; i++) {
+          b[i] = sum * inv;
+          sum += a[(i + boxR + 1) % n] - a[((i - boxR) % n + n) % n];
+        }
+        const t = a; a = b; b = t;
+      }
+      let predMin = Infinity;
+      for (let i = 0; i < n; i++) {
+        pred[i] = a[i] + cum[i] - cumMean - (cumTotal * i) / n;
+        if (pred[i] < predMin) predMin = pred[i];
+      }
+      return predMin;
+    };
+
+    let SEA = SHELF - 4;
+    for (let pass = 0; pass < 4; pass++) {
+      fillGrid(SEA);
+      const next = predict() - 4;
+      if (Math.abs(next - SEA) < 0.05) { SEA = next; break; }
+      SEA = next;
+    }
+    fillGrid(SEA);
+
+    return {
+      invCell: 1 / HB_CELL,
+      g,
+      seaLevel: SEA,
+      shelf: SEA + 4,
+      westEdge: westX + 150,
+      southEdge: basinMaxZ + 25,
+    };
+  } catch (e) {
+    console.warn('[terrain] harbour landform derivation failed; alpine fallback', e);
+    return null;
+  }
 }
 
 // ────────────────────────────────────────────────────────── grid utilities
@@ -970,6 +1508,13 @@ export class Terrain implements ITerrain {
   private wet = 0;
 
   constructor(private ctx: GameContext) {
+    // ── VENUE, read once, before any build pass. The harbour street program
+    // is armed only when the profile declares `street: true` (monte-carlo);
+    // on every incumbent circuit HARBOUR stays null and every branch keyed to
+    // it is dead — the probe97 bit-identity gate.
+    HARBOUR = getCircuitVenue().street === true ? buildHarbourProgram() : null;
+    if (HARBOUR) this.seaLevelY = HARBOUR.seaLevel;
+
     const detail = clamp(ctx.quality.terrainDetail, 0.35, 1);
 
     // 1.95 m working resolution on high/ultra, 3.9 m below that. The mesh
@@ -1073,6 +1618,7 @@ export class Terrain implements ITerrain {
       farBlend0: FAR_BLEND0,
       farBlend1: FAR_BLEND1,
       quality: ctx.quality,
+      harbour: HARBOUR ? { seaLevel: HARBOUR.seaLevel } : undefined,
     });
 
     // Leaf cell ≈ 1 m at full detail. Fewer quads *and* a shallower tree on
@@ -1093,6 +1639,118 @@ export class Terrain implements ITerrain {
     this.castShadows = ctx.quality.tier !== 'low';
 
     this.object.name = 'terrain';
+
+    // ── street venue: the sea surface and the painted concrete quays.
+    if (HARBOUR) {
+      this.buildHarbourWater();
+      this.paintHarbourQuays();
+    }
+  }
+
+  // ─────────────────────────────────────────────── harbour venue (build-time)
+
+  /**
+   * Contract seam 3: world Y of the harbour water surface. `undefined` on
+   * every non-street venue — consumers presence-check.
+   */
+  seaLevelY: number | undefined = undefined;
+
+  /**
+   * Contract seam 3: true where the water surface (basin + open sea) exists at
+   * (x, z). Always false off the street venue. Props uses this to moor yachts
+   * (hulls AT `seaLevelY`) and place the quay edge; the read is bilinear over
+   * the coarse water mask, thresholded conservatively.
+   */
+  isHarbourWater(x: number, z: number): boolean {
+    return HARBOUR !== null && hbChan(x, z, 3) > 0.6;
+  }
+
+  private waterMat: HarbourWaterMaterial | null = null;
+  private readonly waterMeshes: THREE.Mesh[] = [];
+
+  /**
+   * The sea surface: one material, two disjoint flat sheets at `seaLevelY` —
+   * the west sea beyond the tunnel headland, and the south sea + harbour
+   * basin. Their union covers every point where `isHarbourWater` can be true
+   * and deliberately EXCLUDES the inland quadrant, where beyond the ±4096 m
+   * far-field rim there is no terrain left to occlude a stray water plane.
+   * Sheets run to ±12 km so the water meets the camera's far plane and hands
+   * the horizon to the sky's ground disc (Environment owns `seaMix`).
+   *
+   * Normals and foam are analytic in the fragment shader, so the sheets carry
+   * almost no vertices: 2 draws, ~1.6 k triangles, no z-fighting anywhere:
+   * the seabed is authored ≥ 0.55 m under the surface (the QA wading shelf —
+   * a car cannot submerge within ~40 m of any shore), never coplanar with it,
+   * and only the shore band itself legitimately crosses the sheet.
+   */
+  private buildHarbourWater() {
+    const P = HARBOUR!;
+    this.waterMat = new HarbourWaterMaterial({
+      heightTex: this.heightTex,
+      farTex: this.farTex,
+      origin: -EXTENT,
+      cell: this.cell,
+      res: this.res,
+      farOrigin: FAR_ORIGIN,
+      farCell: FAR_CELL,
+      farRes: FAR_RES,
+      farBlend0: FAR_BLEND0,
+      farBlend1: FAR_BLEND1,
+      seaLevel: P.seaLevel,
+      quality: this.ctx.quality,
+    });
+    // Aerial perspective + CSM (+ the flood variant on floodAlwaysOn venues)
+    // in one tick — the contract's registerMaterial seam, duck-typed because
+    // IEnvironment is frozen.
+    const env = this.ctx.env as unknown as
+      { registerMaterial?: (m: THREE.Material) => void } | null;
+    if (env && typeof env.registerMaterial === 'function') env.registerMaterial(this.waterMat);
+
+    const FARW = 12000;
+    const mk = (x0: number, x1: number, z0: number, z1: number) => {
+      const geo = new THREE.PlaneGeometry(x1 - x0, z1 - z0, 16, 16);
+      geo.rotateX(-Math.PI / 2);
+      const mesh = new THREE.Mesh(geo, this.waterMat!);
+      mesh.position.set((x0 + x1) * 0.5, P.seaLevel, (z0 + z1) * 0.5);
+      mesh.name = 'harbourSea';
+      mesh.receiveShadow = true;
+      mesh.castShadow = false;
+      mesh.updateMatrixWorld();
+      this.waterMeshes.push(mesh);
+      this.object.add(mesh);
+    };
+    // Disjoint (shared edge, no coplanar overlap → no self z-fighting).
+    mk(-FARW, P.westEdge, -FARW, FARW);        // the west sea
+    mk(P.westEdge, FARW, -FARW, P.southEdge);  // the south sea + basin
+  }
+
+  /**
+   * Paint the concrete quay aprons (surface code 4) straight into the venue
+   * overlay: land cells inside the quay band the harbour program derived —
+   * near the water, near the lap, at deck height. Runs before RoadNetwork's
+   * own `paintSurface` calls, which overwrite where they overlap (sealed
+   * run-off wins at the tarmac edge, exactly as it should).
+   */
+  private paintHarbourQuays() {
+    const P = HARBOUR!;
+    if (!this.surf) this.surf = new Uint8Array(this.res * this.res);
+    const S = this.surf, RES = this.res, cell = this.cell, H = this.heights;
+    for (let j = 0; j < RES; j++) {
+      const z = -EXTENT + j * cell;
+      const row = j * RES;
+      for (let i = 0; i < RES; i++) {
+        const x = -EXTENT + i * cell;
+        if (hbChan(x, z, 4) < 0.55) continue;
+        if (hbChan(x, z, 3) > 0.4) continue;
+        if (Math.abs(H[row + i] - P.shelf) > 4.5) continue;
+        // Never paint concrete underwater: painted codes win over the Water
+        // surface class in sampleSurface, and a code-4 cell on the wading
+        // shelf would grip like tarmac under half a metre of sea.
+        if (H[row + i] < P.seaLevel + 0.15) continue;
+        S[row + i] = 4;
+      }
+    }
+    this.uploadSurf();
   }
 
   // ──────────────────────────────────────────────────────────── generation
@@ -1124,13 +1782,19 @@ export class Terrain implements ITerrain {
         base[row + i] = rawHeight(x, z)
           + fbm2(x * 0.026, z * 0.026, 2, 953) * 0.9
           + pn(x * 0.082, z * 0.082, 967) * 0.38;
-        // Water works everywhere, but the valley floor only gets drainage lines
-        // — a gorge through the drivable ground would be undrivable. Keyed to
-        // distance from the valley axis, not to radius: with a radial mask the
-        // erosion strength was another concentric ring, so gullies all ran
-        // towards the map centre.
-        const vD = Math.abs(-x * VAL_S + z * VAL_C - valleyLine(x * VAL_C + z * VAL_S));
-        mask[row + i] = 0.42 + 0.58 * smoothstep(300, 1000, vD);
+        if (HARBOUR !== null) {
+          // Street venue: the sea does not erode, the quays are engineered,
+          // and the hills carry the full stack.
+          mask[row + i] = hbErosionMask(x, z);
+        } else {
+          // Water works everywhere, but the valley floor only gets drainage lines
+          // — a gorge through the drivable ground would be undrivable. Keyed to
+          // distance from the valley axis, not to radius: with a radial mask the
+          // erosion strength was another concentric ring, so gullies all ran
+          // towards the map centre.
+          const vD = Math.abs(-x * VAL_S + z * VAL_C - valleyLine(x * VAL_C + z * VAL_S));
+          mask[row + i] = 0.42 + 0.58 * smoothstep(300, 1000, vD);
+        }
       }
     }
 
@@ -1180,6 +1844,25 @@ export class Terrain implements ITerrain {
       base[k] += (smooth[k] - base[k]) * (0.85 * (1 - smoothstep(18, 210, area[k])));
     }
 
+    // ── street venue: re-impose the engineered/sea floor after the erosion
+    // stack, so the basin bed is CLEAN and the quay decks are dead flat under
+    // their concrete regardless of what the rill seed and the carve did. The
+    // hills above keep every metre of the erosion the mask allowed them.
+    if (HARBOUR !== null) {
+      for (let j = 0; j < BASE; j++) {
+        const z = -EXTENT + j * cellB;
+        const row = j * BASE;
+        for (let i = 0; i < BASE; i++) {
+          const x = -EXTENT + i * cellB;
+          const f = hbChan(x, z, 2);
+          if (f > 0.02) {
+            const w = (f > 1 ? 1 : f) * 0.9;
+            base[row + i] += (hbChan(x, z, 0) - base[row + i]) * w;
+          }
+        }
+      }
+    }
+
     // Slope of the eroded base, so the cliff bedding below knows where a cliff is.
     const slopeB = new Float32Array(nB);
     for (let j = 0; j < BASE; j++) {
@@ -1204,7 +1887,14 @@ export class Terrain implements ITerrain {
       for (let i = 0; i < RES; i++) {
         const x = -EXTENT + i * cell;
         const gx = (x + EXTENT) * invB;
-        let h = bicubicGrid(base, BASE, gx, gz) + detailHeight(x, z, Math.sqrt(x * x + z * z));
+        // On the street venue the micro-relief is suppressed on the quays and
+        // the seabed (flat channel), so painted concrete stays plane-true and
+        // the basin floor stays a floor. Elsewhere — and on every incumbent
+        // circuit, where HARBOUR is null — the expression is the shipped one.
+        let h = HARBOUR !== null
+          ? bicubicGrid(base, BASE, gx, gz)
+            + detailHeight(x, z, Math.sqrt(x * x + z * z)) * (1 - 0.9 * hbChan(x, z, 2))
+          : bicubicGrid(base, BASE, gx, gz) + detailHeight(x, z, Math.sqrt(x * x + z * z));
         const sl = bilinGrid(slopeB, BASE, gx, gz);
         if (sl > 0.6) {
           h += strata(x, z, h, sl);
@@ -1232,8 +1922,31 @@ export class Terrain implements ITerrain {
     // horizon is the one part of the landscape every wide shot contains, and an
     // uneroded ridge reads as a painted backdrop from any distance.
     thermalErode(F, FAR_RES, FAR_CELL, 3);
-    hydraulicErode(F, FAR_RES, FAR_CELL, 5, new Float32Array(FAR_RES * FAR_RES).fill(1));
-    depositErode(F, FAR_RES, 1);
+    if (HARBOUR !== null) {
+      // Street venue: the same shore-aware strength mask the playfield uses,
+      // so the far coastline erodes as coast, and the far seabed — which IS
+      // the horizon under the water sheet — comes back out clean afterwards.
+      const m = new Float32Array(FAR_RES * FAR_RES);
+      for (let j = 0; j < FAR_RES; j++) {
+        const z = FAR_ORIGIN + j * FAR_CELL;
+        const row = j * FAR_RES;
+        for (let i = 0; i < FAR_RES; i++) m[row + i] = hbErosionMask(FAR_ORIGIN + i * FAR_CELL, z);
+      }
+      hydraulicErode(F, FAR_RES, FAR_CELL, 5, m);
+      depositErode(F, FAR_RES, 1);
+      for (let j = 0; j < FAR_RES; j++) {
+        const z = FAR_ORIGIN + j * FAR_CELL;
+        const row = j * FAR_RES;
+        for (let i = 0; i < FAR_RES; i++) {
+          const x = FAR_ORIGIN + i * FAR_CELL;
+          const f = hbChan(x, z, 2);
+          if (f > 0.02) F[row + i] += (hbChan(x, z, 0) - F[row + i]) * ((f > 1 ? 1 : f) * 0.9);
+        }
+      }
+    } else {
+      hydraulicErode(F, FAR_RES, FAR_CELL, 5, new Float32Array(FAR_RES * FAR_RES).fill(1));
+      depositErode(F, FAR_RES, 1);
+    }
 
     const D = this.farData;
     for (let j = 0; j < FAR_RES; j++) {
@@ -1356,9 +2069,14 @@ export class Terrain implements ITerrain {
         const rocky = clamp(fbm2(x * 0.0017, z * 0.0017, 3, 823) * 0.66 + 0.50, 0, 1) ** 1.3;
         // colour variation: ~190 m — the term that stops 3 m tiles from tiling
         const cvar = clamp(fbm2(x * 0.0052, z * 0.0052, 2, 829) * 0.62 + 0.5, 0, 1);
-        // sandiness: dry washes and low flats
+        // sandiness: dry washes and low flats. On the street venue this band
+        // is keyed to the REAL sea level so the beaches sit at the shoreline
+        // instead of across the whole coastal shelf; incumbent circuits keep
+        // the shipped literals.
         const sn = clamp(fbm2(x * 0.0011 + 7, z * 0.0011, 2, 839) * 0.7 + 0.5, 0, 1);
-        const sandy = clamp((1 - smoothstep(6, 42, h)) * (0.25 + 1.1 * sn), 0, 1);
+        const sandy = HARBOUR !== null
+          ? clamp((1 - smoothstep(HARBOUR.seaLevel + 1, HARBOUR.seaLevel + 9, h)) * (0.45 + 0.9 * sn), 0, 1)
+          : clamp((1 - smoothstep(6, 42, h)) * (0.25 + 1.1 * sn), 0, 1);
         // Drainage rewrites two of these outright: ground that water crosses is
         // wetter than the aridity field says (so it greens up and darkens), and
         // it is floored with the sand and gravel the water dropped there.
@@ -1585,10 +2303,16 @@ export class Terrain implements ITerrain {
     // and drag 3.4, is the row in the table that behaves like one.
     const painted = this.surfAt(x, z);
     if (painted !== 0) {
+      // Code 4 (concrete quay, harbour venue only) grips like the seal it is.
       t = painted === 1 ? SurfaceType.Asphalt
         : painted === 2 ? SurfaceType.Sand
+        : painted === 4 ? SurfaceType.Asphalt
         : SurfaceType.Grass;
     }
+    // Street venue only (`seaLevelY` is undefined everywhere else): ground
+    // under the harbour water surface reports Water — grip 0.30, drag 4.0 —
+    // so a car that leaves the quay is stopped by the sea, not by magic grass.
+    else if (this.seaLevelY !== undefined && h < this.seaLevelY - 0.25) t = SurfaceType.Water;
     else if (slope > 0.58 || h > 160) t = SurfaceType.Gravel;        // scree / bare rock
     else if (this.dataAt(x, z, 3) > 0.42) t = SurfaceType.Dirt;      // graded verge
     // Stream bed: loose alluvium, and it drives like it.
@@ -1621,6 +2345,8 @@ export class Terrain implements ITerrain {
    *   2  GRAVEL TRAP. Grips like a gravel trap, which is NOT the same thing as
    *      the scree the mountains are made of; see `sampleSurface`.
    *   3  MOWN. Grass, forced, regardless of what the biome thinks.
+   *   4  CONCRETE QUAY (street venue only — Terrain paints it itself around
+   *      the harbour at boot). Grips like the seal it is.
    *
    * It is a CPU-side mask only: nothing about it reaches the GPU, because the
    * visible run-off is a MESH (RoadNetwork's fourth ribbon) and the shader
@@ -1643,7 +2369,7 @@ export class Terrain implements ITerrain {
    * calls overwrite, so paint in the order you want resolved: sealed first,
    * then the traps on top.
    */
-  paintSurface(points: THREE.Vector3[], halfWidths: Float32Array, code: 1 | 2 | 3): void {
+  paintSurface(points: THREE.Vector3[], halfWidths: Float32Array, code: 1 | 2 | 3 | 4): void {
     if (!Array.isArray(points) || points.length < 2) return;
     if (!halfWidths || halfWidths.length < points.length) return;
     for (const p of points) {
@@ -1794,11 +2520,25 @@ export class Terrain implements ITerrain {
     type EnvPoint = THREE.Vector3 & {
       envelope?: number; envelopeL?: number; envelopeR?: number;
       maskWidth?: number; maskWidthL?: number; maskWidthR?: number;
+      /** Contract seam 1: station lies inside the tunnel bore. */
+      covered?: boolean;
     };
     let variable = false;
     for (const p of points) {
       const e = (p as EnvPoint).envelope;
       if (typeof e === 'number' && Number.isFinite(e) && e > 0) { variable = true; break; }
+    }
+    // ── covered stations? PRESENCE, exactly like `envelope` above. RoadNetwork
+    // writes `covered: true` only on the street venue's tunnel stations
+    // (contract seam 1), so on every incumbent layout `hasCov` is false, no
+    // extra arrays exist, and every expression below collapses to the shipped
+    // one — the same invariance argument, and probe97 is the referee again.
+    // Where a station IS covered, the grade-to-road write and the corridor-mask
+    // write are both SKIPPED (feathered across the portal transition), so
+    // natural ground stays over the bore.
+    let hasCov = false;
+    for (const p of points) {
+      if ((p as EnvPoint).covered === true) { hasCov = true; break; }
     }
     /** Per-side field, falling back to the symmetric one and then to a default. */
     const sideW = (p: EnvPoint, k: keyof EnvPoint, sym: keyof EnvPoint, dflt: number) => {
@@ -1816,8 +2556,12 @@ export class Terrain implements ITerrain {
     // what the batter is actually shaped to.
     const pw: number[] = [], pwL: number[] = [], pwR: number[] = [];
     const pmL: number[] = [], pmR: number[] = [];
+    /** Covered fraction per densified station (built only when hasCov). */
+    const pcv: number[] = [];
     for (let i = 0; i < points.length - 1; i++) {
       const a = points[i] as EnvPoint, b = points[i + 1] as EnvPoint;
+      const ac = hasCov && a.covered === true ? 1 : 0;
+      const bc = hasCov && b.covered === true ? 1 : 0;
       const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / step));
       const al = variable ? sideW(a, 'envelopeL', 'envelope', halfWidth) : 0;
       const ar = variable ? sideW(a, 'envelopeR', 'envelope', halfWidth) : 0;
@@ -1837,6 +2581,7 @@ export class Terrain implements ITerrain {
           pwL.push(al + (bl - al) * t); pwR.push(ar + (br - ar) * t);
           pmL.push(aml + (bml - aml) * t); pmR.push(amr + (bmr - amr) * t);
         }
+        if (hasCov) pcv.push(ac + (bc - ac) * t);
       }
     }
     const last = points[points.length - 1] as EnvPoint;
@@ -1849,6 +2594,7 @@ export class Terrain implements ITerrain {
       pmL.push(sideW(last, 'maskWidthL', 'maskWidth', ll));
       pmR.push(sideW(last, 'maskWidthR', 'maskWidth', lr));
     }
+    if (hasCov) pcv.push(last.covered === true ? 1 : 0);
 
     // Nearest-point-on-polyline rasterised into transient buffers, so that
     // overlapping segments (hairpins) grade once from the closest one rather
@@ -1862,11 +2608,14 @@ export class Terrain implements ITerrain {
     const tgtW = variable ? new Float32Array(cells) : null;
     const tgtM = variable ? new Float32Array(cells) : null;
     const bestQ = variable ? new Float32Array(cells).fill(Infinity) : null;
+    /** Winning station's covered fraction. Null on every incumbent layout. */
+    const tgtC = hasCov ? new Float32Array(cells) : null;
 
     for (let s = 0; s < px.length - 1; s++) {
       const ax = px[s], ay = py[s], az = pz[s];
       const ex = px[s + 1] - ax, ey = py[s + 1] - ay, ez = pz[s + 1] - az;
       const ll = ex * ex + ez * ez;
+      const cv0 = tgtC ? pcv[s] : 0, cv1 = tgtC ? pcv[s + 1] : 0;
       // This segment's reach. On the scalar path it is the global R and the two
       // expressions below collapse to the ones that shipped.
       const W = variable ? Math.max(pw[s], pw[s + 1]) : halfWidth;
@@ -1886,7 +2635,11 @@ export class Terrain implements ITerrain {
             const dxp = wx - (ax + ex * t), dzp = wz - (az + ez * t);
             const dd = dxp * dxp + dzp * dzp;
             const k = row + i;
-            if (dd < bestD[k]) { bestD[k] = dd; tgtY[k] = ay + ey * t; }
+            if (dd < bestD[k]) {
+              bestD[k] = dd;
+              tgtY[k] = ay + ey * t;
+              if (tgtC) tgtC[k] = cv0 + (cv1 - cv0) * t;
+            }
           }
         }
       } else {
@@ -1918,6 +2671,7 @@ export class Terrain implements ITerrain {
             tgtY[k] = ay + ey * t;
             TW[k] = ws;
             TM[k] = plus ? mr0 + (mr1 - mr0) * t : ml0 + (ml1 - ml0) * t;
+            if (tgtC) tgtC[k] = cv0 + (cv1 - cv0) * t;
           }
         }
       }
@@ -1931,6 +2685,11 @@ export class Terrain implements ITerrain {
       const Rk = variable ? W + falloff : R;
       const M = variable ? tgtM![k] : halfWidth;
       if (bestD[k] >= (variable ? Rk * Rk : R2)) continue;
+      // Covered station (tunnel bore): natural ground stays. `cov` is exactly
+      // 0 on every layout that never writes the flag, and the two guarded
+      // expressions below then reduce to the shipped ones.
+      const cov = tgtC ? (tgtC[k] < 0 ? 0 : tgtC[k] > 1 ? 1 : tgtC[k]) : 0;
+      if (cov >= 0.999) continue;
       const d = Math.sqrt(bestD[k]);
       const j = (k / RES) | 0, i = k - j * RES;
       const wx = -EXTENT + i * cell, wz = -EXTENT + j * cell;
@@ -1974,12 +2733,14 @@ export class Terrain implements ITerrain {
       // 2 % over a 55 m apron is 1.1 m. The eye reads that as flat; water does
       // not, and a 55 m dead-level table reads as a car park.
       const fall = variable ? (Math.min(d, W) - halfWidth) * RUNOFF_FALL : 0;
-      H[k] += (tgtY[k] - CORRIDOR_DROP - (fall > 0 ? fall : 0) - H[k]) * wg;
+      const wgc = cov > 0 ? wg * (1 - cov) : wg;
+      H[k] += (tgtY[k] - CORRIDOR_DROP - (fall > 0 ? fall : 0) - H[k]) * wgc;
       // Excavation roughness on the batter only, held well clear of the built
       // ribbon (t > ~0.25 is at least 3 m outside the outer verge edge) so it
       // can never lift terrain into the roadway.
-      H[k] += fbm2(wx * 0.085, wz * 0.085, 2, 2713) * 0.6
+      const rgh = fbm2(wx * 0.085, wz * 0.085, 2, 2713) * 0.6
         * smoothstep(0.25, 0.50, t) * (1 - t * t);
+      H[k] += cov > 0 ? rgh * (1 - cov) : rgh;
       const ai = k * 4 + 3;
       // ── the corridor mask has its own width, and that is the point of it.
       //
@@ -1990,8 +2751,32 @@ export class Terrain implements ITerrain {
       // mask keeps the road's own verge width while the BENCH goes wide.
       // `M` is `halfWidth` on the scalar path, so this is unchanged there.
       const Mw = variable ? Math.max(M + 2, (M + falloff) * fb) : Rw;
-      const mask = Math.round(255 * (1 - smoothstep(M * 0.6, Mw * 0.94, d)));
+      const mask = cov > 0
+        ? Math.round(255 * (1 - smoothstep(M * 0.6, Mw * 0.94, d)) * (1 - cov))
+        : Math.round(255 * (1 - smoothstep(M * 0.6, Mw * 0.94, d)));
       if (mask > D[ai]) D[ai] = mask;
+    }
+
+    // ── street venue: the graded bench is CITY pavement, not a dirt verge ──
+    // Painted CPU-side (code 4, the same poured-concrete family the quay
+    // uses) from the corridor mask that was just written, so the splat,
+    // `sampleSurface` grip and Scatter's authored-ground suppression all
+    // agree the strip between tarmac and parcels is paved town ground — the
+    // review read it as "bare dirt dunes between road and buildings".
+    // Existing paint (the quay band) is respected, RoadNetwork's later
+    // `paintSurface` calls overwrite where they overlap (sealed run-off wins
+    // at the tarmac edge), and covered (tunnel) stations already scaled
+    // their mask by (1 − cov), so the bore keeps natural ground. The shader
+    // side of the same fix (`pave` in terrainShade) feathers the rim below
+    // this threshold. Venue-gated: HARBOUR is null on every incumbent
+    // circuit, nothing here runs there, and probe97's arrays are untouched.
+    if (HARBOUR !== null) {
+      if (!this.surf) this.surf = new Uint8Array(cells);
+      const S = this.surf;
+      for (let k = 0; k < cells; k++) {
+        if (S[k] === 0 && D[k * 4 + 3] >= 96) S[k] = 4;
+      }
+      this.uploadSurf();
     }
 
     this.rebuildDerived();
@@ -2008,6 +2793,7 @@ export class Terrain implements ITerrain {
     const rain = this.ctx.env ? this.ctx.env.state.rain : 0;
     this.wet = damp(this.wet, rain, rain > this.wet ? 0.65 : 0.075, dt);
     this.material.setWeather(rain, this.wet, this.ctx.time);
+    if (this.waterMat) this.waterMat.setTime(this.ctx.time);
 
     // The camera rig runs after us, so this transform is one frame stale — the
     // tile AABB margin below absorbs that.
@@ -2185,5 +2971,12 @@ export class Terrain implements ITerrain {
     this.biomeTex.dispose();
     this.farTex.dispose();
     this.farDataTex.dispose();
+    this.surfTex.dispose();
+    for (const m of this.waterMeshes) {
+      this.object.remove(m);
+      m.geometry.dispose();
+    }
+    this.waterMeshes.length = 0;
+    if (this.waterMat) { this.waterMat.dispose(); this.waterMat = null; }
   }
 }

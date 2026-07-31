@@ -104,6 +104,18 @@ export const atmosphereUniforms: Record<string, THREE.IUniform> = {
   uCirrusScale: { value: 0.00013 },
   uCirrusDrift: { value: new THREE.Vector2() },
   uCirrusAmount: { value: 0.4 },
+  /**
+   * 0..1 — softens the horizontal banding both cloud layers produce at grazing
+   * elevations, where the review measured "hard horizontal cloud/haze bands
+   * radiating across the sun disc" on the street venue's menu frame. At 1 the
+   * cumulus horizon fade widens (the discrete shell planes are the bands — at
+   * a 7-degree view elevation four shells cross the frame as four stripes)
+   * and the cirrus layer trades its hard ridge threshold and sun-lobe blaze
+   * for wider, dimmer streaks. Written once, at Environment construction
+   * (street venues only); at the default 0 every expression it touches is an
+   * exact IEEE identity, so the four incumbent skies do not move.
+   */
+  uSkySoftBands: { value: 0 },
 
   // ── aerial perspective (also read by patched scene materials)
   /**
@@ -458,7 +470,15 @@ vec3 cloudsCumulus(vec3 rd, out float outT, out float dist) {
   phase += 0.30 * pow(max(-mu, 0.0), 4.0);
 
   float dh = uCloudThickness / float(CLOUD_SHELLS);
-  float horizonFade = smoothstep(0.014, 0.05, rd.y);
+  // The fade ceiling widens with uSkySoftBands: at grazing elevations the
+  // discrete shells stop overlapping and read as individual horizontal
+  // stripes — the banding the street venue's menu frame was flagged for, worst
+  // exactly where the low sun disc sits (~7 deg). Widening the fade to ~10 deg
+  // costs that venue some near-horizon deck (its authored cover is thin by
+  // design) and buys an unbanded sun. 0.05 + 0.13 * 0.0 is exactly 0.05, so
+  // incumbents keep their horizon bit for bit. (No back-quoted identifiers in
+  // this comment — it lives inside a JS template literal.)
+  float horizonFade = smoothstep(0.014, 0.05 + 0.13 * uSkySoftBands, rd.y);
 
   // One grouping sample at the mid-slab intersection covers the whole column.
   float tMid = (uCloudBase + 0.5 * uCloudThickness - uCamPos.y) / rd.y;
@@ -526,7 +546,11 @@ vec4 cloudsCirrus(vec3 rd) {
   p.y *= 0.19;                                    // streak along the wind
   float n = skyFbm(p, 4);
   float ridge = 1.0 - abs(n * 2.0 - 1.0);
-  float d = smoothstep(0.52, 0.94, ridge * (0.55 + 0.45 * skyFbm(p * 0.3, 2)));
+  // uSkySoftBands widens the ridge threshold (softer, broader streaks in
+  // place of hard-edged lines) and the alpha scale below thins them back to a
+  // comparable total coverage. At 0 both edits are exact identities.
+  float d = smoothstep(0.52 - 0.22 * uSkySoftBands, 0.94 + 0.06 * uSkySoftBands,
+                       ridge * (0.55 + 0.45 * skyFbm(p * 0.3, 2)));
   float mu = dot(rd, uSunDir);
   // Cirrus is optically thin (tau ~0.1-0.5, albedo ~0.5), so away from the sun
   // it is barely brighter than the sky behind it and only lights up in the
@@ -534,8 +558,12 @@ vec4 cloudsCirrus(vec3 rd) {
   // whole upper sky out to pale grey — and the isotropic 0.20 was still doing
   // that at a quarter of the sky. 0.09 with a stronger forward lobe: invisible
   // away from the sun, a bright fan near it, which is how cirrus actually behaves.
-  vec3 col = uCloudSunColor * (0.09 + 3.0 * pow(max(mu, 0.0), 7.0)) + uCloudSkyColor * 0.30;
-  return vec4(col, d * uCirrusAmount * smoothstep(0.026, 0.10, rd.y));
+  // The forward lobe is the term that turned the street venue's streaks into
+  // blazing bars ACROSS the sun disc (they also occlude the disc via the
+  // composite's transmittance), so uSkySoftBands takes 65% off it there.
+  vec3 col = uCloudSunColor * (0.09 + 3.0 * (1.0 - 0.65 * uSkySoftBands) * pow(max(mu, 0.0), 7.0))
+           + uCloudSkyColor * 0.30;
+  return vec4(col, d * uCirrusAmount * (1.0 - 0.35 * uSkySoftBands) * smoothstep(0.026, 0.10, rd.y));
 }
 `;
 
@@ -706,6 +734,7 @@ uniform float uCirrusY;
 uniform float uCirrusScale;
 uniform vec2 uCirrusDrift;
 uniform float uCirrusAmount;
+uniform float uSkySoftBands;
 uniform float uSkyKnee;
 uniform float uSkyKneeRange;
 
@@ -991,6 +1020,19 @@ vec3 aerialApply(vec3 inColor, vec3 vp) {
 
   vec3 Tr = exp(-uSigmaR * (uRayleighGain * hIntR));
   vec3 Tm = exp(-vec3(uSigmaM * hIntM));
+#ifdef HD_FLOOD_PARS
+  // Inside a tunnel bore there is no atmosphere on the path: the flood patch
+  // (Environment.ts) writes the fragment's in-bore occlusion into hdBoreOccG
+  // at opaque_fragment, before this runs. Pulling the transmittances to 1
+  // collapses the in-scatter terms below with them, so the bore keeps its
+  // darkness instead of filling with 100 m of warm marine haze — which is
+  // exactly what buried the luminaire pool cadence under one flat tan veil in
+  // the round-3 tunnel frame. hdBoreOccG is identically 0 on every incumbent,
+  // on the stadium venue and on every fragment outside the bore, making the
+  // mix an exact IEEE identity there.
+  Tr = mix(Tr, vec3(1.0), hdBoreOccG);
+  Tm = mix(Tm, vec3(1.0), hdBoreOccG);
+#endif
 
   vec3 sky = aerialSky(rd);
   // Mie forward scatter, as an actual Henyey-Greenstein lobe rather than a

@@ -73,6 +73,40 @@ import * as THREE from 'three';
 import type { GameContext, RoadSample, SurfaceSample } from '../core/types';
 import { SurfaceType, clamp, createSurfaceSample, lerp, TAU } from '../core/types';
 import { fbm, textures } from '../core/Textures';
+import { getCircuitVenue } from './circuits';
+
+/**
+ * ─── STREET-VENUE DETECTION ────────────────────────────────────────────────
+ *
+ * The harbour street circuit (`VenueProfile.street === true`) wants the exact
+ * OPPOSITE planting logic to the four incumbent venues: no oak/birch/pine
+ * forest, no hedgerow windbreaks, no roadside weed verge, no meadow carpet on
+ * the quay — and instead a regular palm avenue along the harbour front plus
+ * sparse Mediterranean planting (palms low, cypress on the hillsides).
+ *
+ * The read is DIRECT (circuits.ts has zero imports by design, so this import
+ * is one-way and cannot cycle — the same relationship Props.ts already has),
+ * evaluated ONCE at Scatter construction, and every branch keyed on it is
+ * therefore decided at boot. On the four incumbent circuits the flag is false,
+ * the two appended species carry zero weight, and every placement decision —
+ * every `ih()` call in every pass — is untouched, which is what keeps the
+ * shipped worlds bit-identical (probe97).
+ */
+function detectStreetVenue(): boolean {
+  try {
+    return getCircuitVenue().street === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Set from `detectStreetVenue()` at the top of the Scatter constructor, before
+ * any placement runs. Module-level rather than instance-level because the
+ * `SPECIES` weight closures — which are module data — read it: a species table
+ * per venue would duplicate eleven fields to change one.
+ */
+let STREET_VENUE = false;
 
 // ─────────────────────────────────────────────────────── module scratch state
 // Every one of these exists so that update() can run at 120 Hz without
@@ -1441,7 +1475,7 @@ class SourceBuilder {
 
 // ───────────────────────────────────────────────────────────────── species
 
-type TreeForm = 'broad' | 'conifer' | 'slim' | 'scrub' | 'dead';
+type TreeForm = 'broad' | 'conifer' | 'slim' | 'scrub' | 'dead' | 'palm';
 
 interface SpeciesDef {
   name: string;
@@ -1498,28 +1532,38 @@ const SPECIES: SpeciesDef[] = [
     bark: [0.95, 0.9, 0.86],
     leafRoot: [0.026, 0.042, 0.016], leafTip: [0.092, 0.158, 0.046],
     atlasCell: 0, bbCell: 0,   // lobed broadleaf sprig; broadleaf silhouette
-    weight: (alt, moist) => (1 - smooth(28, 82, alt)) * (0.35 + moist * 1.1) + 0.08,
+    weight: (alt, moist) => STREET_VENUE ? 0 : (1 - smooth(28, 82, alt)) * (0.35 + moist * 1.1) + 0.08,
   },
   {
     name: 'pine', form: 'conifer', height: 15.5, width: 7.9, trunkR: 0.36, shells: 8,
     bark: [0.82, 0.66, 0.58],
     leafRoot: [0.013, 0.024, 0.015], leafTip: [0.046, 0.086, 0.044],
     atlasCell: 2, bbCell: 2,   // conifer sprig; conifer silhouette
-    weight: (alt, moist) => 0.18 + smooth(18, 74, alt) * 1.5 * (1.15 - moist * 0.35),
+    weight: (alt, moist) => STREET_VENUE ? 0 : 0.18 + smooth(18, 74, alt) * 1.5 * (1.15 - moist * 0.35),
   },
   {
     name: 'birch', form: 'slim', height: 10.6, width: 6.1, trunkR: 0.21, shells: 5,
     bark: [1.48, 1.45, 1.36],
     leafRoot: [0.034, 0.052, 0.018], leafTip: [0.125, 0.172, 0.058],
     atlasCell: 1, bbCell: 1,   // serrated broadleaf; tall narrow silhouette
-    weight: (alt, moist) => (0.15 + moist * 1.15) * (1 - smooth(48, 105, alt)),
+    weight: (alt, moist) => STREET_VENUE ? 0 : (0.15 + moist * 1.15) * (1 - smooth(48, 105, alt)),
   },
   {
     name: 'scrub', form: 'scrub', height: 5.4, width: 6.8, trunkR: 0.27, shells: 6,
     bark: [0.88, 0.82, 0.72],
     leafRoot: [0.030, 0.034, 0.019], leafTip: [0.108, 0.106, 0.052],
     atlasCell: 3, bbCell: 3,   // compound leaf; low bushy silhouette
-    weight: (alt, moist) => 0.55 + (1 - moist) * 0.95,
+    // Kept on the street venue: dry scrub IS the Mediterranean maquis, and
+    // a hillside of nothing but cypress reads as a cemetery. Ramped up-slope
+    // so the town flat stays formal while the hill above it carries the
+    // continuous scrub breakup the first capture pass showed was missing.
+    // Round 3: the hillside bands visible over the fencing in 03/09 still
+    // read as bare mottled dirt — the maquis needs to start LOWER (the band
+    // in shot begins ~5 m above road grade, and the old smooth(8, 30) ramp
+    // was near zero exactly there) and carry more of the mix versus cypress.
+    weight: (alt, moist) => STREET_VENUE
+      ? 0.40 + (1 - moist) * 0.45 + smooth(4, 24, alt) * 0.85
+      : 0.55 + (1 - moist) * 0.95,
   },
   {
     name: 'snag', form: 'dead', height: 9.6, width: 5.5, trunkR: 0.33, shells: 0,
@@ -1528,9 +1572,45 @@ const SPECIES: SpeciesDef[] = [
     atlasCell: 0, bbCell: 0,   // bare: only the vertex tint distinguishes it
     // Deliberately rare. A bare trunk reads as a broken asset unless it is
     // clearly the exception, and the review counted three in one frame.
-    weight: () => 0.030,
+    // Zero on the street venue — a dead snag over the Casino gardens is wrong.
+    weight: () => STREET_VENUE ? 0 : 0.030,
+  },
+  // ─── STREET-VENUE SPECIES — APPEND ONLY (indices 0–4 are load-bearing:
+  //     placeWindbreaks hard-codes 0/2/3 and the skirt pass 1/2) ────────────
+  {
+    // Phoenix canariensis: bare curved bole, crown of arching pinnate fronds.
+    // The frond cards reuse foliage atlas cell 3 (the compound leaflets-up-a-
+    // rachis sprig, which IS a pinnate frond — see buildFern) and billboard
+    // cell 3, the wide-crown/thin-trunk silhouette, the closest of the four
+    // authored cells. Heights per the SPECIES docstring: 11.5 m base spans
+    // ~6.9–17.6 m across the instance-scale spread, which brackets a mature
+    // canariensis. Leaf reflectance stays inside the 8–16 % green family.
+    name: 'palm', form: 'palm', height: 11.5, width: 7.6, trunkR: 0.30, shells: 0,
+    bark: [0.98, 0.90, 0.78],
+    leafRoot: [0.022, 0.038, 0.016], leafTip: [0.082, 0.140, 0.048],
+    atlasCell: 3, bbCell: 3,
+    // Lattice palms keep to the low ground near the harbour; the avenue pass
+    // places the formal rows. Zero everywhere off the street venue, which is
+    // what makes the species free there (placeAll skips count-0 sources).
+    weight: (alt) => STREET_VENUE ? (1 - smooth(16, 45, alt)) * 0.55 : 0,
+  },
+  {
+    // Mediterranean cypress: the slim conifer form re-parameterised columnar
+    // and near-black-green. width 2.6 on the shared whorl builder yields the
+    // 5:1 column that reads as cypress at any distance; 9 tiers keep the
+    // silhouette solid. Conifer atlas/billboard cells (2) are the correct
+    // family — tall, narrow, dark.
+    name: 'cypress', form: 'conifer', height: 13.0, width: 2.6, trunkR: 0.20, shells: 9,
+    bark: [0.66, 0.56, 0.48],
+    leafRoot: [0.010, 0.019, 0.012], leafTip: [0.036, 0.062, 0.032],
+    atlasCell: 2, bbCell: 2,
+    // Hillsides above the town; nothing on the quay flat.
+    weight: (alt, moist) => STREET_VENUE ? smooth(10, 42, alt) * 1.7 * (1.1 - moist * 0.3) + 0.04 : 0,
   },
 ];
+
+/** Index of the palm entry above — the avenue pass plants directly into it. */
+const SP_PALM = 5;
 
 const smooth = (a: number, b: number, x: number): number => {
   const t = clamp((x - a) / (b - a), 0, 1);
@@ -1798,6 +1878,17 @@ export class Scatter {
   /** Caster band (see SC_BANDS) that covers the whole tree LOD1 fade. */
   private treeCastBand = SC_NBANDS - 1;
 
+  /** True on the harbour street venue. Mirror of the module flag, for `this.` reads. */
+  private readonly street: boolean = false;
+
+  /**
+   * Terrain's harbour ducks (contract seam 3), bound once at construction so
+   * the per-frame ring reseed does not re-typeof them. Null / -1e9 on every
+   * venue without a harbour, which keeps both tests inert.
+   */
+  private readonly harbourWater: ((x: number, z: number) => boolean) | null = null;
+  private readonly seaY: number = -1e9;
+
   // ── materials / geometry ownership ───────────────────────────────────
   private readonly mats: THREE.Material[] = [];
   private readonly geos: THREE.BufferGeometry[] = [];
@@ -1854,6 +1945,18 @@ export class Scatter {
 
   constructor(private ctx: GameContext) {
     this.object.name = 'scatter';
+
+    // Decided once, before any asset or placement work: every street branch in
+    // this file keys off this boolean, so the whole venue question is settled
+    // at construction time (see the note above `detectStreetVenue`).
+    STREET_VENUE = detectStreetVenue();
+    this.street = STREET_VENUE;
+    const hd = ctx.terrain as unknown as {
+      isHarbourWater?: (x: number, z: number) => boolean;
+      seaLevelY?: number;
+    };
+    this.harbourWater = typeof hd.isHarbourWater === 'function' ? hd.isHarbourWater.bind(ctx.terrain) : null;
+    this.seaY = typeof hd.seaLevelY === 'number' ? hd.seaLevelY : -1e9;
 
     this.extent = Math.max(200, ctx.terrain.extent);
     this.gridN = Math.max(1, Math.ceil((this.extent * 2) / TILE));
@@ -2053,6 +2156,11 @@ export class Scatter {
    * runs through a tunnel of trees and out into a clearing.
    */
   private treeCorridor(idx: number): number {
+    // On the street venue the swing is the WRONG instinct: an urban avenue is
+    // deliberately close and parallel, and the sealed envelope paint plus the
+    // barrier line do the keeping-out. A flat 3 m — the hedgerow floor — lets
+    // planting stand tight to the circuit the way the real quayside does.
+    if (this.street) return 3.0;
     const slow = this.splineNoise(idx, 34, 7);
     const fast = this.splineNoise(idx, 11, 23);
     return 4 + 15 * slow * slow + 4 * fast;
@@ -2366,6 +2474,37 @@ export class Scatter {
       // `flattenUp > 0 || flattenView > 0` / `translucency > 0` sets while
       // keeping the emitted source constant inside every family.
       if (standard && o.family !== 'solid') {
+        if (STREET_VENUE) {
+          // ── STREET-VENUE SPECULAR KILL (canopy / card / tuft) ────────────
+          //
+          // Verified against pass-03 frame 09 (s=3190, 10.5 h, orbit az 1.1):
+          // the scrub crown poking over the hill crest renders as a white
+          // chain-mail lattice — every leaf card catches the grazing-angle
+          // Schlick F90 = 1.0 lobe, which no roughness value can attenuate,
+          // and thousands of cards each contributing one white glint reads as
+          // foil. Same mechanism, and same fix, as the terrain master
+          // material's gTSpecK kill: `specularColorBlended` is the F0 of both
+          // the direct GGX lobe and the env/IBL term, `specularF90` is the
+          // grazing lobe. Dry Mediterranean scrub returns ~0 specular at
+          // every angle, so both are scaled to near-zero.
+          //
+          // Leaf transmission (the additive block below) is untouched — it is
+          // what makes backlit foliage read alive, and it is clamped.
+          //
+          // STREET_VENUE is decided ONCE at construction, before the first
+          // make(), so within a session the emitted source is still a pure
+          // function of the family and the program-cache contract holds. The
+          // branch is dead on every other venue: the incumbents' calibrated
+          // captures cannot move.
+          fr = fr.replace(
+            '#include <lights_physical_fragment>',
+            /* glsl */ `
+            #include <lights_physical_fragment>
+            material.specularColorBlended *= 0.04;
+            material.specularF90 *= 0.04;
+            `,
+          );
+        }
         {
           // Thin foliage has no meaningful geometric normal; bending it towards
           // world up (and a little towards the eye) is what turns a field of
@@ -2948,10 +3087,18 @@ export class Scatter {
     // Trunk height fraction below the canopy varies enormously by silhouette:
     // a scrub oak forks at knee height, a pine keeps a bare bole for a third of
     // its length.
-    const trunkFrac = sp.form === 'scrub' ? 0.36 : sp.form === 'slim' ? 0.58 : sp.form === 'conifer' ? 1 : 0.46;
+    const trunkFrac =
+      sp.form === 'scrub' ? 0.36
+      : sp.form === 'slim' ? 0.58
+      : sp.form === 'conifer' ? 1
+      : sp.form === 'palm' ? 0.88   // bare bole almost to the crown
+      : 0.46;
     const trunkH = h * trunkFrac;
-    const leanA = (rnd() - 0.5) * 0.16;
-    const leanB = (rnd() - 0.5) * 0.14;
+    // A palm bole carries a single graceful sweep rather than a broadleaf's
+    // slight wander, so its lean draw is amplified.
+    const leanMul = sp.form === 'palm' ? 1.5 : 1;
+    const leanA = (rnd() - 0.5) * 0.16 * leanMul;
+    const leanB = (rnd() - 0.5) * 0.14 * leanMul;
 
     const spine: number[] = [];
     const radii: number[] = [];
@@ -2963,10 +3110,13 @@ export class Scatter {
     // because a 19 m pine's rings are 2 m apart and would miss the flare
     // entirely if it were parameterised on `t`.
     const BURY = 0.22;
-    const rootR = sp.trunkR * (sp.form === 'dead' ? 2.4 : 3.0);
+    // A palm has no buttress: the base is a compact fibrous boss barely wider
+    // than the bole, so its flare factors are roughly half the broadleaf ones.
+    const palm = sp.form === 'palm';
+    const rootR = sp.trunkR * (palm ? 1.9 : sp.form === 'dead' ? 2.4 : 3.0);
     spine.push(0, -BURY - 0.30, 0); radii.push(rootR);
-    spine.push(0, -BURY + 0.16, 0); radii.push(sp.trunkR * 2.35);
-    spine.push(0, BURY + 0.02, 0); radii.push(sp.trunkR * 1.95);
+    spine.push(0, -BURY + 0.16, 0); radii.push(sp.trunkR * (palm ? 1.55 : 2.35));
+    spine.push(0, BURY + 0.02, 0); radii.push(sp.trunkR * (palm ? 1.35 : 1.95));
     const baseRings = 3;
     const boleTop = Math.max(trunkH, 1.4);
     for (let i = 0; i < rings; i++) {
@@ -2976,13 +3126,15 @@ export class Scatter {
       const x = leanA * h * (t * t * 0.9 + Math.sin(t * 3.1) * 0.12);
       const z = leanB * h * (t * t * 0.8 + Math.sin(t * 2.3 + 1.1) * 0.1);
       spine.push(x, y, z);
-      const taper = Math.pow(1 - t * 0.96, 0.85) * 0.86 + 0.14;
+      // Palm boles do not taper like timber: near-constant diameter with a
+      // slight narrowing where the newest growth is, at the crown.
+      const taper = palm ? 0.98 - t * 0.14 : Math.pow(1 - t * 0.96, 0.85) * 0.86 + 0.14;
       // Flare envelope stretched from 1.5 to 1.0 decay per metre and deepened.
       // The review asked for ~35 % of widening over the bottom 0.8 m: the bole
       // is 1.95 r at the ground line (y = BURY) and 1 + 0.95·e^-0.8 = 1.43 r at
       // 0.8 m above it, so it sheds 36 % over exactly that span, and the ratio
       // is independent of species because it is all in units of trunkR.
-      const flare = 1 + 0.95 * Math.exp(-(y - BURY) * 1.0);
+      const flare = 1 + (palm ? 0.32 : 0.95) * Math.exp(-(y - BURY) * (palm ? 1.4 : 1.0));
       radii.push(sp.trunkR * taper * flare);
     }
     const totRings = baseRings + rings;
@@ -2997,7 +3149,9 @@ export class Scatter {
       // doing this job right now, so the geometry has to carry the occlusion
       // itself or every trunk floats on the terrain.
       (t) => 0.34 + 0.66 * Math.min(1, Math.max(0, t - (tGround - 0.05)) * 5),
-      sp.bark, (t) => barkWind(t), this.barkTile, sp.form === 'dead',
+      // Palms cap the bole: the crown is a ring of cards, not a solid, so an
+      // open tube top would show its interior from any raised camera.
+      sp.bark, (t) => barkWind(t), this.barkTile, sp.form === 'dead' || palm,
     );
 
     // ── root spurs ───────────────────────────────────────────────────────
@@ -3007,7 +3161,7 @@ export class Scatter {
     // between them. Five short tapered tubes leaving the bole at the ground line
     // and diving under the surface give exactly that, for 5 × 3 × (4+1) = 75
     // vertices on the LOD0 mesh and nothing at all on LOD1 or the billboard.
-    if (lod === 0) {
+    if (lod === 0 && !palm) {   // palms have no radial buttress roots
       const spurs = sp.form === 'scrub' ? 4 : 5;
       const spurA0 = rnd() * TAU;
       for (let s = 0; s < spurs; s++) {
@@ -3054,7 +3208,8 @@ export class Scatter {
     // pass-09 blocker verbatim — "smooth cones with 2-4 needle-spikes
     // protruding from the tip". The whorl tiers and needle cards already do the
     // branch-read on a conifer; the stubs only ever showed as defects.
-    const branches = lod === 0 ? (sp.form === 'dead' ? 9 : sp.form === 'conifer' ? 0 : 5) : 0;
+    // PALMS GET NONE either: a palm is unbranched by definition.
+    const branches = lod === 0 ? (sp.form === 'dead' ? 9 : sp.form === 'conifer' || palm ? 0 : 5) : 0;
     for (let b = 0; b < branches; b++) {
       const t = sp.form === 'dead'
         ? 0.42 + (b / Math.max(1, branches - 1)) * 0.55 + (rnd() - 0.5) * 0.06
@@ -3170,6 +3325,122 @@ export class Scatter {
             dx * 0.55, 0.55, dz * 0.55,
             cardTintC * 0.98, cardTintC, cardTintC * 1.02,
             folWind(py) * 1.3,
+          );
+        }
+      }
+    } else if (palm) {
+      // ── palm crown: a rosette of arching frond cards ─────────────────────
+      // Modelled directly on `buildFern`'s parabolic frond loop — the atlas
+      // cell it uses (species 3, compound leaflets up a rachis) IS a pinnate
+      // palm frond, and its two-overlapping-cards-per-frond construction is
+      // exactly what a frond needs at this scale. Scaled to the canopy and
+      // sprung from the bole top instead of the ground.
+      //
+      // Cards ride the shared broad-stock card materials (cardL0/cardL1), so
+      // the species adds no program and no material; wind weight is continuous
+      // with the trunk's at crown height (the folWind rule), and the fronds —
+      // long soft levers off a rigid bole — take an extra multiplier on top.
+      const crownY = boleTop;
+      const cardTintP = clamp(leafLum(sp.leafTip) / ATLAS_LEAF_LUM, 0.25, 1.2);
+      // 12 live fronds at LOD0, 8 at LOD1 — the LOD1 fronds are larger so the
+      // crown silhouette holds to the billboard hand-off. Raised from 9/6:
+      // pass-02 frames (07, 08) showed the crowns reading as sparse crosses,
+      // with clear sky visible between fronds at any elevated angle. Cost is
+      // +6/+4 cards per palm and palms only exist on the street venue.
+      const fronds = lod === 0 ? 12 : 8;
+      for (let i = 0; i < fronds; i++) {
+        const fa = (i / fronds) * TAU + rnd() * 0.7;
+        const fdx = Math.cos(fa), fdz = Math.sin(fa);
+        const len = canopyR * (0.90 + rnd() * 0.38) * (lod === 0 ? 1 : 1.15);
+        // Row-stepped shade variants of the same leaflet shape, exactly as the
+        // broadleaf cards and the fern do.
+        const uvc = atlasCell(3 + (i % 4) * atlasCells, atlasCells, 0.03);
+        const u0 = uvc.u0, v0 = uvc.v0, du = uvc.du, dv = uvc.dv;
+        const droop = 0.62 + rnd() * 0.34;
+        // Two overlapping cards per frond along a parabolic axis: rises off
+        // the crown, arcs over, tip sags below the spring point.
+        for (let s2 = 0; s2 < 2; s2++) {
+          const t = 0.34 + s2 * 0.44;
+          const px = topX + fdx * len * t;
+          const pz = topZ + fdz * len * t;
+          const py = crownY + len * (0.80 * t - droop * t * t) + 0.12;
+          const size = len * (0.88 - s2 * 0.20);
+          addCard(
+            cardM, px, py, pz, size,
+            // Card "up" tips outward with t so the leaflets rake along the
+            // frond's own arc rather than all standing vertically.
+            fdx * (0.35 + t * 0.75) + (rnd() - 0.5) * 0.3,
+            1 - t * 0.55,
+            fdz * (0.35 + t * 0.75) + (rnd() - 0.5) * 0.3,
+            rnd() * 0.6,
+            u0, v0, du, dv,
+            fdx * 0.45, 0.8, fdz * 0.45,
+            // Greener than the near-neutral (1.02, 1.00, 0.94) it shipped
+            // with: with the dryness hue composed in, that neutral came out
+            // washed mint in the 17.6 h frames — the "washed-out frond
+            // albedo" finding. A real canariensis frond is a saturated
+            // mid-green; pulling red and especially blue down against the
+            // green channel restores the chroma without moving the value.
+            cardTintP * 0.90, cardTintP * 1.02, cardTintP * 0.72,
+            // 2.0–2.9× the trunk weight (was 1.25–1.8×): a palm frond is a
+            // long soft lever on a rigid bole and it visibly THRASHES in any
+            // real breeze — at the old weight the crown moved less than a
+            // broadleaf canopy and the whole tree read as frozen. The critic
+            // finding was "palm clusters stand rigid in a storm"; this is
+            // the palm half of the fix (the storm half scales uWindAmp with
+            // rain in update()).
+            folWind(py) * (2.0 + t * 0.9),
+          );
+        }
+      }
+      // ── top-fill: the crown seen from ABOVE ──────────────────────────
+      // Every frond card stands roughly on edge to an elevated camera, so in
+      // the vista/drone frames (07) the crown read as a bare asterisk of card
+      // edges around an empty centre. Two near-horizontal cards laid across
+      // the crown centre — both LODs, slightly domed and rolled 90° apart —
+      // give the rosette a filled core from any downward angle while staying
+      // edge-on (invisible) from the chase camera, where the arched fronds
+      // already carry the silhouette.
+      for (let i = 0; i < 2; i++) {
+        const ta = rnd() * TAU;
+        const tuvc = atlasCell(3 + (i % 4) * atlasCells, atlasCells, 0.03);
+        addCard(
+          cardM,
+          topX + (rnd() - 0.5) * 0.4, crownY + canopyR * 0.30 + i * 0.22, topZ + (rnd() - 0.5) * 0.4,
+          canopyR * (1.55 + rnd() * 0.25),
+          // Axis a touch off vertical so the two cards never z-fight and the
+          // fill catches a little directional light instead of shading flat.
+          Math.cos(ta) * 0.18, 1, Math.sin(ta) * 0.18,
+          i * (TAU * 0.25) + rnd() * 0.5,
+          tuvc.u0, tuvc.v0, tuvc.du, tuvc.dv,
+          0, 1, 0,
+          cardTintP * 0.90, cardTintP * 1.02, cardTintP * 0.72,
+          folWind(crownY) * 1.6,
+        );
+      }
+      // Dead-frond skirt under the crown, LOD0 only: the hanging thatch of
+      // browned fronds is half of what says "Phoenix canariensis" rather than
+      // "green lollipop", and it hides the card/bole junction from below.
+      if (lod === 0) {
+        for (let i = 0; i < 4; i++) {
+          const fa = (i / 4) * TAU + rnd() * 0.9;
+          const fdx = Math.cos(fa), fdz = Math.sin(fa);
+          const len = canopyR * (0.42 + rnd() * 0.22);
+          const uvc = atlasCell(3 + (i % 4) * atlasCells, atlasCells, 0.03);
+          const dl = 0.24 + rnd() * 0.10;   // dry-thatch value, well below the canopy
+          addCard(
+            cardM,
+            topX + fdx * len * 0.5, crownY - len * (0.55 + rnd() * 0.25), topZ + fdz * len * 0.5,
+            len * 0.9,
+            fdx * 0.9 + (rnd() - 0.5) * 0.3, -0.75, fdz * 0.9 + (rnd() - 0.5) * 0.3,
+            rnd() * 0.6,
+            uvc.u0, uvc.v0, uvc.du, uvc.dv,
+            fdx * 0.6, 0.45, fdz * 0.6,
+            dl * 1.30, dl * 1.02, dl * 0.55,
+            // Dead thatch swings more than it used to (0.5 → 0.85×): dry
+            // fronds are lighter than live ones and the skirt rustling under
+            // a still-ish crown is a big part of what sells palm wind.
+            folWind(crownY) * 0.85,
           );
         }
       }
@@ -3292,7 +3563,10 @@ export class Scatter {
     // These ride the same LOD0 card mesh, so they cost no extra draw call on
     // broadleaves and exactly one on conifers and snags (which now have a card
     // mesh anyway for their needle sprigs).
-    if (lod === 0) {
+    // No litter under palms: most stand on the paved quay, where a ring of
+    // woodland leaf-drift cards reads as a defect, and the dead-frond skirt
+    // already breaks the bole/ground line.
+    if (lod === 0 && !palm) {
       const litter = sp.form === 'scrub' ? 7 : 9;
       const litR = Math.max(0.55, sp.trunkR * 3.6);
       for (let i = 0; i < litter; i++) {
@@ -3374,6 +3648,30 @@ export class Scatter {
           // the trunk base.
           sy === 0 ? v0 : v0 + dv,
           tr, tg, tb, wind(py),
+        );
+      }
+      M.quad(base, base + 1, base + 2, base + 3);
+    }
+    // Palm only: a third, HORIZONTAL quad across the crown. The two crossed
+    // planes vanish from an elevated camera (the 07/08 "shattered green
+    // cross-shapes floating over the hill" finding is exactly a crossed-quad
+    // billboard seen from above), and palms line the harbour where every
+    // vista camera looks DOWN on them. The quad samples only the crown band
+    // of the cell (upper 45 %) so no trunk texels get laid flat, and it is
+    // gated on the palm form, which exists on the street venue alone — the
+    // incumbent circuits' billboards are byte-identical.
+    if (sp.form === 'palm') {
+      const cw = w * 1.05;
+      const cy2 = h * 0.87;
+      const vC0 = v0 + dv * 0.55, dvC = dv * 0.45;
+      const base = M.count;
+      for (let k = 0; k < 4; k++) {
+        const sx = k === 0 || k === 3 ? -1 : 1;
+        const sz = k < 2 ? -1 : 1;
+        M.v(
+          sx * cw, cy2, sz * cw, 0, 1, 0,
+          sx < 0 ? u0 : u0 + du, sz < 0 ? vC0 : vC0 + dvC,
+          tr, tg, tb, wind(cy2),
         );
       }
       M.quad(base, base + 1, base + 2, base + 3);
@@ -3557,7 +3855,14 @@ export class Scatter {
     // Budgets are *world totals*; the passes below concentrate them into the
     // ~2.2 km² that is ever actually rendered, so the visible density is roughly
     // 7× what these numbers divided by the map area would suggest.
-    this.placeRoadside(weedB, Math.round(13500 * d));
+    // ── STREET VENUE: the whole pass roster changes shape ──────────────
+    // Roadside dry-stalk weeds, hedgerow windbreaks and the forest-scale tree
+    // budget are the three most rural-reading things in this file, and all
+    // three are suppressed outright on the harbour circuit. What replaces them
+    // is the palm avenue (a deliberate, regular row — the one thing a lattice
+    // pass can never produce) and a sparse Mediterranean hillside mix, whose
+    // budget is a quarter of the forest's because a town is not a wood.
+    if (!this.street) this.placeRoadside(weedB, Math.round(13500 * d));
     // 19k trees over 16 km² was tuned for a far LOD that ended at 900 m. Now the
     // billboards reach 1.9 km the middle distance is visible, and at the old
     // budget it read as an even sprinkle — the horizon needs roughly the square
@@ -3568,10 +3873,30 @@ export class Scatter {
     // of its accept path), so the world total of tree instances comes out
     // slightly BELOW the old 30000 while the perceived clustering goes up —
     // clumps read denser than the same count evenly sprinkled.
-    this.placeTrees(treeB, bushB, Math.round(25500 * d), a);
-    this.placeWindbreaks(treeB, a);
-    this.placeRocks(rockB, Math.round(3600 * clamp(d, 0.4, 1.2)), a);
-    this.placeUndergrowth(bushB, fernB, Math.round(9000 * d), Math.round(6000 * d), a);
+    // Street tree budget 6500 → 12000: the first capture pass proved 6500
+    // spread over the (now diffuse — see forestMask) street mask leaves the
+    // hillside above the town reading as bare dirt. 12000 is still under
+    // half the forest budget — a town is not a wood — but it is enough for
+    // the maquis carpet plus the cypress accents to register at chase FOV.
+    // Street 12000 → 14500 in round 3: the diffuse forestMask floor and the
+    // lower scrub altitude ramp spread acceptance over more of the hillside,
+    // and at the old budget that spreading would have THINNED the bands the
+    // critic flagged instead of filling them. Still well under the 25500
+    // forest figure — a town is not a wood.
+    this.placeTrees(treeB, bushB, Math.round((this.street ? 14500 : 25500) * d), a);
+    if (!this.street) this.placeWindbreaks(treeB, a);
+    if (this.street) this.placePalmAvenue(treeB, a);
+    this.placeRocks(rockB, Math.round((this.street ? 2200 : 3600) * clamp(d, 0.4, 1.2)), a);
+    this.placeUndergrowth(
+      bushB, fernB,
+      // 6500 → 8000: low bush cover is the cheapest texture-breakup the
+      // 03/09 hillside bands can get, and it fills between the tree-pass
+      // scrub without adding canopy-height instances near the fencing.
+      Math.round((this.street ? 8000 : 9000) * d),
+      // No ferns on the Riviera hillside — they are the wet-woodland read.
+      this.street ? 0 : Math.round(6000 * d),
+      a,
+    );
 
     // ── trees: three LODs off one tile-sorted source ──────────────────
     for (let i = 0; i < SPECIES.length; i++) {
@@ -3590,7 +3915,14 @@ export class Scatter {
       // drops instances, and inside a closed stand there are now three times as
       // many trees inside the 98 m LOD0 sphere as there were on the old grid.
       const sp = SPECIES[i].name;
-      const cap0 = Math.min(src.count, Math.max(96, Math.ceil(src.count * 0.12)));
+      // The palm source is dominated by the AVENUE, which hugs the spline the
+      // way the weed layer does — the fraction of it inside a fade sphere is
+      // set by road length, not by area, so its caps take a much larger
+      // fraction than the lattice species'. An over-full batch silently drops
+      // instances, and a missing tooth in a formal palm row is exactly the
+      // kind of drop a player sees.
+      const isPalm = SPECIES[i].form === 'palm';
+      const cap0 = Math.min(src.count, Math.max(96, Math.ceil(src.count * (isPalm ? 0.35 : 0.12))));
       const b0 = new Batch(cap0, true);
       // LOD0 BARK DOES NOT CAST — LOD1 bark does it at every distance instead.
       // This is safe rather than a trade: `buildTree` draws both trunks from the
@@ -3612,7 +3944,7 @@ export class Scatter {
       b0.castMaxCascadeR = mCan1.depth ? 34 : Infinity;
       this.register(b0, src, a.lod.L0f, true);
 
-      const cap1 = Math.min(src.count, Math.max(200, Math.ceil(src.count * 0.32)));
+      const cap1 = Math.min(src.count, Math.max(200, Math.ceil(src.count * (isPalm ? 0.6 : 0.32))));
       const b1 = new Batch(cap1, true);
       // LOD1 is now the shadow source for everything past the near cascade, so
       // its bark and foliage both cast — see the block in `buildAssets` that
@@ -3733,6 +4065,16 @@ export class Scatter {
     this.ctx.terrain.sampleSurface(x, z, _surf);
     if (_surf.normal.y < minSlope) return false;
     if (_surf.height < minAlt || _surf.height > maxAlt) return false;
+    // ── Nothing grows in the harbour. Measured on pass-03: two scrub trees
+    // (all three LODs + billboard) stood IN the basin at y ≈ seaLevelY and a
+    // palm at 0.3 m over it — the "scrub blobs sitting on the sea at the
+    // horizon" in 13-casino-square. `SurfaceType.Water` below cannot catch
+    // them because the splat can misreport the shoreline; Terrain's published
+    // duck (contract seam 3) is the authority. Both facts are presence-gated
+    // — seaY is -1e9 and harbourWater null off the street venue, so this is
+    // provably inert on the incumbents.
+    if (_surf.height < this.seaY + 0.6) return false;
+    if (this.harbourWater !== null && this.harbourWater(x, z)) return false;
     const s = _surf.surface;
     if (s === SurfaceType.Water || s === SurfaceType.Asphalt || s === SurfaceType.Kerb) return false;
     // ── NOTHING grows inside a venue envelope. Not a bush, not a sapling.
@@ -3900,7 +4242,14 @@ export class Scatter {
         // the verge and lose the close planting that reads as enclosure — and it
         // would also break the density normalisation in pass 1 above, which does
         // not know about it.
-        const lim = clamp((4.5 + clear * 1.7) / Math.max(0.5, def.height * hScale0), 0.34, 1);
+        // Palms get a relaxed cap: an avenue palm is SUPPOSED to stand tall a
+        // few metres off the carriageway — that is the whole Riviera read —
+        // and at the broadleaf constants a 12 m palm 4 m out would be shrunk
+        // to a 4 m shrub. Palms only exist on the street venue, so the branch
+        // is inert everywhere else.
+        const lim = def.form === 'palm'
+          ? clamp((8.0 + clear * 2.6) / Math.max(0.5, def.height * hScale0), 0.55, 1)
+          : clamp((4.5 + clear * 1.7) / Math.max(0.5, def.height * hScale0), 0.34, 1);
         const scale = scale0 * lim;
         const hScale = hScale0 * lim;
         const yaw = ih(i, j, 8) * TAU;
@@ -4001,6 +4350,24 @@ export class Scatter {
   private forestMask(x: number, z: number): number {
     const bio = this.field(this.bioDensity, x, z);
     const m = smooth(0.44, 0.66, bio) * this.copseMask(x, z);
+    // STREET VENUE: maquis is a *carpet*, not copses. The near-binary copse
+    // mask is the right shape for temperate woodland — dense stands, bare
+    // gaps — but on the Riviera hillside it left the slopes above the town
+    // reading as bare dirt in every capture frame: the mask was ~0 across
+    // most of the hill and the whole (already quartered) street budget
+    // landed in a handful of clumps. A diffuse floor under the copse term
+    // gives the continuous dry-scrub texture breakup the hillside needs;
+    // the ragged() term keeps the floor's own acceptance from being a
+    // uniform sprinkle. Species weights still decide WHAT grows (scrub
+    // everywhere, cypress up-slope, palms low), and the sealed envelope
+    // paint plus treeCorridor keep all of it off the promenade.
+    if (STREET_VENUE) {
+      // 0.30 + 0.16·ragged → 0.36 + 0.20·ragged for round 3: the 03/09
+      // hillside bands still showed continuous bare ground between clumps.
+      // The floor lifts the diffuse acceptance ~20 %; the budget bump in
+      // placeAll funds it so the copse cores are not thinned to pay for it.
+      return Math.max(m, 0.36 + this.ragged(x, z) * 0.20);
+    }
     // Gallery forest. "No treeline following a watercourse" was a fair hit: the
     // drainage field only ever reached placement through `moisture`, which
     // decides *which* species goes where but not *whether* anything grows at
@@ -4107,12 +4474,139 @@ export class Scatter {
     }
   }
 
+  /**
+   * ─── PALM AVENUE — the harbour front's formal planting ──────────────────
+   *
+   * A spline-walking pass modelled on `placeRoadside`: every other pass here
+   * is a lattice, and a lattice can never produce a ROW, which is the one
+   * thing a promenade planting is. Street venue only (the caller gates it).
+   *
+   * WHERE: both quay-side stretches, found rather than hard-coded — a station
+   * qualifies when the harbour water surface lies within ~64 m to one side,
+   * read through Terrain's published duck (`isHarbourWater`, contract seam 3).
+   * That picks up the Quai des Etats-Unis run AND the pit straight along the
+   * basin without either being named. No duck → no avenue, degrade silently.
+   *
+   * HOW: a regular ~18 m pitch with only centimetres of jitter — real
+   * promenades are set out with a tape, and irregularity is what would make
+   * this read as scatter rather than as civic planting. Palms stand OUTSIDE
+   * the barrier line (lat = halfWidth + ~6.5–7.5 m, well past the 1.6 m
+   * street barrierOffset plus pavement), upright (no slope lean — they are
+   * planted in pits in level paving), and deliberately BYPASS `groundOk`:
+   * the quay deck is painted sealed, which is exactly what groundOk rejects,
+   * and here the sealed ground is the point. The pass does its own checks:
+   * not on the carriageway, not over water, flat, and above sea level.
+   *
+   * Determinism: every draw is `ih()` keyed on the station index; ~300
+   * stations × 2 sides at boot, a rounding error.
+   */
+  private placePalmAvenue(out: SourceBuilder[], a: BuiltAssets): void {
+    if (!this.harbourWater) return;
+    const isWater = this.harbourWater;
+    const seaY = this.seaY;
+
+    const road = this.ctx.road;
+    const rs = this.roadSample;
+    const len = Math.max(1, road.length);
+    // 12 m pitch: the first capture pass planted at 18 m and the avenue never
+    // registered in a single frame — at chase-camera FOV an 18 m rhythm puts
+    // one, maybe two boles in shot and they read as strays, not as a ROW.
+    // 12 m is the real Quai Albert I figure and puts 4–6 crowns in any
+    // along-quay framing, which is where "avenue" starts to exist.
+    const PITCH = 12;
+    const n = Math.max(2, Math.round(len / PITCH));
+    const def = SPECIES[SP_PALM];
+    const geo = a.trees[SP_PALM].lod0;
+
+    for (let i = 0; i < n; i++) {
+      road.sampleAt((i / n) * len, rs);
+      for (let side = 0; side < 2; side++) {
+        const sgn = side === 0 ? 1 : -1;
+        // Near-harbour test: water within ~96 m on THIS side of the road. The
+        // probe starts outside the carriageway so the water on the far side
+        // of a narrow quay never qualifies the wrong side. The window was
+        // 14–64 m in the first pass and the avenue came out nearly empty:
+        // where the pit straight runs a building row + paddock apron between
+        // tarmac and basin the water sits beyond 64 m, and the whole stretch
+        // silently disqualified. 10–96 m covers both quays and the pit
+        // straight without ever reaching across the ~180 m basin to qualify
+        // the town side.
+        let nearWater = false;
+        for (let dd = 10; dd <= 96; dd += 8) {
+          if (isWater(rs.position.x + rs.right.x * sgn * dd, rs.position.z + rs.right.z * sgn * dd)) {
+            nearWater = true;
+            break;
+          }
+        }
+        if (!nearWater) continue;
+
+        // Outside the barrier line: halfWidth + accumulated shoulder margin +
+        // ~6.5–7.5 m, with two fallback stand-offs (near 5.2 m / far 8.8 m).
+        // One fixed stand-off means one rejected sample (a kerb bulge, a
+        // local grade break) knocks a tooth out of the row — with the pitch
+        // this tight a *sliding* candidate keeps the rhythm unbroken and the
+        // row just breathes around the obstruction.
+        const latBase = rs.halfWidth + this.roadExtra;
+        const along = (ih(i, side, 402) - 0.5) * 1.8;
+        for (let c = 0; c < 3; c++) {
+          const off = c === 0 ? 6.5 + ih(i, side, 401) * 1.0 : c === 1 ? 5.2 : 8.8;
+          const lat = sgn * (latBase + off);
+          const px = rs.position.x + rs.right.x * lat + rs.tangent.x * along;
+          const pz = rs.position.z + rs.right.z * lat + rs.tangent.z * along;
+
+          if (road.isOnRoad(px, pz)) continue;
+          if (isWater(px, pz)) continue;
+          this.ctx.terrain.sampleSurface(px, pz, _surf);
+          if (_surf.surface === SurfaceType.Water) continue;
+          // The quay deck is flat and above the water; a steep or submerged
+          // sample means this candidate has left the promenade. 0.86 rather
+          // than 0.92: the quay deck carries a drainage crossfall and metre-
+          // scale grade breaks at the pit exits, and 0.92 (≈23°) was strict
+          // enough to eat whole stretches of an otherwise plantable row.
+          if (_surf.normal.y < 0.86) continue;
+          if (_surf.height < seaY + 0.3) continue;
+
+          // Civic planting is uniform stock: a tight scale band, no
+          // dwarfing. 0.96–1.16 × the 11.5 m species with the height draw on
+          // top spans ~10.6–14.8 m — the crowns must clear the armco and the
+          // hoardings by a full bole-length or the row reads as shrubbery.
+          const scale = 0.96 + ih(i, side, 403) * 0.20;
+          const hScale = scale * (0.96 + ih(i, side, 404) * 0.14);
+          // Near-upright: full random yaw plus a 0–2.8° lean about a random
+          // horizontal axis. Yaw alone left the row reading as clones in the
+          // round-2 frames — a palm bole is one strong curve, and with every
+          // instance dead vertical the curve apex sat at the same height down
+          // the whole row. A couple of degrees of planting tolerance is what
+          // a real surveyed avenue actually has, and it decorrelates the
+          // silhouettes without breaking the civic rhythm.
+          const leanAng = ih(i, side, 406) * 0.049;
+          const leanDir = ih(i, side, 407) * TAU;
+          _v.set(Math.cos(leanDir), 0, Math.sin(leanDir));
+          _q.setFromAxisAngle(_v, leanAng);
+          _q2.setFromAxisAngle(UP, ih(i, side, 405) * TAU);
+          _q.multiply(_q2);
+
+          out[SP_PALM].push(
+            px, _surf.height - 0.22 * scale, pz, _q,
+            scale, hScale, scale,
+            def.height * hScale * 0.55,
+            Math.max(geo.radius * scale, def.height * hScale * 0.55) * 1.1,
+          );
+          break;
+        }
+      }
+    }
+  }
+
   private placeRocks(out: SourceBuilder[], budget: number, a: BuiltAssets): void {
     const spacing = 18;
     const n = Math.ceil((this.extent * 2) / spacing);
     // Rocks fade out at ~320 m, so anything beyond that from the road can never
     // be drawn. Excluding it up front is what buys real density where it shows.
     const reach = 400;
+    // Street venue: a boulder on the promenade is a mistake. Rocks retreat to
+    // the hillside above the town; 3.2 m is the road-course verge figure.
+    const minClear = this.street ? 20 : 3.2;
     let weightSum = 0;
     for (let j = 0; j < n; j++) {
       for (let i = 0; i < n; i++) {
@@ -4120,7 +4614,7 @@ export class Scatter {
         const x = -this.extent + (i + ih(i, j, 22)) * spacing;
         const z = -this.extent + (j + ih(i, j, 23)) * spacing;
         const clear = this.roadClear(x, z);
-        if (clear > reach || clear < 3.2) continue;
+        if (clear > reach || clear < minClear) continue;
         weightSum += 1;
       }
     }
@@ -4136,7 +4630,7 @@ export class Scatter {
         const x = -this.extent + (i + ih(i, j, 22)) * spacing;
         const z = -this.extent + (j + ih(i, j, 23)) * spacing;
         const clear = this.roadClear(x, z);
-        if (clear > reach || clear < 3.2) continue;
+        if (clear > reach || clear < minClear) continue;
         // Rock likes what vegetation dislikes: steep, dry, exposed ground.
         if (!this.groundOk(x, z, 0.42, -1, 400)) continue;
         const steep = 1 - _surf.normal.y;
@@ -4227,7 +4721,10 @@ export class Scatter {
           : (0.05 + edge * 3.4 + copse * 0.40 + smooth(0.55, 0.18, moist) * 0.7 * (1 - copse))
             * (0.22 + thicket * 1.75);
         if (ih(i, j, 45) >= keep * bias) continue;
-        if (clear0 < (wantFern ? 3 : 1.9)) continue;
+        // Street venue: the first ~12 m off the tarmac is quay, pavement and
+        // building frontage — Props territory. A gorse tuft against the armco
+        // is the field-boundary read this venue exists to avoid.
+        if (clear0 < (wantFern ? 3 : this.street ? 12 : 1.9)) continue;
         if (!this.groundOk(x, z, wantFern ? 0.8 : 0.66, -0.4, 190)) continue;
 
         _v.copy(_surf.normal).lerp(UP, 0.35).normalize();
@@ -4441,7 +4938,12 @@ export class Scatter {
       hClass: [0.45, 0.95, 1.55],
       // 1.1 m clears RoadNetwork's SHOULDER_W hardcore and no more, so the sward
       // starts at the edge of the seal rather than a planting margin out.
-      minClear: 1.1, bury: 0.03, densityMul: 1,
+      // Street venue: the first metres are barrier, pavement and quay — meadow
+      // tufts against the armco are the single worst read this subsystem could
+      // produce on a harbour circuit, so cover starts past the barrier zone.
+      // (The sealed envelope paint rejects most of it anyway; this is the belt
+      // to that braces.)
+      minClear: this.street ? 2.6 : 1.1, bury: 0.03, densityMul: 1,
     }, 'grass.fine');
 
     if (a.swardGeo && tier !== 'low') {
@@ -4456,7 +4958,7 @@ export class Scatter {
         // 2.4 m rather than the fine ring's 1.1: a sward clump has a 0.86 m plan
         // radius scaled up to ~1.2 m, and the clearance test is on its *centre*,
         // so anything less and clumps overhang the sealed shoulder.
-        minClear: 2.4, bury: 0.06, densityMul: 1.35,
+        minClear: this.street ? 5.0 : 2.4, bury: 0.06, densityMul: 1.35,
       }, 'grass.sward');
     }
     this.gEnabled = this.rings.length > 0;
@@ -4490,7 +4992,19 @@ export class Scatter {
       if (this.roadClear(x, z) + this.roadExtra < rule.minClear) continue;
       // `cover` — the sward is what makes a circuit's mown run-off read as mown
       // rather than as bare dirt, so it is the one thing allowed to stand in it.
-      if (!this.groundOk(x, z, 0.6, -0.6, 400, true)) continue;
+      //
+      // EXCEPT on the street venue, where there is no mown run-off to keep: the
+      // whole envelope is sealed (asphaltRunoffSpeed 0), so the code-3 cover
+      // exception is withdrawn (`cover = false` rejects every painted code) and
+      // grass can only grow on genuinely natural hillside ground. The quay deck
+      // and anything at sea level are rejected outright through Terrain's
+      // harbour ducks — grass sprouting from the promenade paving to 100 m out
+      // was the recon's single worst predicted read for this circuit.
+      if (!this.groundOk(x, z, 0.6, -0.6, 400, !this.street)) continue;
+      if (this.street) {
+        if (_surf.height < this.seaY + 4.6) continue;
+        if (this.harbourWater !== null && this.harbourWater(x, z)) continue;
+      }
       // Meadow patchiness from drainage, the biome field, and a decorrelated
       // 90–180 m clump mask. Without the clump term every square metre of
       // grazeable ground gets the same acceptance probability and the result is a
@@ -4600,9 +5114,16 @@ export class Scatter {
     const u = this.u;
     u.uTime.value = ctx.time;
     u.uWindDir.value.set(Math.sin(env.windDirection), Math.cos(env.windDirection));
-    // 0.1 m of tip travel in dead air, ~0.75 m in a 9 m/s breeze, for a 10 m
-    // plant. Beyond that trees start to look like rubber.
-    u.uWindAmp.value = 0.1 + Math.min(env.windSpeed, 22) * 0.072;
+    // ~0.17 m of tip travel in dead air (≈0.3 m at the palm-frond weights,
+    // which is the "stills catch mid-pose variety" target from round 3 — at
+    // the old 0.1 floor a calm 17.6 h capture froze every crown within a few
+    // centimetres of rest pose and the critic read the vegetation as static
+    // geometry), ~0.8 m in a 9 m/s breeze, for a 10 m plant. Beyond that
+    // trees start to look like rubber. Rain multiplies the amplitude up to
+    // 1.8×: a storm without visible thrash in the vegetation was the "frozen
+    // in a storm" critic finding, and weather systems that raise `rain`
+    // without raising `windSpeed` must still read as weather.
+    u.uWindAmp.value = (0.17 + Math.min(env.windSpeed, 22) * 0.070) * (1 + env.rain * 0.8);
     // A slow global envelope on top of the in-shader travelling waves: gusts
     // come in sets, and the lulls are what make the gusts read.
     u.uGust.value = 0.55 + 0.45 * Math.sin(ctx.time * 0.17) * Math.sin(ctx.time * 0.061 + 1.3);

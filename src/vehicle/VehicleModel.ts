@@ -382,6 +382,15 @@ const MW_DISC = 2;
 const MW_HUB = 3;
 /** Dark anodised rim barrel — without it the wheel is a bright dish with no depth. */
 const MW_BARREL = 4;
+/**
+ * Smooth sidewall rubber — its OWN slot, map-free. The tyre texture is tread
+ * blocks over its entire 0..1 v range, and the single-revolve tyre mapped the
+ * sidewall into v 0.88..1.42 / 0.12..−0.42, which RepeatWrapping folded straight
+ * back into the tread pattern: knobby blocks all over the sidewall face, read
+ * three times as "off-road donuts". A real sidewall is smooth carbon-black
+ * rubber; the moulded rib and the modelled shoulders carry the silhouette.
+ */
+const MW_WALL = 5;
 
 // ── lamp material slots ─────────────────────────────────────────────────────
 const ML_HOUSING = 0;
@@ -394,6 +403,14 @@ const ML_REVERSE = 6;
 const ML_BEZEL = 7;
 /** Tail reflector — a fluted red-tinted cup, NOT the headlamp's mirror. */
 const ML_TAIL_REFL = 8;
+/**
+ * Headlamp OUTER cover pane — same glass as ML_LENS by day, but it never goes
+ * emissive. The night frame used to drive the whole cover quad at
+ * emissiveIntensity 1.6, which is exactly the "giant flat glowing quad" read:
+ * a real lamp glows from the projector elements behind a clear cover, so the
+ * emissive night state now lives on the projector lenses and LED ring only.
+ */
+const ML_COVER = 9;
 
 // ═══════════════════════════════════════════════════════ tiny helpers
 
@@ -3129,19 +3146,25 @@ function addMirrors(S: Surf, glass: Surf): void {
   for (const sx of [-1, 1]) {
     const baseZ = 0.285;
     const bx = (flankX(baseZ, 0.442) - 0.014) * sx;
+    // WAVE 4 — probe-measured "antenna-stick" fix. The old arm reached 98 mm
+    // sideways as a 20×13 mm rod before the pod started at +150 mm: at chase
+    // distance that is a one-to-two-pixel line with a blob on the end, which
+    // is exactly the outrigger read in shots 01/03/08/09. A production mirror
+    // sits on a SHORT cast pedestal: the pod now starts 62 mm off the skin and
+    // the mount is a wide flat blade (36×10 mm section over a 40 mm run) that
+    // merges into a larger door-skin fairing, so from any distance the
+    // silhouette is housing-plus-foot, never rod-plus-lollipop.
     const stalk: THREE.Vector3[] = [
-      new THREE.Vector3(bx, 0.452, baseZ),
-      new THREE.Vector3(bx + sx * 0.048, 0.468, baseZ + 0.008),
-      new THREE.Vector3(bx + sx * 0.098, 0.486, baseZ + 0.014),
+      new THREE.Vector3(bx, 0.448, baseZ),
+      new THREE.Vector3(bx + sx * 0.026, 0.466, baseZ + 0.004),
+      new THREE.Vector3(bx + sx * 0.052, 0.482, baseZ + 0.008),
     ];
     const up: THREE.Vector3[] = [new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 1, 0)];
-    // Aerofoil-section stalk in dark satin, plus a fairing where it grows out of
-    // the A-pillar base, so it reads as a moulded arm rather than a stick.
-    addSweep(S, stalk, up, roundRect(0.020, 0.013, 0.008, 2), MS_TRIM, true, true);
-    addBoxM(S, new THREE.Matrix4().makeTranslation(bx + sx * 0.012, 0.452, baseZ), 0.020, 0.024, 0.048, MS_TRIM, 2);
+    addSweep(S, stalk, up, roundRect(0.036, 0.010, 0.008, 2), MS_TRIM, true, true);
+    addBoxM(S, new THREE.Matrix4().makeTranslation(bx + sx * 0.010, 0.446, baseZ), 0.026, 0.030, 0.056, MS_TRIM, 2);
 
-    const cx = bx + sx * 0.150;
-    const cy = 0.497;
+    const cx = bx + sx * 0.108;
+    const cy = 0.494;
     // Teardrop pod: full section at the glass, drawn out and dropped forward so
     // the silhouette is a raindrop rather than a box on a stick.
     const zBack = baseZ - 0.048;
@@ -3152,7 +3175,10 @@ function addMirrors(S: Surf, glass: Surf): void {
       const t = i / NM;
       const zz = lerp(zBack, zFront, t);
       const scale = 1 - 0.62 * Math.pow(t, 1.9);
-      const rr = roundRect(0.062 * scale, 0.042 * scale, 0.018 * scale + 0.004, LOD.detailed ? 3 : 1);
+      // Pod grown 62×42 → 080×050 half-section: with the arm shortened the
+      // housing carries the silhouette, and at 124 mm wide it was toy-scale
+      // against a 1.9 m door. 160 mm is a real muscle-car pod.
+      const rr = roundRect(0.080 * scale, 0.050 * scale, 0.020 * scale + 0.004, LOD.detailed ? 3 : 1);
       const ring: number[][] = [];
       for (const p of rr) ring.push([cx + p[0], cy + p[1] - t * t * 0.014, zz, t, 0]);
       shellRings.push(ring);
@@ -3182,7 +3208,7 @@ function addMirrors(S: Surf, glass: Surf): void {
       );
     }
     // indicator repeater strip on the outboard flank of the pod
-    addBox(S, cx + sx * 0.058, cy - 0.020, baseZ - 0.004, 0.008, 0.008, 0.038, MS_BRIGHT, 2);
+    addBox(S, cx + sx * 0.074, cy - 0.022, baseZ - 0.004, 0.008, 0.008, 0.038, MS_BRIGHT, 2);
   }
 }
 
@@ -3372,14 +3398,15 @@ function addHeadlights(S: Surf): void {
       up.push(new THREE.Vector3(0, 1, 0));
     }
     addSweep(S, blade, up, [[-0.007, 0], [0.007, 0], [0.007, 0.013], [-0.007, 0.013]], ML_LED, true, true);
-    // outer cover lens
+    // outer cover lens — ML_COVER, not ML_LENS: clear glass that stays clear
+    // at night while the projector lenses and LED ring behind it do the glowing.
     const cov = roundRect(0.176, 0.060, 0.036, 3);
     const covC = [cx, cy, faceZF(cx, cy) + 0.004, 0.5, 0.5];
     for (let i = 0; i < cov.length; i++) {
       const j = (i + 1) % cov.length;
       const A = [cx + cov[i][0], cy + cov[i][1], faceZF(cx + cov[i][0], cy + cov[i][1]) - 0.002, 0, 0];
       const B = [cx + cov[j][0], cy + cov[j][1], faceZF(cx + cov[j][0], cy + cov[j][1]) - 0.002, 1, 0];
-      S.tri(A, B, covC, ML_LENS);
+      S.tri(A, B, covC, ML_COVER);
     }
   }
 }
@@ -3485,7 +3512,11 @@ function buildWheelGeometry(front: boolean): { surf: Surf; caliper: Surf } {
   // ── tyre: half section mirrored, bulging sidewall + treaded band ──────────
   // Radius must climb monotonically from the bead to the tread; the *bulge* is
   // axial, which is what a loaded sidewall actually does.
-  const prof: number[] = [];
+  // THREE revolves, not one: the sidewalls carry MW_WALL (smooth rubber, no
+  // map — see the slot comment) and only the crown band carries the treaded
+  // MW_TYRE material. The boundary points are shared so the silhouette is the
+  // same closed profile as before; the material seam lands on the modelled
+  // shoulder edge, where a real tyre's tread actually ends.
   const sidewall: [number, number][] = [
     [-hw * 0.78, rimR - 0.004],
     [-hw * 0.96, rimR + 0.012],
@@ -3495,7 +3526,6 @@ function buildWheelGeometry(front: boolean): { surf: Surf; caliper: Surf } {
     [-hw * 0.88, R - 0.009],
     [-hw * 0.66, R - 0.001],
   ];
-  for (const [x, r] of sidewall) prof.push(x, r);
   // Tread band with two MODELLED circumferential grooves. The normal map alone
   // gave the band no silhouette, which is a large part of why the tyres read as
   // "flat-sided black tori": a real tyre breaks the light along the crown, and
@@ -3527,25 +3557,31 @@ function buildWheelGeometry(front: boolean): { surf: Surf; caliper: Surf } {
       [hw * 0.24, R + TREAD_PROUD * 0.82],
       [hw * 0.44, R + 0.0015],
     ];
-  for (const [x, r] of tread) prof.push(x, r);
-  for (let i = sidewall.length - 1; i >= 0; i--) prof.push(-sidewall[i][0], sidewall[i][1]);
+  // Inboard sidewall: bead to shoulder. v values are irrelevant on the map-free
+  // wall material but must exist one-per-point (addRevolveX reads vAt[k]).
+  {
+    const p: number[] = [];
+    for (const [x, r] of sidewall) p.push(x, r);
+    addRevolveX(S, p, SEG, MW_WALL, { uRep: 5, vScale: 1, vAt: [1.42, 1.30, 1.18, 1.08, 1.00, 0.94, 0.88] });
+  }
+  // Tread band, bridged to both shoulder points so the profile stays closed.
   // V is placed by hand so the moulded circumferential grooves and both
   // shoulders land where the tyre texture actually draws them.
-  const treadV = LOD.detailed
-    ? [
-      1.42, 1.30, 1.18, 1.08, 1.00, 0.94, 0.88,
-      0.70, 0.62, 0.60, 0.56, 0.54, 0.50, 0.46, 0.44, 0.40, 0.38, 0.30,
-      0.12, 0.06, 0.00, -0.08, -0.18, -0.30, -0.42,
-    ]
-    // One entry PER PROFILE POINT. `addRevolveX` reads `vAt[k]` for k < n and a
-    // short list silently writes NaN into the uv buffer — which is what the seed
-    // sweep caught here: 19 profile points against 17 v values.
-    : [
-      1.42, 1.30, 1.18, 1.08, 1.00, 0.94, 0.88,
-      0.70, 0.62, 0.50, 0.38, 0.30,
-      0.12, 0.06, 0.00, -0.08, -0.18, -0.30, -0.42,
-    ];
-  addRevolveX(S, prof, SEG, MW_TYRE, { uRep: 5, vScale: 1, vAt: treadV });
+  {
+    const p: number[] = [-hw * 0.66, R - 0.001];
+    for (const [x, r] of tread) p.push(x, r);
+    p.push(hw * 0.66, R - 0.001);
+    const treadV = LOD.detailed
+      ? [0.88, 0.70, 0.62, 0.60, 0.56, 0.54, 0.50, 0.46, 0.44, 0.40, 0.38, 0.30, 0.12]
+      : [0.88, 0.70, 0.62, 0.50, 0.38, 0.30, 0.12];
+    addRevolveX(S, p, SEG, MW_TYRE, { uRep: 5, vScale: 1, vAt: treadV });
+  }
+  // Outboard sidewall: shoulder back down to the bead (mirror of the inboard).
+  {
+    const p: number[] = [];
+    for (let i = sidewall.length - 1; i >= 0; i--) p.push(-sidewall[i][0], sidewall[i][1]);
+    addRevolveX(S, p, SEG, MW_WALL, { uRep: 5, vScale: 1, vAt: [0.12, 0.06, 0.00, -0.08, -0.18, -0.30, -0.42] });
+  }
 
   // ── rim barrel (seen from the inside, through the spokes) ─────────────────
   const barrel: number[] = [
@@ -3572,10 +3608,10 @@ function buildWheelGeometry(front: boolean): { surf: Surf; caliper: Surf } {
       hw * 1.032, rimR + 0.086,
       hw * 0.998, rimR + 0.100,
     ];
-    addRevolveX(S, ribProf, Math.max(LOD.detailed ? 20 : 12, SEG >> 1), MW_TYRE, { uRep: 4, vScale: 1 });
+    addRevolveX(S, ribProf, Math.max(LOD.detailed ? 20 : 12, SEG >> 1), MW_WALL, { uRep: 4, vScale: 1 });
     const mirrored: number[] = [];
     for (let i = ribProf.length - 2; i >= 0; i -= 2) mirrored.push(-ribProf[i], ribProf[i + 1]);
-    addRevolveX(S, mirrored, Math.max(LOD.detailed ? 20 : 12, SEG >> 1), MW_TYRE, { uRep: 4, vScale: 1, inward: true });
+    addRevolveX(S, mirrored, Math.max(LOD.detailed ? 20 : 12, SEG >> 1), MW_WALL, { uRep: 4, vScale: 1, inward: true });
   }
 
   // Valve stem, in the barrel between two spokes. 12 mm of geometry, called out
@@ -3639,8 +3675,11 @@ function buildWheelGeometry(front: boolean): { surf: Surf; caliper: Surf } {
       // a touch of twist, and a concave dish out to the rim flange
       const ang = base + (1 - t) * 0.085;
       const x = lerp(-hw * 0.20, hw * 0.62, Math.pow(t, 1.25));
-      // tangential half-width must stay well inside the 36° spoke pitch
-      const halfW = Math.min(lerp(0.016, 0.052, Math.pow(t, 0.8)), r * 0.40);
+      // tangential half-width must stay well inside the 36° spoke pitch.
+      // Widened ~15% for pass 01 ("narrow spoke gaps in the rim mesh"): the
+      // gaps between blades were wider than the blades themselves, which is
+      // half of why the wheel read see-through.
+      const halfW = Math.min(lerp(0.019, 0.059, Math.pow(t, 0.8)), r * 0.44);
       const halfT = lerp(0.017, 0.009, t);
       const ring: number[][] = [];
       const sect = roundRect(halfW, halfT, Math.min(halfW, halfT) * 0.55, 2);
@@ -3893,7 +3932,10 @@ function buildSteeringWheel(): Surf {
       new THREE.Vector3(Math.cos(a) * r1, -0.002, Math.sin(a) * r1),
     ];
     const U = [new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 1, 0)];
-    addSweep(S, A, U, roundRect(0.026, 0.010, 0.006, 2), MI_CAGE, true, true);
+    // Satin gunmetal, not powder-coat cage black: at cockpit-camera distance the
+    // spokes are the one place the wheel can show a metal identity against the
+    // leather rim — "brushed-metal spokes" is a named critic ask.
+    addSweep(S, A, U, roundRect(0.026, 0.010, 0.006, 2), MI_METAL, true, true);
   }
   // hub / airbag boss
   const boss: number[][][] = [];
@@ -3904,16 +3946,19 @@ function buildSteeringWheel(): Surf {
     for (const p of rr) ring.push([p[0], -0.020 + t * 0.032, p[1], t, 0]);
     boss.push(ring);
   }
+  // Dark moulded centre pad, NOT leather: sharing the espresso hide slot made
+  // the hub render as one big beige slab filling the middle of the cockpit
+  // frame ("smooth beige torus with flat grey slab spokes").
   for (let i = 0; i < boss.length - 1; i++) {
     const a = boss[i];
     const b = boss[i + 1];
     for (let j = 0; j < a.length; j++) {
       const j2 = (j + 1) % a.length;
-      S.quad(a[j2], a[j], b[j], b[j2], MI_LEATHER);
+      S.quad(a[j2], a[j], b[j], b[j2], MI_PLASTIC);
     }
   }
   const top = boss[boss.length - 1];
-  for (let j = 1; j < top.length - 1; j++) S.tri(top[0], top[j + 1], top[j], MI_LEATHER);
+  for (let j = 1; j < top.length - 1; j++) S.tri(top[0], top[j + 1], top[j], MI_PLASTIC);
   // paddle shifters
   for (const sx of [-1, 1]) {
     addBoxM(
@@ -3922,8 +3967,9 @@ function buildSteeringWheel(): Surf {
       0.014, 0.048, 0.006, MI_CARBON, 2,
     );
   }
-  // markers at 12 o'clock
-  addBox(S, 0, 0.006, RIM - 0.002, 0.014, 0.004, 0.010, MI_METAL, 2);
+  // 12-o'clock centre marker: red stitching-band material, the classic race-car
+  // rim stripe — one small hue accent that instantly reads "steering wheel".
+  addBox(S, 0, 0.006, RIM - 0.002, 0.014, 0.004, 0.010, MI_BELT, 2);
   return S;
 }
 
@@ -4243,10 +4289,15 @@ function buildCockpit(): Cockpit {
     new THREE.Matrix4().makeTranslation(0, 0.650, 0.010).multiply(new THREE.Matrix4().makeRotationX(-0.10)),
     0.125, 0.036, 0.014, MI_PLASTIC, 3,
   );
+  // Mirror FACE: dark plastic, NOT interior metal. The metal slot on this
+  // rear-facing plate was the mystery object in every night chase frame — a
+  // uniform glowing white rectangle floating in the rear screen (the plate
+  // caught the cabin fill + probe as one specular slab). A real mirror seen
+  // from behind the car at night is dark glass.
   addBoxM(
     S,
     new THREE.Matrix4().makeTranslation(0, 0.650, -0.006).multiply(new THREE.Matrix4().makeRotationX(-0.10)),
-    0.118, 0.030, 0.003, MI_METAL, 2,
+    0.118, 0.030, 0.003, MI_PLASTIC, 2,
   );
 
   // ── sill plates ───────────────────────────────────────────────────────────
@@ -4612,7 +4663,8 @@ const RS_HEAD = 4;
 /** MS_* → RS_*. gap / trim / carbon all become the one dark structural black. */
 const RIVAL_SHELL_REMAP = [RS_PAINT, RS_DARK, RS_DARK, RS_DARK, RS_BRIGHT];
 /** MW_* → 0 = alloy-ish metal, 1 = rubber. Two draw calls for 28 wheels. */
-const RIVAL_WHEEL_REMAP = [0, 1, 0, 0, 0];
+// MW_ALLOY/DISC/HUB/BARREL → rival alloy; MW_TYRE and MW_WALL → rival rubber.
+const RIVAL_WHEEL_REMAP = [0, 1, 0, 0, 0, 1];
 
 /**
  * Lamp MASSES for a rival, in place of the hero's modelled assemblies.
@@ -4838,6 +4890,13 @@ export interface CarMaterialPool {
   caliper: THREE.Material[];
   wing: THREE.Material;
   instrument: THREE.Material;
+  /**
+   * Optional textured faces for the instrument binnacle dials and the centre
+   * screen (a locally-built CanvasTexture — see the constructor). When absent
+   * the cluster falls back to the bare emissive rings, so callers without a
+   * pool (menu preview, tooling) still build.
+   */
+  dialFace?: THREE.Material;
 }
 
 export interface CarBuild {
@@ -5117,11 +5176,12 @@ function buildShadowProxy(sh: Shell): THREE.BufferGeometry {
   }
 
   // ── rear wing: a plate at mid-travel. The real element swings 75 mm and 15°
-  // under active aero; the shadow of a 0.245 m chord on a boot lid does not
+  // under active aero; the shadow of a 0.21 m chord on a boot lid does not
   // survive that distinction, and giving it its own caster would cost four more
-  // shadow draw calls to say the same thing.
+  // shadow draw calls to say the same thing. Position tracks the pass-01 wing
+  // move to the decklid: base = deck + 0.062, plus ~38 mm of mid-travel.
   {
-    const hx = 0.545, wy = 0.598, hy = 0.024, wz = -1.985, hz = 0.11;
+    const hx = 0.545, wy = surfaceTopY(-1.83) + 0.100, hy = 0.024, wz = -1.83, hz = 0.105;
     const V: number[][] = [
       [-hx, wy - hy, wz - hz], [hx, wy - hy, wz - hz], [hx, wy + hy, wz - hz], [-hx, wy + hy, wz - hz],
       [-hx, wy - hy, wz + hz], [hx, wy - hy, wz + hz], [hx, wy + hy, wz + hz], [-hx, wy + hy, wz + hz],
@@ -5438,8 +5498,15 @@ function buildHeroWing(): Surf {
         // the trailing edge, which is where the section actually has curvature
         const cx2 = 0.5 + 0.5 * Math.cos(a);
         const th = 0.115 * Math.sin(Math.PI * Math.pow(cx2, 0.72)) * (a < Math.PI ? 1 : -0.62);
-        const zc2 = (cx2 - 0.45) * 0.245 * chordScale;
-        ring.push([x, (th - 0.10 * cx2 * cx2) * 0.22 * chordScale + zc2 * AOA, zc2, t, s]);
+        // Chord back UP 0.210 -> 0.255 and thickness factor 0.22 -> 0.15:
+        // the round-2 frames still read the element as "scaffold pipe", and
+        // the measured reason is aspect — 21 cm of chord against ~5 cm of
+        // section depth is 4:1, which from the rear 3/4 (where the chord
+        // foreshortens) presents as a rounded bar. 25.5 cm against ~3.4 cm is
+        // 7.5:1: a plank with a visibly flat upper surface and a thin
+        // trailing edge, which is what a wing profile IS on camera.
+        const zc2 = (cx2 - 0.45) * 0.255 * chordScale;
+        ring.push([x, (th - 0.10 * cx2 * cx2) * 0.15 * chordScale + zc2 * AOA, zc2, t, s]);
       }
       rings.push(ring);
     }
@@ -5491,9 +5558,16 @@ function buildHeroWing(): Surf {
       const NN = 7;
       for (let i = 0; i <= NN; i++) {
         const t = i / NN;
+        // Base raised −0.094 -> −0.050: the mount is now measured off the real
+        // deck (element plane 62 mm above it, see buildHeroCar), so a 94 mm
+        // drop would bury half the blade inside the boot lid. The arc now runs
+        // plate-top to element in the visible 50 mm.
+        // Base dropped −0.050 -> −0.080 in lockstep with the taller mount
+        // (element plane now 92 mm over the deck): the plate must stay seated
+        // ON the paint, so the visible blade grows from 50 to 80 mm.
         neck.push(new THREE.Vector3(
           sx * lerp(0.400, 0.430, t),
-          lerp(-0.094, 0.030, t) + Math.sin(t * Math.PI) * 0.014,
+          lerp(-0.080, 0.030, t) + Math.sin(t * Math.PI) * 0.012,
           lerp(0.104, -0.020, t * t),
         ));
         nUp.push(new THREE.Vector3(1, 0, 0));
@@ -5502,17 +5576,25 @@ function buildHeroWing(): Surf {
       // as a floating paddle (shot 09 — critics took the endplate for a wing
       // mirror on a stalk). A real swan-neck is a forged blade ~40×18 mm.
       addSweep(S, neck, nUp, roundRect(0.040, 0.018, 0.008, 2), MS_CARBON, true, true);
-      // base plate sitting on the deck (deck top is y ≈ 0.502 world here)
-      addBoxM(S, new THREE.Matrix4().makeTranslation(sx * 0.400, -0.101, 0.098), 0.050, 0.009, 0.064, MS_CARBON, 3);
+      // base plate seated on the deck: centre 85 mm under the element plane (deck + 7 mm at rest),
+      // so its top face rides a few millimetres proud of the lid
+      addBoxM(S, new THREE.Matrix4().makeTranslation(sx * 0.400, -0.085, 0.098), 0.050, 0.009, 0.064, MS_CARBON, 3);
 
       // Endplate: a real profile — swept-back leading edge, cropped lower
       // trailing corner — rather than a rectangular tab.
+      // Shrunk ~20% in both axes for pass 01: at 0.29 × 0.17 m the plate seen
+      // edge-on from the side was a solid black mass off the tail — the
+      // critics' "cone-shaped end caps". At 0.24 × 0.13 m it reads as a plate
+      // bracketing the element, not a lump hanging past it.
       const ep: [number, number][] = [
-        [0.150, -0.055], [0.150, 0.052], [0.052, 0.086], [-0.098, 0.078],
-        [-0.140, 0.030], [-0.140, -0.052], [-0.060, -0.086], [0.086, -0.086],
+        [0.122, -0.042], [0.122, 0.040], [0.044, 0.066], [-0.080, 0.060],
+        [-0.114, 0.024], [-0.114, -0.040], [-0.050, -0.066], [0.070, -0.066],
       ];
-      const x0 = sx * (span - 0.004);
-      const x1 = sx * (span + 0.005);
+      // 9 mm -> 14 mm plate thickness: edge-on from the side the old plate was
+      // a sub-pixel sliver whose swept outline aliased into the "antenna
+      // spikes" / "mangled cones" read. A show-car endplate is a fat sandwich.
+      const x0 = sx * (span - 0.006);
+      const x1 = sx * (span + 0.008);
       for (let i = 0; i < ep.length; i++) {
         const j = (i + 1) % ep.length;
         const A = [x0, ep[i][1], ep[i][0], 0, 0];
@@ -5558,9 +5640,9 @@ function heroFallbackPool(paintColor: THREE.ColorRepresentation): CarMaterialPoo
     shell: five,
     glass: [g, g, g, g, g],
     interior: [d, d, d, d, d, d, d, d],
-    lamp: [d, d, g, d, d, g, d, d, d],
-    wheel: [d, d, d, d, d],
-    wheelRear: [d, d, d, d, d],
+    lamp: [d, d, g, d, d, g, d, d, d, g],
+    wheel: [d, d, d, d, d, d],
+    wheelRear: [d, d, d, d, d, d],
     caliper: [d, d, d, d],
     wing: d,
     instrument: d,
@@ -5684,6 +5766,48 @@ function buildHeroCar(opts: CarBuildOptions, tier: 'low' | 'medium' | 'high' | '
   insMesh.frustumCulled = false;
   out.bodyGroup.add(insMesh);
 
+  // Textured dial faces + centre-screen skin (PASS 01) — sit BEHIND the
+  // emissive rings/ticks/needles (larger z = away from the driver) and in
+  // front of the flat cluster/stack plastic, so the binnacle reads as two
+  // drawn instruments rather than "a flat blue decal below the wheel".
+  if (M.dialFace) {
+    const uvPlane = (
+      w: number, h: number, u0: number, v0: number, u1: number, v1: number,
+    ): THREE.PlaneGeometry => {
+      const g = new THREE.PlaneGeometry(w, h);
+      const uv = g.getAttribute('uv') as THREE.BufferAttribute;
+      for (let i = 0; i < uv.count; i++) {
+        uv.setXY(i, u0 + uv.getX(i) * (u1 - u0), v0 + uv.getY(i) * (v1 - v0));
+      }
+      return g;
+    };
+    // dial faces: two 176 px squares centred at (96,128) and (288,128).
+    // u is swapped (u0 > u1): the planes are turned 180° about Y to face the
+    // driver, which mirrors the texture horizontally; the swap mirrors it
+    // back so the redline arc stays at the end of the sweep.
+    const dialUV: [number, number, number][] = [
+      [-0.058, 184 / 512, 8 / 512],
+      [0.058, 376 / 512, 200 / 512],
+    ];
+    for (const [dx, u0, u1] of dialUV) {
+      const g = uvPlane(0.098, 0.098, u0, 40 / 256, u1, 216 / 256);
+      const m = new THREE.Mesh(G(g), M.dialFace);
+      m.position.set(DRIVER_X + dx, 0.152 + DASH_LIFT, 0.1453);
+      m.rotation.y = Math.PI;
+      m.castShadow = false;
+      m.frustumCulled = false;
+      out.bodyGroup.add(m);
+    }
+    // centre screen: covers the emissive slab 1.8 mm behind it (same u-swap)
+    const sg = uvPlane(0.108, 0.070, 504 / 512, 52 / 256, 392 / 512, 204 / 256);
+    const sm = new THREE.Mesh(G(sg), M.dialFace);
+    sm.position.set(0, 0.150 + DASH_LIFT, 0.2887);
+    sm.rotation.set(0.30, Math.PI, 0);
+    sm.castShadow = false;
+    sm.frustumCulled = false;
+    out.bodyGroup.add(sm);
+  }
+
   // ── lamps ─────────────────────────────────────────────────────────────────
   const lampSurf = new Surf();
   addHeadlights(lampSurf);
@@ -5704,11 +5828,26 @@ function buildHeroCar(opts: CarBuildOptions, tier: 'low' | 'medium' | 'high' | '
   const wingMesh = new THREE.Mesh(G(wingBuilt.geometry), wingMats);
   // The proxy carries a plate at the wing's mid-travel position instead.
   wingMesh.castShadow = false;
-  // 40 mm lower: at 0.600 the element floated 130 mm clear of the boot lid and
-  // the swan necks read as stilts.
-  // 0.560 left visible daylight between deck and blade in the side view;
-  // 0.548 keeps the working surface clear while the assembly reads mounted.
-  out.wingGroup.position.set(0, 0.548, -1.985);
+  // PASS 01 — the assembly is now anchored to the DECK, not to a literal.
+  // At (0.548, −1.985) the deck below the mount had already fallen away
+  // toward the tail (yTop 0.488 there against 0.514 at −1.80) and the old
+  // 0.29 m endplates reached to z ≈ −2.13 — the tail tip — so from the side
+  // the element read as "a floating black pipe with cone tips … attached to
+  // nothing on the decklid" (shots 01/08/09). z = −1.83 brings the whole
+  // chord and both swan-neck base plates over the flat of the boot lid (rear
+  // screen ends at −1.585, tail at −2.22), and the height is measured off
+  // that deck rather than assumed: element plane 62 mm above the lid, the
+  // reshaped neck bases (local −0.055) seating their plates ON the paint.
+  const wingDeckY = surfaceTopY(-1.83);
+  // 62 -> 92 mm above the deck: at 62 the element visually merged with the
+  // decklid line from every chase angle and the swan-necks vanished, which is
+  // half of why it read as a bar lying on the deck rather than a mounted wing.
+  // 92 mm keeps chord + both neck bases over the boot flat (the pass-01
+  // "floating past the tail" failure was the Z anchor, unchanged here).
+  const wingBaseY = wingDeckY + 0.092;
+  out.wingGroup.position.set(0, wingBaseY, -1.83);
+  // sync() animates active aero from this base rather than re-deriving it.
+  out.wingGroup.userData.baseY = wingBaseY;
   out.wingGroup.add(wingMesh);
   out.bodyGroup.add(out.wingGroup);
 
@@ -5775,6 +5914,7 @@ export class VehicleModel implements IVehicleModel {
   private tailLensMat!: THREE.MeshPhysicalMaterial;
   private reverseMat!: THREE.MeshStandardMaterial;
   private instrumentMat!: THREE.MeshBasicMaterial;
+  private dialFaceMat!: THREE.MeshBasicMaterial;
   private headlights: THREE.SpotLight[] = [];
   private cabinFill!: THREE.PointLight;
   private tailGlow!: THREE.PointLight;
@@ -5789,6 +5929,10 @@ export class VehicleModel implements IVehicleModel {
   private heave = 0;
   private brakeHeat = 0;
   private wingT = 0;
+  /** Deck-derived wing rest height, published by buildHeroCar via userData. */
+  private wingBaseY = 0.548;
+  /** Dry-paint clearcoat roughness, kept so the rain sheen can lerp from it. */
+  private paintCcRough = 0.042;
   private steerVis = 0;
 
   constructor(private ctx: GameContext) {
@@ -5833,7 +5977,22 @@ export class VehicleModel implements IVehicleModel {
     // the eye moves with the seat by construction and cannot drift apart from it
     // again. The magnitude (0.325) and the near-pillar clearance argument above
     // are unchanged; only the side is.
-    this.cockpitAnchor.position.set(COCKPIT_EYE_X, 0.492, -0.455);
+    // ROUND 3, +30 mm up / +30 mm forward (0.492 → 0.522, −0.455 → −0.425).
+    // The pass-02 cockpit frame shows the rim crown crossing mid-frame and the
+    // driver's own seat bolster + pillar filling the left third: the presentation
+    // critic asks for "wheel in the lower quarter, bolster out of frame". The
+    // magnitude is deliberately a third of the pass-03 overshoot (0.600, which
+    // emptied the frame of interior entirely); at 0.522 the eye is a 0.670 m
+    // seated height — top of the human range, not above it — and the dash top
+    // drops ~3° in frame while the near bolster falls below the frame edge.
+    // WAVE 4: eye 40 mm further BACK (−0.425 → −0.465) and 13 mm up. The pass
+    // frames crop the instrument cluster at the bottom edge — the binnacle
+    // subtends too much angle from an eye 0.43 m off the wheel. Pulling the
+    // head back toward the seat (real seating puts the eye ~0.55 m from the
+    // rim) shrinks the wheel in frame and lifts the whole binnacle above the
+    // frame edge. Still comfortably inside the rig's cabin envelope
+    // (y 0.44..0.64, z −0.86..−0.24).
+    this.cockpitAnchor.position.set(COCKPIT_EYE_X, 0.535, -0.465);
     this.object.add(this.cameraAnchor, this.cockpitAnchor);
 
     // ── materials ───────────────────────────────────────────────────────────
@@ -6107,31 +6266,73 @@ export class VehicleModel implements IVehicleModel {
     // alcantara, WARM espresso leather (the one hue accent — seats, wheel rim,
     // armrests, shift boot), satin gunmetal. The floor stays well above the
     // pass-03 void: darkest slot is 0.020 linear against 0.008 then.
-    const alcantara = new THREE.MeshStandardMaterial({
-      color: 0x41444b, roughness: 0.96, metalness: 0, envMapIntensity: 0.22, side: THREE.DoubleSide,
-      normalMap: suedeN, normalScale: new THREE.Vector2(0.34, 0.34), vertexColors: true,
+    // PASS 01 — "cockpit is carved from one block of terrazzo": the pass-09
+    // palette separated the HUES but every soft surface still carried the
+    // carbon-weave normal at a high tiling and 0.26-0.34 amplitude, and under
+    // the bright cabin fill that grain aliased into the same light-grey
+    // speckled aggregate on the dash, pillars and door cards — read as
+    // concrete by three critics. The amplitudes are roughly halved (grain
+    // should be FELT at cockpit-camera distance, not counted) and every level
+    // steps down 15-25%, which restores the "dark grained dash" end of the
+    // 2:1 value range the palette was designed around.
+    // WAVE 4 — verified against a live cockpit probe, not reasoned: at 15 h the
+    // pass-01 palette still rendered as one light-grey aggregate because the
+    // grain normal maps alias into per-pixel sparkle at cockpit framing (the
+    // "speckled stone" every critic names), and the sparkle LIFTS apparent
+    // value, which is why albedo cuts alone never landed in pixels. Amplitudes
+    // halved again (0.16→0.07 / 0.55→0.30 / 0.12→0.05) and the dash/pillar
+    // slate pulled down a step so the espresso rim and gunmetal spokes have
+    // something dark to separate against.
+    // WAVE 4, round 2 — flash-test verified (probe-id): the grey wash on the
+    // pillar garnish and dash is GLANCING-ANGLE ENV SPECULAR, not albedo. The
+    // A-pillar fills the frame at near-grazing incidence, Fresnel rises toward
+    // 1 there, and even 0.16-0.20 of a bright sky dome returns ~0.05 linear —
+    // five times these albedos. Interior cloth and moulded trim have no
+    // business showing a sky mirror at all: probe pickup goes to near-zero and
+    // the sheen the eye expects comes from the cabin fill light instead.
+    // Round 3 (probe-verified at the shot-02 station): the residual grey wash
+    // is GRAZING-ANGLE DIRECT-LIGHT SPECULAR — F90 is 1.0 on every standard
+    // material, so a near-black pillar filling the frame edge-on still returns
+    // half the key light as a colourless sheen. MeshPhysicalMaterial's
+    // specularIntensity scales F90 too (specularF90 = mix(specularIntensity,
+    // 1, metalness)), which is the only knob that kills the sheen without
+    // killing the material. Cloth ~0.12, moulded trim ~0.22, hide ~0.45.
+    const alcantara = new THREE.MeshPhysicalMaterial({
+      color: 0x2b2e34, roughness: 0.97, metalness: 0, envMapIntensity: 0.04, side: THREE.DoubleSide,
+      specularIntensity: 0.12,
+      normalMap: suedeN, normalScale: new THREE.Vector2(0.07, 0.07), vertexColors: true,
     });
     // Perforated headliner: lighter than the dash, much rougher, coarser grain,
     // and no probe at all (it can see nothing but its own cabin).
-    const liner = new THREE.MeshStandardMaterial({
-      color: 0x63666c, roughness: 1.0, metalness: 0, envMapIntensity: 0.10, side: THREE.DoubleSide,
-      normalMap: hideN, normalScale: new THREE.Vector2(0.22, 0.22), vertexColors: true,
+    const liner = new THREE.MeshPhysicalMaterial({
+      color: 0x4b4e54, roughness: 1.0, metalness: 0, envMapIntensity: 0.03, side: THREE.DoubleSide,
+      specularIntensity: 0.10,
+      normalMap: hideN, normalScale: new THREE.Vector2(0.05, 0.05), vertexColors: true,
     });
-    const leather = new THREE.MeshStandardMaterial({
-      color: 0x453227, roughness: 0.52, metalness: 0, envMapIntensity: 0.35, side: THREE.DoubleSide,
-      normalMap: hideN, normalScale: new THREE.Vector2(0.75, 0.75), vertexColors: true,
+    // The one hue accent (seats, wheel rim, armrests): espresso hide. It was
+    // measuring beige under the old cabin fill; darker base + finer grain
+    // keeps it warm leather rather than tan clay.
+    const leather = new THREE.MeshPhysicalMaterial({
+      color: 0x2f2015, roughness: 0.52, metalness: 0, envMapIntensity: 0.08, side: THREE.DoubleSide,
+      specularIntensity: 0.45,
+      normalMap: hideN, normalScale: new THREE.Vector2(0.30, 0.30), vertexColors: true,
     });
     // Pillar garnish / soft-touch mouldings. Also the material the new cabin-side
     // aperture trim uses, so it wants a semi-matte pebble finish that reads as a
     // moulded part against the liner above it and the glass beside it.
-    const plastic = new THREE.MeshStandardMaterial({
-      color: 0x27292e, roughness: 0.60, metalness: 0, envMapIntensity: 0.22, side: THREE.DoubleSide,
-      normalMap: suedeN, normalScale: new THREE.Vector2(0.26, 0.26), vertexColors: true,
+    const plastic = new THREE.MeshPhysicalMaterial({
+      color: 0x1c1e22, roughness: 0.74, metalness: 0, envMapIntensity: 0.04, side: THREE.DoubleSide,
+      specularIntensity: 0.22,
+      normalMap: suedeN, normalScale: new THREE.Vector2(0.05, 0.05), vertexColors: true,
     });
     // Satin gunmetal, not polished nickel: 0x9aa0a8 at roughness 0.34 was the
     // pair of "white slits" the vent slats and console strip put on the dash.
+    // Probe-verified: at 0x767b83/0.42/0.40 the spoke blades and vent slats
+    // rendered as flat WHITE slabs in the 15 h cockpit frame (the metal was
+    // mirroring the bright sky probe). A dark satin gunmetal keeps the metal
+    // identity while capping what a featureless bright dome can return.
     const interiorMetal = new THREE.MeshPhysicalMaterial({
-      color: 0x767b83, metalness: 1, roughness: 0.42, envMapIntensity: 0.40, vertexColors: true,
+      color: 0x33363c, metalness: 1, roughness: 0.55, envMapIntensity: 0.08, vertexColors: true,
     });
     patchPaintKnee(interiorMetal);
     const interiorCarbon = new THREE.MeshPhysicalMaterial({
@@ -6169,6 +6370,120 @@ export class VehicleModel implements IVehicleModel {
     // driver's eye, and a one-sided emissive plane is all risk and no saving.
     this.instrumentMat = new THREE.MeshBasicMaterial({ color: 0x63c8ff, toneMapped: true, side: THREE.DoubleSide });
     this.materials.push(this.instrumentMat);
+
+    // ── dial faces + centre screen (PASS 01) ────────────────────────────────
+    // "There is no gauge cluster, just a flat blue decal below the wheel." The
+    // emissive rings/ticks/needles existed but hovered over a bare plastic
+    // face, and the centre-stack screen was one uniform blue slab. A real
+    // binnacle needs FACES: a 512×256 canvas (local CanvasTexture, following
+    // the Props local-canvas precedent — Textures.ts is frozen) carries two
+    // drawn dial faces (dark radial-gradient card, minor/major tick ring,
+    // tacho redline arc, hub boss) and a nav-style screen with a route trace.
+    // Boot-time draw, one texture, one unlit material; alphaTest instead of
+    // blending so the round faces need no sort order against the glass.
+    const dialCanvas = document.createElement('canvas');
+    dialCanvas.width = 512;
+    dialCanvas.height = 256;
+    const dctx2 = dialCanvas.getContext('2d');
+    if (dctx2) {
+      dctx2.clearRect(0, 0, 512, 512);
+      const drawDial = (cx: number, redline: boolean): void => {
+        const grad = dctx2.createRadialGradient(cx, 116, 8, cx, 128, 86);
+        grad.addColorStop(0, '#1b1f27');
+        grad.addColorStop(0.75, '#0d1016');
+        grad.addColorStop(1, '#07090c');
+        dctx2.fillStyle = grad;
+        dctx2.beginPath();
+        dctx2.arc(cx, 128, 86, 0, Math.PI * 2);
+        dctx2.fill();
+        dctx2.strokeStyle = '#3c434d';
+        dctx2.lineWidth = 4;
+        dctx2.beginPath();
+        dctx2.arc(cx, 128, 82, 0, Math.PI * 2);
+        dctx2.stroke();
+        // 270° sweep, bottom-left to bottom-right (canvas y-down: angles run
+        // clockwise visually, which is exactly a gauge sweep).
+        const a0 = 0.75 * Math.PI;
+        const sweep = 1.5 * Math.PI;
+        for (let i = 0; i <= 24; i++) {
+          const a = a0 + (i / 24) * sweep;
+          const major = i % 3 === 0;
+          const r0 = major ? 60 : 66;
+          const ca = Math.cos(a);
+          const sa = Math.sin(a);
+          dctx2.strokeStyle = major ? '#e6ebf2' : '#7b838e';
+          dctx2.lineWidth = major ? 4 : 2;
+          dctx2.beginPath();
+          dctx2.moveTo(cx + ca * r0, 128 + sa * r0);
+          dctx2.lineTo(cx + ca * 76, 128 + sa * 76);
+          dctx2.stroke();
+        }
+        // NUMERALS. "The two gauges read as kitchen wall clocks with no
+        // numerals" — three lenses filed it. Tacho counts 0-8 (×1000 rpm, the
+        // last two inside the redline arc), speedo 0-320 in 40s. Inside the
+        // major ticks, at a radius where an 18 px glyph clears the hub boss.
+        dctx2.textAlign = 'center';
+        dctx2.textBaseline = 'middle';
+        for (let i = 0; i <= 8; i++) {
+          const a = a0 + (i / 8) * sweep;
+          const n = redline ? i : i * 40;
+          const inRed = redline && i >= 7;
+          dctx2.fillStyle = inRed ? '#ff5a4a' : '#dfe6ef';
+          dctx2.font = `bold ${redline ? 19 : 15}px system-ui, sans-serif`;
+          dctx2.fillText(String(n), cx + Math.cos(a) * 44, 128 + Math.sin(a) * 44);
+        }
+        // unit label under the hub so the two faces stop being twins
+        dctx2.fillStyle = '#8b93a0';
+        dctx2.font = '11px system-ui, sans-serif';
+        dctx2.fillText(redline ? 'RPM ×1000' : 'KM/H', cx, 168);
+        if (redline) {
+          dctx2.strokeStyle = '#e2261a';
+          dctx2.lineWidth = 7;
+          dctx2.beginPath();
+          dctx2.arc(cx, 128, 68, a0 + sweep * 0.78, a0 + sweep);
+          dctx2.stroke();
+        }
+        dctx2.fillStyle = '#22262d';
+        dctx2.beginPath();
+        dctx2.arc(cx, 128, 13, 0, Math.PI * 2);
+        dctx2.fill();
+      };
+      drawDial(96, true);
+      drawDial(288, false);
+      // centre screen: dark glass, hairline bezel, grid, route trace, readouts
+      dctx2.fillStyle = '#0a0f16';
+      dctx2.fillRect(392, 52, 112, 152);
+      dctx2.strokeStyle = '#243144';
+      dctx2.lineWidth = 3;
+      dctx2.strokeRect(394, 54, 108, 148);
+      dctx2.strokeStyle = '#17202c';
+      dctx2.lineWidth = 1;
+      for (let gy2 = 74; gy2 < 200; gy2 += 18) {
+        dctx2.beginPath();
+        dctx2.moveTo(396, gy2);
+        dctx2.lineTo(500, gy2);
+        dctx2.stroke();
+      }
+      dctx2.strokeStyle = '#3f76b8';
+      dctx2.lineWidth = 4;
+      dctx2.beginPath();
+      dctx2.moveTo(410, 196);
+      dctx2.bezierCurveTo(430, 150, 402, 120, 440, 96);
+      dctx2.bezierCurveTo(466, 80, 486, 92, 492, 68);
+      dctx2.stroke();
+      dctx2.fillStyle = '#8fd0ff';
+      dctx2.fillRect(400, 186, 30, 8);
+      dctx2.fillRect(474, 186, 24, 8);
+    }
+    const dialTex = new THREE.CanvasTexture(dialCanvas);
+    dialTex.colorSpace = THREE.SRGBColorSpace;
+    dialTex.anisotropy = 4;
+    this.ownTextures.push(dialTex);
+    const dialFaceMat = new THREE.MeshBasicMaterial({
+      map: dialTex, alphaTest: 0.35, toneMapped: true, side: THREE.DoubleSide,
+    });
+    this.dialFaceMat = dialFaceMat;
+    this.materials.push(dialFaceMat);
 
     // ── lamps ───────────────────────────────────────────────────────────────
     const housing = new THREE.MeshStandardMaterial({ color: 0x0a0b0d, roughness: 0.42, metalness: 0.1 });
@@ -6209,9 +6524,15 @@ export class VehicleModel implements IVehicleModel {
     // blew to a white-pink flare under bloom while the other stayed dark —
     // "asymmetric, reads broken" (shot 06). A moulded lens has enough orange
     // peel that the glint spreads instead of clipping; symmetry comes free.
+    // roughness 0.095 → 0.17, spec 1.0 → 0.65, env 0.8 → 0.5 (wave 5): at
+    // 0.095 a golden-hour sun landing on the domed face still returned a lobe
+    // tight and hot enough to stack with the emissive elements behind it past
+    // the tone shoulder — the shot-01/08 "tail bar clips to a white smear".
+    // A moulded production lens has visible orange peel; the glint spreads
+    // into a soft sheen that rolls off instead of clipping.
     this.tailLensMat = new THREE.MeshPhysicalMaterial({
-      color: 0x7a0309, metalness: 0, roughness: 0.095, ior: 1.55, transparent: true, opacity: 0.74,
-      specularIntensity: 1.0, envMapIntensity: 0.8, side: THREE.DoubleSide, depthWrite: false,
+      color: 0x7a0309, metalness: 0, roughness: 0.17, ior: 1.55, transparent: true, opacity: 0.74,
+      specularIntensity: 0.65, envMapIntensity: 0.5, side: THREE.DoubleSide, depthWrite: false,
     });
     patchGlassFresnel(this.tailLensMat);
     patchPaintKnee(this.tailLensMat);
@@ -6229,9 +6550,17 @@ export class VehicleModel implements IVehicleModel {
       color: 0xa2665f, metalness: 1, roughness: 0.30, envMapIntensity: 0.42,
     });
     patchPaintKnee(tailReflector);
+    // ML_COVER: the same clear pane as lensMat but with NO emissive path — the
+    // outer cover must stay glass at night while the projectors glow behind it.
+    const coverMat = new THREE.MeshPhysicalMaterial({
+      color: 0xdfe8f2, metalness: 0, roughness: 0.045, ior: 1.55, transparent: true, opacity: 0.24,
+      envMapIntensity: 1.3, side: THREE.DoubleSide, depthWrite: false,
+    });
+    patchGlassFresnel(coverMat);
+    patchPaintKnee(coverMat);
     const lampPool = [
       housing, reflector, this.lensMat, this.ledMat, this.tailMat,
-      this.tailLensMat, this.reverseMat, bezelMat, tailReflector,
+      this.tailLensMat, this.reverseMat, bezelMat, tailReflector, coverMat,
     ];
     this.materials.push(...lampPool);
 
@@ -6239,12 +6568,23 @@ export class VehicleModel implements IVehicleModel {
     // Satin gloss-black aftermarket part, not raw grey composite: it should read
     // as something that was bolted on, and a satin finish over the featureless
     // probe cannot go to the bright chrome tube the pass-02 frames caught.
+    // Clearcoat 0.85 -> 0.55 / ccRoughness 0.16 -> 0.22: at 0.85 the coat
+    // mirrored the bright sky dome across the whole upper surface and the
+    // element read light grey from the rear 3/4 — half of the pass-01 "black
+    // pipe" confusion was that the plank and its dark endplates no longer
+    // matched. A satin composite keeps a soft sheen without going chrome.
+    // WAVE 4, probe-verified: even at clearcoat 0.55 the element's flat upper
+    // surface returned the whole afternoon sky as one bright silver plank —
+    // with black endplates at each end, that is the "towel rail" in every
+    // rear 3/4 frame. Matte-satin composite: base lifted a step so it reads as
+    // a surface (not a hole) while the sheen can never go brighter than the
+    // paint beside it.
     const wingMat = new THREE.MeshPhysicalMaterial({
-      color: 0x14161a,
+      color: 0x1b1e23,
       normalMap: carbonMaps.normalMap,
       normalScale: new THREE.Vector2(0.35, 0.35),
-      roughness: 0.34, metalness: 0.05, clearcoat: 0.85, clearcoatRoughness: 0.16,
-      envMapIntensity: 0.45,
+      roughness: 0.58, metalness: 0.05, clearcoat: 0.16, clearcoatRoughness: 0.34,
+      envMapIntensity: 0.20,
     });
     patchPaintKnee(wingMat);
     this.materials.push(wingMat);
@@ -6274,9 +6614,20 @@ export class VehicleModel implements IVehicleModel {
     // alternating raw chrome and sky-blue mirror patches". A machined alloy is
     // a satin metal: darker, broader lobe, almost no coat. The spoke twist and
     // dish now read as one anisotropic-looking sweep instead of mirror tiles.
+    // PASS 01 follow-up: even at 0.42 the clearcoat lobe let the dished faces
+    // return the bright overcast sky as pale wedges, which the critics read as
+    // DAYLIGHT THROUGH THE RIM ("turbine spokes float with daylight visible
+    // straight through to the road behind"). Coat nearly off and the lobe a
+    // touch broader: the spoke face now shades as brushed metal, unmistakably
+    // in FRONT of the dark disc/barrel behind it.
+    // ROUND 3: 0.47/0.50 → 0.54/0.38. The pass-02 roadside frame still catches
+    // the dished lower spoke faces returning the bright hillside as near-white
+    // wedges (mixed bright/dark blades read as "broken"). A broader lobe and
+    // less probe keep the machined-satin identity while capping how much of a
+    // bright environment a single facet can mirror back.
     const alloyMat = new THREE.MeshPhysicalMaterial({
-      color: 0x585c62, metalness: 1, roughness: 0.42, clearcoat: 0.15, clearcoatRoughness: 0.22,
-      envMapIntensity: 0.55, side: THREE.DoubleSide,
+      color: 0x585c62, metalness: 1, roughness: 0.54, clearcoat: 0.06, clearcoatRoughness: 0.28,
+      envMapIntensity: 0.38, side: THREE.DoubleSide,
     });
     patchPaintKnee(alloyMat);
     // The barrel behind the spokes has to be DARK. It used to share the polished
@@ -6300,12 +6651,26 @@ export class VehicleModel implements IVehicleModel {
     // 0x6b6d70 with the metalness dropped so it stays a diffuse grey ring rather
     // than a second mirror puts ~2.5:1 between the spoke and the space behind it,
     // and the drilling and vanes that were already modelled finally register.
+    // PASS 01 pulled 0x6b6d70 back to 0x484b50. The 2.5:1 gap-to-spoke ratio
+    // that pass-04 note built was measured against MIRROR-BRIGHT spokes; with
+    // the spokes now satin, a 0.15-linear diffuse disc under strong sky
+    // ambient matched the ROAD's value — which is exactly why the critics read
+    // the spoke gaps as holes ("daylight visible straight through the rim").
+    // 0x484b50 (~0.072 linear) keeps the disc clearly lighter than the
+    // near-black shield behind it (drilling and vanes still register) while
+    // sitting a solid step darker than both the road and the spoke faces.
     const discF = new THREE.MeshStandardMaterial({
-      color: 0x6b6d70, metalness: 0.34, roughness: 0.66, emissive: 0xff3a08, emissiveIntensity: 0, envMapIntensity: 0.30,
+      color: 0x484b50, metalness: 0.34, roughness: 0.70, emissive: 0xff3a08, emissiveIntensity: 0, envMapIntensity: 0.20,
     });
     const discR = discF.clone();
     this.discMat = [discF, discR];
-    this.materials.push(tyreMat, alloyMat, barrelMat, hubMat, caliperMat, discF, discR);
+    // Smooth sidewall rubber (MW_WALL): carbon black, matte, MAP-FREE — the
+    // tread map must never reach the sidewall face (see the slot comment).
+    // Marginally lighter than the tread base so the moulded rib still reads.
+    const sidewallMat = new THREE.MeshStandardMaterial({
+      color: 0x1a1b1d, roughness: 0.88, metalness: 0, envMapIntensity: 0.12,
+    });
+    this.materials.push(tyreMat, alloyMat, barrelMat, hubMat, caliperMat, discF, discR, sidewallMat);
 
     // ── assemble, through the shared builder ────────────────────────────────
     //
@@ -6326,15 +6691,19 @@ export class VehicleModel implements IVehicleModel {
         glass: glassPool,
         interior: intPool,
         lamp: lampPool,
-        wheel: [alloyMat, tyreMat, discF, hubMat, barrelMat],
-        wheelRear: [alloyMat, tyreMat, discR, hubMat, barrelMat],
+        wheel: [alloyMat, tyreMat, discF, hubMat, barrelMat, sidewallMat],
+        wheelRear: [alloyMat, tyreMat, discR, hubMat, barrelMat, sidewallMat],
         caliper: [caliperMat, caliperMat, caliperMat, hubMat],
         wing: wingMat,
         instrument: this.instrumentMat,
+        dialFace: dialFaceMat,
       },
     });
     this.bodyGroup = carBuild.bodyGroup;
     this.wingGroup = carBuild.wingGroup;
+    this.wingBaseY = typeof carBuild.wingGroup.userData.baseY === 'number'
+      ? carBuild.wingGroup.userData.baseY as number
+      : this.wingGroup.position.y;
     this.steerWheelPivot = carBuild.steerWheelPivot;
     this.wheelRoot = carBuild.wheelRoot;
     this.wheelSteer = carBuild.wheelSteer;
@@ -6353,10 +6722,37 @@ export class VehicleModel implements IVehicleModel {
     // over a wider cone gives a long smoothstep from full to zero across the
     // outer third of the pool, which removes the hard boundary even if it
     // cannot manufacture a hotspot. See the report.
+    // WAVE 4 — the pool STILL read as a wedge with two straight flanks at
+    // 21.9 h (probe-verified): penumbra softens the cone radially but the
+    // boundary of a cone projected on a ground plane is a conic with straight
+    // sides, and a smoothstep across it keeps the sides straight. The fix is a
+    // projected COOKIE: a bespoke local CanvasTexture (Props' local-canvas
+    // precedent — Textures.ts stays frozen) carrying a radial hot-core →
+    // zero gradient that reaches black well inside the frame, so no projected
+    // edge of the pool is ever a straight line. Intensity compensates for the
+    // cookie's average transmission.
+    const beamCanvas = document.createElement('canvas');
+    beamCanvas.width = beamCanvas.height = 128;
+    const bctx = beamCanvas.getContext('2d');
+    if (bctx) {
+      bctx.fillStyle = '#000';
+      bctx.fillRect(0, 0, 128, 128);
+      const bg = bctx.createRadialGradient(64, 70, 3, 64, 64, 60);
+      bg.addColorStop(0.0, 'rgb(255,252,244)');
+      bg.addColorStop(0.30, 'rgb(214,207,196)');
+      bg.addColorStop(0.62, 'rgb(96,92,86)');
+      bg.addColorStop(0.85, 'rgb(22,21,20)');
+      bg.addColorStop(1.0, 'rgb(0,0,0)');
+      bctx.fillStyle = bg;
+      bctx.fillRect(0, 0, 128, 128);
+    }
+    const beamCookie = new THREE.CanvasTexture(beamCanvas);
+    this.ownTextures.push(beamCookie);
     for (const sx of [-1, 1]) {
       const lx = sx * 0.480;
-      const sl = new THREE.SpotLight(0xfff0d6, 0, 130, 0.52, 0.88, 1.22);
+      const sl = new THREE.SpotLight(0xfff0d6, 0, 130, 0.50, 1.0, 1.22);
       sl.position.set(lx, 0.190, faceZF(lx, 0.185) - 0.06);
+      sl.map = beamCookie;
       sl.castShadow = false;
       const tgt = new THREE.Object3D();
       tgt.position.set(sx * 3.6, -2.1, 34);
@@ -6381,7 +6777,9 @@ export class VehicleModel implements IVehicleModel {
     // already near zero where the clamp lands, so the pool fades instead of
     // ending. Colour nudged off pure red so the clipped core keeps some hue
     // gradient instead of posterising at channel-max red.
-    this.tailGlow = new THREE.PointLight(0xff3320, 0, 2.6, 2.0);
+    // Range 2.6 → 1.8 (wave 4): at 2.6 m the pool under the car was still a
+    // third of the frame's width of red fog in the night chase. ~2× bulb size.
+    this.tailGlow = new THREE.PointLight(0xff3320, 0, 1.8, 2.0);
     this.tailGlow.position.set(0, 0.150, FACE_Z_R + 0.10);
     this.tailGlow.castShadow = false;
     this.bodyGroup.add(this.tailGlow);
@@ -6508,6 +6906,15 @@ export class VehicleModel implements IVehicleModel {
     // its running lights on — showed a dead rear. Key the running-light state on
     // SUN ELEVATION as well: fades in below ~18° and is full by ~5°, robust to
     // whatever shape the daylight curve has.
+    // ── rain sheen on the paint ─────────────────────────────────────────────
+    // Pass 01, minor: "paint roughness, reflections and albedo are identical to
+    // the dry frames." A water film is the cheapest wetness cue there is: the
+    // clearcoat lobe tightens toward an optical film and the probe pickup rises
+    // a quarter stop. Two uniform writes per frame, no allocation, and the dry
+    // value is whatever setPaint last chose.
+    this.paint.clearcoatRoughness = lerp(this.paintCcRough, 0.014, wet);
+    this.paint.envMapIntensity = 0.85 + wet * 0.25;
+
     const sunY = this.ctx.env ? this.ctx.env.state.sunDirection.y : 1;
     const duskLow = smoothstep(0.32, 0.08, sunY);
     const on = Math.max(night, wet * 0.6, duskLow * 0.85);
@@ -6569,7 +6976,15 @@ export class VehicleModel implements IVehicleModel {
     // out-punch a sunlit red panel (≈4 linear); night needs it to stay under bloom
     // (≈3.7 peak, below pass 03's 5.1). Separating them is what stops this
     // oscillating for a third pass.
-    const tailLevel = 0.72 + on * 0.95 + brakeLamp * (3.4 - on * 1.4);
+    // WAVE 5: the dusk term is BRAKE-GATED while the sun is up. At 17.6 h the
+    // running-light ramp (`on` ≈ 0.85 off `duskLow`) put the bar at ~1.5
+    // linear with the golden-hour sun's specular still on the lens, and the
+    // two stacked past the tone shoulder — the shot-01/08 white smear. With
+    // the sun contributing, a running light only needs to sit above the paint
+    // (the 0.72 floor already does that); full lamp output under sun is
+    // reserved for the brake. At night `day` is 0 and nothing here changes.
+    const tailLevel = 0.72 + on * 0.95 * (1 - 0.62 * day * (1 - brakeLamp)) +
+      brakeLamp * (3.4 - on * 1.4);
     this.tailMat.emissiveIntensity = tailLevel;
     this.reverseMat.emissiveIntensity = t.gear === -1 ? 2.4 + on * 1.6 : 0;
     // Red spill onto the surrounding bodywork, tracking the same state. Scaled
@@ -6578,29 +6993,59 @@ export class VehicleModel implements IVehicleModel {
     // `lit`, not `on`: this is a LIGHT, and a 0.09 daytime floor on a red point
     // light is a red wash on the valance and the tarmac behind a car standing in
     // full sun. See the block above `lit`.
-    this.tailGlow.intensity = tailLevel * lit * 0.5;
+    this.tailGlow.intensity = tailLevel * lit * 0.34;
 
     // Cabin fill tracks daylight: the windscreen is the interior's key source.
-    this.cabinFill.intensity = 0.25 + day * 0.78;
+    // 0.25 + 0.78·day -> 0.16 + 0.55·day: at the old level the fill flattened
+    // the whole cabin to one bright mid-grey and lifted the espresso leather
+    // to beige — most of the pass-01 "granite-terrazzo cockpit" was this lamp,
+    // not the albedos. The floor keeps the footwell gradient alive at night.
+    // 0.16 + 0.55·day -> 0.10 + 0.34·day (wave 4, probe-verified): even after
+    // the pass-01 cut the fill was still flattening dash, pillar and door card
+    // to one washed grey at 15 h. The interior needs its baked AO gradient to
+    // survive the fill, not be erased by it.
+    this.cabinFill.intensity = 0.10 + day * 0.34;
 
     // `lit`, not `on`. See the block above `lit`: at a sun 11.7 degrees up these
     // were measured running at 45.5 of 110 and putting a real pool on sunlit
     // tarmac. The lens, LED core and DRL blade still light on `on`, so the car
     // keeps its running lights through golden hour — it simply stops
     // illuminating a road the sun is already illuminating.
-    const beam = lit * 110;
+    // 110 → 150 with the cookie in place: the gradient's average transmission
+    // is ~0.55, so the hot core lands where the old flat cone did while the
+    // pool now dies off radially.
+    const beam = lit * 150;
     this.headlights[0].intensity = beam;
     this.headlights[1].intensity = beam;
 
     // Day floor 0.45 → 1.05: a modern TFT cluster is plainly lit in daylight,
     // and at 0.45 the (now correctly placed) dials read as grey etching.
-    const dial = 1.05 + on * 2.2;
-    this.instrumentMat.color.setRGB(0.26 * dial, 0.62 * dial, 1.0 * dial);
+    // on·2.2 → on·0.45 (wave 4, mesh-toggle verified): at night the boost put
+    // the DoubleSide dial rings at colour ~3.2 linear, and the cluster —
+    // glowing straight through the rear screen — was the single brightest
+    // object on the car in every night chase frame (the mystery "white TV" on
+    // the deck). A cluster is dimmer at night than by day, never brighter.
+    // MULTIPLICATIVE night dim, not subtractive: the night exposure solve
+    // runs ~4x, and an unlit toneMapped material is multiplied straight by it,
+    // so a 0.78 dial face still bloomed to a white bar through the rear
+    // screen. 0.18 x 4 lands just above legible and below bloom.
+    const dial = (1.05 + on * 0.45) * (1 - lit * 0.82);
+    // Desaturated toward ice-white: the rings/needles are now ACCENTS over the
+    // drawn dial faces, and at the old saturated cyan they tinted the whole
+    // binnacle "flat blue decal" (pass 01).
+    this.instrumentMat.color.setRGB(0.55 * dial, 0.78 * dial, 1.0 * dial);
+    // Night dimmer for the drawn dial faces / centre screen. WAVE 4,
+    // probe-verified: the unlit canvas at full white was the brightest object
+    // on the whole car at 21.9 h — a uniform glowing rectangle floating in the
+    // rear screen of every night chase frame. A real cluster dims with the
+    // ambient sensor; 38 % of day brightness keeps it legible from the
+    // driver's eye without reading as a TV from outside.
+    this.dialFaceMat.color.setScalar(1 - lit * 0.80);
 
     // ── active aero: rises under braking and at speed ───────────────────────
     const wingTarget = clamp(t.brake * 1.4 + smoothstep(42, 66, t.speedAbs) * 0.55, 0, 1);
     this.wingT = damp(this.wingT, wingTarget, 4.0, d);
-    this.wingGroup.position.y = 0.548 + this.wingT * 0.075;
+    this.wingGroup.position.y = this.wingBaseY + this.wingT * 0.075;
     // 24° of swing made the wing look detached. 15° is a real DRS-style angle.
     this.wingGroup.rotation.x = -this.wingT * 0.26;
   }
@@ -6613,7 +7058,9 @@ export class VehicleModel implements IVehicleModel {
     // a program rebuild; everything else is a plain uniform.
     const hadCC = this.paint.clearcoat > 0;
     this.paint.clearcoat = cc;
-    this.paint.clearcoatRoughness = lerp(0.12, 0.042, cc);
+    // The DRY value is cached; sync() lerps it toward glassy in the rain.
+    this.paintCcRough = lerp(0.12, 0.042, cc);
+    this.paint.clearcoatRoughness = this.paintCcRough;
     // `metallic` is the flake loading. A metallic basecoat's specular takes its
     // colour from F0, and F0 is achromatic at low metalness — which desaturates
     // every highlight towards white. Even a "solid" (non-metallic) automotive

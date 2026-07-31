@@ -953,6 +953,91 @@ const CIRCUIT_MARCHBANK: Element[] = [
   { name: 'Approach', straight: 150, hw: 5.10, rise: 0 },
 ];
 
+// ───────────────────────────────────────────────── layout 5: Monte Carlo
+
+/**
+ * MONTE CARLO GRAND PRIX — the harbour street circuit, attempted properly.
+ *
+ * Thornbury's header records the first attempt at this venue and why it
+ * retreated inland: naming a corner "Quayside" does not build a quay. This
+ * layout ships together with the venue layer that DOES build the quay — the
+ * street VenueProfile (`VENUE_STREET`), the harbour landform and sea in
+ * Terrain, the facade/tunnel/armco dressing in Props, the palm avenue in
+ * Scatter and the Mediterranean light in Environment — so this time the names
+ * and the frame agree. The lesson "look at a frame before you name anything"
+ * was followed: the names below were committed only after the venue layer
+ * existed to earn them.
+ *
+ * Designed on `tools/circuitlab.mjs` (all ten limits PASS; the iteration
+ * history is in the tool's own docstring pattern). MEASURED on the bench:
+ * 4.16 km plan, 17 corners at 4.08 per km — the densest corner rate in the
+ * game, against the Club's 2.31 — 12 braking events (one per 350 m of lap,
+ * also the game's highest), slowest corner 101 km/h, longest full-throttle
+ * run just 296 m. That profile — everything happening all the time and
+ * nowhere to rest — is what a street circuit IS, stated as measurements.
+ *
+ * The Monaco vocabulary, and where the engine's limits bent it:
+ *
+ *   the hairpin    T5 Grand Hotel, 160° left at R 45 (63.9 m real). Limit 7
+ *                  forbids the real 15 m Loews radius — the legs must stay
+ *                  120 m apart, giving R_real ≥ 60/sin(80°) = 61 m. 126 m
+ *                  between the legs as authored. ~101 km/h, the engine's
+ *                  honest floor on hairpin slowness.
+ *   the climb      T1 Sainte Devote → Beau Rivage → Massenet → Casino:
+ *                  +28 m of authored relief, cresting at the Casino plateau
+ *                  and falling −28 m through Mirabeau and the hairpin to the
+ *                  sea-level harbour, exactly Monaco's up-over-down bones.
+ *   the tunnel     one long R 200 right sweeper (Props builds the bore over
+ *                  the stations of the element NAMED 'Tunnel' — the name is
+ *                  load-bearing, see RoadNetwork.coveredRanges).
+ *   the chicane    T8/T9, ±50° at R 42 with nothing between, at the end of
+ *                  the tunnel blast — 253 → 101 km/h over 190 m, the lap's
+ *                  overtaking event, exactly where Monaco puts its one.
+ *   the pool       T11–T14, the swimming-pool complex: fast ±40 in, slow
+ *                  ∓45 out, on the harbour front between quay and water.
+ *   the last two   T15 Rascasse (120° right at R 50 — legs 123 m, over the
+ *                  floor by 3) and T16 Antony Noghes onto the pit straight.
+ *
+ * CLOCKWISE (Σangle = −360), like the place it honours. Free straights: the
+ * pit straight (solved ~670 m with `Approach`) and the Quai des Etats-Unis
+ * (solved ~320 m real), 110° apart, |det| = 0.94.
+ */
+const CIRCUIT_MONTE_CARLO: Element[] = [
+  // ── the pit straight. Grid on the longest straight (candidates rule #4).
+  { name: 'Start/Finish (Albert I)', straight: 420, hw: 4.70, rise: 0, free: true },
+  { name: 'T1 Sainte Devote', radius: 60, angle: -80, spiral: 24, hw: 4.30, rise: 4 },
+  // ── the climb: FIXED, because the lap has no displacement to give a free
+  //    straight in this direction (candidates rule #2).
+  { name: 'Beau Rivage', straight: 200, hw: 4.30, rise: 10 },
+  { name: 'T2 Massenet', radius: 95, angle: 60, spiral: 34, hw: 4.20, rise: 12 },
+  { name: 'Casino Plateau', straight: 140, hw: 4.15, rise: 2 },
+  { name: 'T3 Casino', radius: 62, angle: -90, spiral: 24, hw: 4.10, rise: 0 },
+  { name: 'Casino Descent', straight: 90, hw: 4.05, rise: -6 },
+  { name: 'T4 Mirabeau', radius: 52, angle: -95, spiral: 20, hw: 4.00, rise: -8 },
+  { name: 'Hairpin Approach', straight: 55, hw: 3.95, rise: -2 },
+  { name: 'T5 Grand Hotel Hairpin', radius: 45, angle: 160, spiral: 16, hw: 3.90, rise: -6 },
+  { name: 'T6 Mirabeau Bas', radius: 60, angle: -50, spiral: 20, hw: 3.95, rise: -4 },
+  { name: 'T7 Portier', radius: 58, angle: -85, spiral: 20, hw: 4.00, rise: -2 },
+  // ── the tunnel, then the blast to the chicane — the lap's overtaking spot.
+  { name: 'Tunnel', radius: 200, angle: -70, spiral: 60, hw: 4.50, rise: -2 },
+  { name: 'Tunnel Exit', straight: 100, hw: 4.60, rise: -2 },
+  { name: 'T8 Nouvelle Chicane', radius: 42, angle: 50, spiral: 14, hw: 4.30, rise: 0 },
+  { name: 'T9 Chicane Out', radius: 42, angle: -50, spiral: 14, hw: 4.30, rise: 0 },
+  // ── the harbour front: free straight #2, 110° off the pit straight.
+  { name: 'Quai des Etats-Unis', straight: 350, hw: 4.50, rise: 0, free: true },
+  { name: 'T10 Tabac', radius: 70, angle: 30, spiral: 24, hw: 4.20, rise: 0 },
+  // ── the swimming pool: fast left-right in, slow right-left out.
+  { name: 'T11 Piscine In', radius: 70, angle: 40, spiral: 20, hw: 4.15, rise: 0 },
+  { name: 'T12 Piscine In Two', radius: 70, angle: -40, spiral: 20, hw: 4.10, rise: 0 },
+  { name: 'Piscine Front', straight: 50, hw: 4.10, rise: 0 },
+  { name: 'T13 Piscine Out', radius: 50, angle: -45, spiral: 16, hw: 4.05, rise: 0 },
+  { name: 'T14 Piscine Out Two', radius: 50, angle: 45, spiral: 16, hw: 4.05, rise: 0 },
+  // ── the last two rights onto the pit straight.
+  { name: 'T15 Rascasse', radius: 50, angle: -120, spiral: 16, hw: 4.00, rise: 0 },
+  { name: 'T16 Antony Noghes', radius: 100, angle: -20, spiral: 28, hw: 4.50, rise: 2 },
+  { name: 'Approach', straight: 120, hw: 4.70, rise: 2 },
+];
+
 // ───────────────────────────────────────────────── the catalogue
 
 /**
@@ -1138,6 +1223,28 @@ export interface VenueProfile {
   readonly barrierHeight: number;
   /** Debris-fence height ABOVE the barrier top, metres. 0 = no fence. */
   readonly fenceHeight: number;
+  /**
+   * A STREET circuit — the third register. OPTIONAL AND ADDITIVE: absent on
+   * both incumbent profiles, so every consumer that ignores it behaves exactly
+   * as before, which is what lets `tools/probe97.mjs`'s bit-identity hashes
+   * keep passing on the four shipped circuits.
+   *
+   * `style` stays 'circuit' on a street venue ON PURPOSE: everything a street
+   * circuit shares with a permanent one — circuit tarmac markings, kerbs on
+   * every corner, continuous barriers, no hedgerows/telegraph — is gated on
+   * `style === 'circuit'` across four files, and re-keying those tests to a
+   * third union member would touch every one of them to no benefit. `street`
+   * marks only the DIFFERENCES: walls hard against the tarmac, buildings for
+   * scenery, a harbour instead of a valley.
+   */
+  readonly street?: boolean;
+  /**
+   * Distance, metres, from the tarmac edge to the barrier face on a street
+   * venue. Read by Props (which otherwise floors the stand-off at 4 m) and by
+   * RoadNetwork's envelope. Monaco's armco stands 1–2 m off the kerb; that
+   * closeness IS the venue, so it is authored data, not a constant.
+   */
+  readonly barrierOffset?: number;
 }
 
 /**
@@ -1176,6 +1283,27 @@ export const VENUE_CIRCUIT: VenueProfile = {
   earthworkLimit: 9, earthworkMax: 30,
   asphaltRunoffSpeed: 55,          // 198 km/h
   barrierHeight: 1.00, fenceHeight: 4.2,
+};
+
+/**
+ * A permanent street circuit — Monte Carlo. See the `street` field's docstring
+ * for why `style` stays 'circuit'. The envelope numbers are the smallest the
+ * machinery tolerates rather than zeros: RoadNetwork floors the graded bench
+ * at hw + 4.21 m regardless, and `paintVenueRunoff` skips bands under 0.75 m,
+ * so authoring below those floors buys nothing and reads as a mistake.
+ * `asphaltRunoffSpeed: 0` seals every run-off — a street has no gravel traps.
+ * `brakingCount: 0` because the three-heaviest-stops widening is a permanent
+ * circuit's gesture; a street's braking zones are walled like everywhere else.
+ */
+export const VENUE_STREET: VenueProfile = {
+  style: 'circuit',
+  envelopeBase: 6, envelopeCorner: 9, cornerR: 500,
+  envelopeBraking: 12, brakingCount: 0, envelopeInner: 4, envelopePit: 24,
+  earthworkLimit: 9, earthworkMax: 30,
+  asphaltRunoffSpeed: 0,
+  barrierHeight: 1.00, fenceHeight: 3.0,
+  street: true,
+  barrierOffset: 1.6,
 };
 
 /**
@@ -1218,6 +1346,40 @@ export interface CircuitConditions {
    * ever sets to 21:00 for a screenshot.
    */
   readonly floodlit: boolean;
+  /**
+   * ── OPTIONAL Mediterranean-venue fields. ABSENT on every incumbent circuit
+   * and on LEGACY_CONDITIONS, so a consumer that reads them with a default
+   * (`?? 0`) is provably inert on the four shipped layouts.
+   */
+  /**
+   * Degrees added to the computed solar/lunar azimuth (and the star axis —
+   * Environment must rotate both together or the celestial pole desyncs from
+   * the solar arc). Environment's solar model cannot otherwise choose WHERE
+   * the sun sets: latitude 36.5, day 84 puts the 17.6 h sun due west, and
+   * `designCircuit` never rotates a plan. A harbour whose water lies east
+   * needs the golden-hour sun swung over it; this is that lever.
+   */
+  readonly sunAzimuthOffset?: number;
+  /**
+   * 0…1 extra marine haze, decoupled from `cloudCover` — the only haze lever
+   * before this was cloud, which also veils the sun and lifts the aerial deck.
+   */
+  readonly hazeBoost?: number;
+  /**
+   * 0…1 blend of the sky-model ground albedo toward sea water, so the IBL's
+   * lower hemisphere and the sky's ground disc bounce blue-green onto facades
+   * instead of alpine grass.
+   */
+  readonly seaMix?: number;
+  /**
+   * The venue's artificial lighting runs in DAYLIGHT (tunnel luminaires).
+   * Environment compiles the flood shading term when `floodlit || floodAlwaysOn`
+   * and, when this is set, does not gate its contribution on night — Props
+   * publishes the tunnel lamps as the emitters. Distinct from `floodlit`
+   * because capture tooling and the sky treat a floodlit venue as a NIGHT
+   * venue, and a tunnel at golden hour is not that.
+   */
+  readonly floodAlwaysOn?: boolean;
 }
 
 export interface CircuitInfo {
@@ -1405,6 +1567,41 @@ export const CIRCUITS: readonly CircuitInfo[] = [
     conditions: { timeOfDay: 11.4, cloudCover: 0.5, rain: 0, floodlit: false },
     venueProfile: VENUE_CIRCUIT,
   },
+  {
+    id: 'monte-carlo',
+    name: 'Monte Carlo Grand Prix',
+    venue: 'Monte Carlo',
+    // NOT 'Grand Prix': the menu card prints the LAYOUT string, and Ashcombe's
+    // GP card already says GRAND PRIX — two cards with identical titles read
+    // as a duplicate, which a review pass duly flagged. The HUD panel header
+    // and minimap label read this too.
+    layout: 'Street Circuit',
+    // The claim is the corner rate and the walls, because those are what a
+    // street circuit is: 17 corners at 4.1/km against the Club's 2.31, and
+    // armco where every other layout has run-off.
+    blurb: 'Armco, harbour and seventeen corners. No room for error.',
+    // MEASURED against the built 3-D spline: RoadNetwork.length = 4169.6 m.
+    // probe71 gates this figure to 1 %.
+    lengthKm: 4.17,
+    corners: countCorners(CIRCUIT_MONTE_CARLO),
+    laps: 4,
+    difficulty: 3,
+    // 17.6 h — golden hour, 0.57 h before the model's 18.17 h sunset: a low
+    // warm key raking the facades, and the same hour capture.mjs forces for
+    // its hero shot, so the shipped light IS the reviewed light. Thin cloud
+    // so the sun stays a disc; haze and sea-bounce carried by the two venue
+    // scalars rather than by cloud. The azimuth offset swings the setting sun
+    // over the water — Environment's fixed solar model puts 17.6 h due west,
+    // and the sea lies on the plan's east side.
+    conditions: {
+      // hazeBoost was authored 0.35 and the first review pass scored the hero
+      // frame "milky and colorless" for it — marine haze should sit in the
+      // distance, not on the lens. 0.15 keeps the sea-horizon depth cue.
+      timeOfDay: 17.6, cloudCover: 0.15, rain: 0, floodlit: false,
+      sunAzimuthOffset: -135, hazeBoost: 0.15, seaMix: 0.5, floodAlwaysOn: true,
+    },
+    venueProfile: VENUE_STREET,
+  },
 ];
 
 const LAYOUTS: Record<string, Element[]> = {
@@ -1412,6 +1609,7 @@ const LAYOUTS: Record<string, Element[]> = {
   'ashcombe-club': CIRCUIT_CLUB,
   'thornbury-night': CIRCUIT_THORNBURY,
   'marchbank-autodrome': CIRCUIT_MARCHBANK,
+  'monte-carlo': CIRCUIT_MONTE_CARLO,
 };
 
 // There is deliberately no `export const CIRCUIT = CIRCUIT_GP` alias here. It

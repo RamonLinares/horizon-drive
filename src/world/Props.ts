@@ -159,13 +159,23 @@ import * as circuitModule from './circuits';
  * pattern `Props` already uses for `env.registerMaterial` and
  * `env.floodIrradianceHere`.
  */
-export type VenueStyle = 'road' | 'circuit';
+export type VenueStyle = 'road' | 'circuit' | 'street';
 const CIRCUIT_VENUE_IDS = new Set(['marchbank-autodrome', 'thornbury-night']);
 
+/**
+ * 'street' is Props' OWN third register, derived from the published profile's
+ * optional `street` flag (contract: `VenueProfile.style` stays 'circuit' on a
+ * street venue so every cross-file `style === 'circuit'` test keeps meaning
+ * what it meant; `street: true` marks only the differences). Both incumbent
+ * profiles lack the flag, so they take exactly the branch they always took.
+ */
 function detectVenueStyle(): VenueStyle {
-  const m = circuitModule as unknown as { getCircuitVenue?: () => { style?: string } | undefined };
+  const m = circuitModule as unknown as {
+    getCircuitVenue?: () => { style?: string; street?: boolean } | undefined;
+  };
   if (typeof m.getCircuitVenue === 'function') {
     const v = m.getCircuitVenue();
+    if (v && v.style === 'circuit' && v.street === true) return 'street';
     if (v && (v.style === 'circuit' || v.style === 'road')) return v.style;
   }
   let id = '';
@@ -1904,6 +1914,118 @@ function buildCatchMeshTexture(size: number): THREE.Texture {
   return t;
 }
 
+/**
+ * ── SLATE COURSES, for the mansard roofs of the street venue ──────────────
+ * The critic caught the shared `roof` entry (a 0.8 m gravel tile) impersonating
+ * a mansard at full-frame distance: "giant uniform granite/breadcrumb noise at
+ * roughly 10x wrong texel scale". A mansard is COURSED — rows of slates with a
+ * visible lap shadow under every course and per-tile value jitter — and that
+ * structure has to be in the map, because at 10 m the courses are what say
+ * "roof" and at 300 m they average to exactly the blue-grey the skyline needs.
+ * Tile is 1.6 m: ~7 courses per repeat at a real 23 cm exposure.
+ */
+function buildSlateTexture(size: number): THREE.Texture {
+  const { c, ctx } = makeCanvas(size);
+  const courses = 7;
+  const ch = size / courses;
+  ctx.fillStyle = '#5c6169';
+  ctx.fillRect(0, 0, size, size);
+  let seed = 0x51a7e5 >>> 0;
+  const rnd = () => {
+    seed ^= seed << 13; seed >>>= 0;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5; seed >>>= 0;
+    return seed / 4294967296;
+  };
+  for (let r = 0; r < courses; r++) {
+    const y = r * ch;
+    // per-course tile run, half-offset every other course
+    const tw = size / 9;
+    for (let k = -1; k < 10; k++) {
+      const x = k * tw + (r % 2 ? tw / 2 : 0);
+      const v = 0.82 + rnd() * 0.36;               // per-slate value jitter
+      const tint = rnd();
+      const rr = Math.round(88 * v + (tint < 0.18 ? 10 : 0));
+      const gg = Math.round(93 * v + (tint > 0.82 ? 6 : 0));
+      const bb = Math.round(104 * v);
+      ctx.fillStyle = `rgb(${rr},${gg},${bb})`;
+      ctx.fillRect(x + 1, y, tw - 2, ch - 1);
+      // slight sheen streak on a few slates — wet-look riven surface
+      if (rnd() > 0.72) {
+        ctx.fillStyle = 'rgba(255,255,255,0.06)';
+        ctx.fillRect(x + tw * 0.2, y + ch * 0.15, tw * 0.5, ch * 0.3);
+      }
+    }
+    // the lap shadow: the single strongest cue that these are COURSES
+    ctx.fillStyle = 'rgba(0,0,0,0.42)';
+    ctx.fillRect(0, y + ch - Math.max(2, size * 0.008), size, Math.max(2, size * 0.008));
+    ctx.fillStyle = 'rgba(255,255,255,0.10)';
+    ctx.fillRect(0, y, size, Math.max(1, size * 0.004));
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = textures.anisotropy;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.needsUpdate = true;
+  return t;
+}
+
+/**
+ * ── AWNING CANVAS ─────────────────────────────────────────────────────────
+ * The pass-01 awnings shared the venue red/white barrier stripe and the critic
+ * called the copy-paste by name. An awning is CANVAS: narrow ~15 cm stripes,
+ * a visible weave, and sun-fade toward the outer hem. Three colourways are
+ * stacked in v (u tiles at 1 m, seven stripes per metre); the emitter picks a
+ * band per shop with `AWNING_V`. sRGB, vertex colour stays white.
+ */
+function buildAwningTexture(size: number): THREE.Texture {
+  const { c, ctx } = makeCanvas(size);
+  const bands: [string, string][] = [
+    ['#a8332c', '#efe9da'],       // faded poppy red / cream
+    ['#2c5d66', '#ece7d8'],       // teal / cream
+    ['#b08a35', '#efe9dc'],       // ochre gold / cream
+  ];
+  const bh = size / bands.length;
+  const stripes = 7;              // per 1 m tile → ~14 cm stripes
+  const sw = size / stripes;
+  for (let b = 0; b < bands.length; b++) {
+    const y = b * bh;
+    for (let s = 0; s < stripes; s++) {
+      ctx.fillStyle = bands[b][s % 2];
+      ctx.fillRect(s * sw, y, sw + 1, bh);
+    }
+    // canvas weave: fine alternating warp lines
+    for (let x = 0; x < size; x += 3) {
+      ctx.fillStyle = (x / 3) % 2 ? 'rgba(0,0,0,0.045)' : 'rgba(255,255,255,0.04)';
+      ctx.fillRect(x, y, 1, bh);
+    }
+    // sun-fade toward the hem (v top of band = outer edge on the emitter)
+    const g = ctx.createLinearGradient(0, y, 0, y + bh);
+    g.addColorStop(0, 'rgba(255,252,242,0.16)');
+    g.addColorStop(0.55, 'rgba(255,252,242,0)');
+    g.addColorStop(1, 'rgba(30,26,20,0.10)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, y, size, bh);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = textures.anisotropy;
+  t.wrapS = THREE.RepeatWrapping;
+  t.wrapT = THREE.ClampToEdgeWrapping;
+  t.needsUpdate = true;
+  return t;
+}
+
+/** v-range of one awning colourway band (pad keeps bilinear off the seams). */
+function awningV(band: number): { v0: number; v1: number } {
+  const b = ((band % 3) + 3) % 3;
+  const pad = 0.02;
+  // CanvasTexture flips Y: canvas band 0 lands at the TOP of v space.
+  const v1 = 1 - b / 3 - pad;
+  const v0 = 1 - (b + 1) / 3 + pad;
+  return { v0, v1 };
+}
+
 // ───────────────────────────────────────────────────────── material set
 
 type MatKey =
@@ -1911,7 +2033,11 @@ type MatKey =
   | 'sign' | 'glass' | 'lit' | 'decal' | 'banner' | 'fenceMesh' | 'flag' | 'emissive'
   | 'galv' | 'board' | 'hedge' | 'floodLens' | 'plastic'
   // ── the venue layer. See the VENUE block above `buildVenueBarriers`.
-  | 'hoarding' | 'crowdTex' | 'catchMesh';
+  | 'hoarding' | 'crowdTex' | 'catchMesh'
+  // ── the STREET venue layer. Entries exist ONLY when the street branch runs
+  // (see `defineStreetMaterials`) — `PropMaterials` never builds them, so the
+  // four incumbent circuits pay nothing, not even the canvas bake.
+  | 'slate' | 'awning';
 
 interface MatEntry {
   mat: THREE.Material;
@@ -2075,9 +2201,14 @@ class PropMaterials {
     this.disposables.push(sign);
 
     // ── glass -----------------------------------------------------------------
+    // The pass-02 critic read every window as a "matte black hole": 0x0b1016
+    // under a reveal shadow returns nothing even where the sky should flare at
+    // grazing angles. Lifted to a cool blue-grey with a stronger environment
+    // response — the PMREM sky is what a real pane mirrors — and a tighter
+    // roughness so the fresnel edge actually resolves.
     const glass = new THREE.MeshStandardMaterial({
-      color: 0x0b1016, roughness: 0.08, metalness: 0.0, vertexColors: true,
-      envMapIntensity: 1.6,
+      color: 0x2b3742, roughness: 0.05, metalness: 0.0, vertexColors: true,
+      envMapIntensity: 2.4,
     });
     this.map.set('glass', { mat: glass, uvScale: 1, cast: false, receive: false });
     this.disposables.push(glass);
@@ -2205,10 +2336,32 @@ class PropMaterials {
       // shader. This is only safe because `Props.venueQuad` winds every venue
       // face toward the track; while the winding was inverted on `+r`,
       // DoubleSide was the only reason that side's fence appeared at all.
+      // Matte galvanised wire, NOT polished metal: metalness 0.65 turned every
+      // surviving mip texel into a per-pixel sun glint and the whole fence
+      // read as silver speckle across frames 03/09/12. A 3 mm wire at 40 m+ is
+      // visually a dull grey scrim.
       const mat = new THREE.MeshStandardMaterial({
-        map: tex, alphaTest: 0.42, roughness: 0.58, metalness: 0.65,
+        map: tex, alphaTest: 0.42, roughness: 0.85, metalness: 0.15,
         vertexColors: true, side: THREE.FrontSide,
       });
+      // Distance-thin the WEAVE. Minified, the woven-wire texels mip to a
+      // fractional alpha (~0.36 across the weave, 1.0 on the tension bands);
+      // scaling alpha down over 45→110 m pushes the weave below the alpha
+      // test while the bands and posts — which are what actually carry a
+      // catch fence's silhouette at distance — survive to the 130 m cutoff.
+      // No new uniforms, so it composes with the merger's fade patches.
+      mat.onBeforeCompile = (sh) => {
+        sh.vertexShader = sh.vertexShader
+          .replace('#include <common>', '#include <common>\nvarying float vMeshZ;')
+          .replace('#include <project_vertex>',
+            '#include <project_vertex>\nvMeshZ = -mvPosition.z;');
+        sh.fragmentShader = sh.fragmentShader
+          .replace('#include <common>', '#include <common>\nvarying float vMeshZ;')
+          .replace('#include <color_fragment>',
+            `#include <color_fragment>
+             diffuseColor.a *= mix( 1.0, 0.55, smoothstep( 45.0, 110.0, vMeshZ ) );`);
+      };
+      mat.customProgramCacheKey = () => 'props-catchmesh-thin';
       this.map.set('catchMesh', { mat, uvScale: 1, cast: false, receive: false });
       this.disposables.push(mat);
     }
@@ -2607,6 +2760,10 @@ interface Cfg {
   farSites: number;
   /** Turbines in the ridge-line wind farm. */
   turbines: number;
+  /** STREET venue only: facade blocks lining the lap. Zero-cost elsewhere. */
+  streetBlocks: number;
+  /** STREET venue only: moored superyachts (sailboats scale off this too). */
+  yachts: number;
 }
 
 const CFG: Record<QualityTier, Cfg> = {
@@ -2615,24 +2772,28 @@ const CFG: Record<QualityTier, Cfg> = {
     boundaries: 4, bales: 8, delineatorStep: 16, smallCutoff: 110, midCutoff: 260,
     seatRows: 5, viaductDetail: false,
     guideStep: 50, telegraph: true, clusters: 3, farSites: 5, turbines: 5,
+    streetBlocks: 110, yachts: 8,
   },
   medium: {
     buildings: 38, crowd: 96, cones: 38, lampCones: false, catchFence: true,
     boundaries: 6, bales: 14, delineatorStep: 12, smallCutoff: 150, midCutoff: 340,
     seatRows: 6, viaductDetail: true,
     guideStep: 44, telegraph: true, clusters: 4, farSites: 8, turbines: 6,
+    streetBlocks: 170, yachts: 14,
   },
   high: {
     buildings: 58, crowd: 210, cones: 58, lampCones: true, catchFence: true,
     boundaries: 9, bales: 22, delineatorStep: 8, smallCutoff: 200, midCutoff: 460,
     seatRows: 8, viaductDetail: true,
     guideStep: 38, telegraph: true, clusters: 5, farSites: 11, turbines: 8,
+    streetBlocks: 250, yachts: 20,
   },
   ultra: {
     buildings: 74, crowd: 320, cones: 78, lampCones: true, catchFence: true,
     boundaries: 12, bales: 30, delineatorStep: 8, smallCutoff: 260, midCutoff: 560,
     seatRows: 9, viaductDetail: true,
     guideStep: 34, telegraph: true, clusters: 5, farSites: 13, turbines: 9,
+    streetBlocks: 300, yachts: 26,
   },
 };
 
@@ -2865,6 +3026,28 @@ export class Props {
   /** `circuit` or `road`. See the VENUE block at the top of this file. */
   private venue: VenueStyle = 'road';
   private get isCircuit() { return this.venue === 'circuit'; }
+  private get isStreet() { return this.venue === 'street'; }
+
+  // ── street-venue state (all inert off the street branch) ─────────────────
+  /** Tarmac edge → barrier face, metres. From `VenueProfile.barrierOffset`. */
+  private streetOff = 1.6;
+  /** Tunnel spans, from `road.coveredRanges()` (contract seam 2). Built s. */
+  private covered: { s0: number; s1: number }[] = [];
+  /** Per-frame: −1/+1 = that side fronts harbour water, 0 = it does not. */
+  private harbourSide: Int8Array | null = null;
+  /** Per-frame lateral (m from centreline) of the quay edge on that side. */
+  private harbourEdge: Float32Array | null = null;
+  private harbourWater: ((x: number, z: number) => boolean) | null = null;
+  private seaY = -1e9;
+  /** Arc length of the elevation crest — the Casino plateau. */
+  private casinoS = 0;
+  /** The hairpin + the chicane pair: where the tyre stacks go. */
+  private stackCorners: Corner[] = [];
+  /** Moored craft whose heave `update()` drives. Empty off the harbour. */
+  private bobbers: {
+    mesh: THREE.InstancedMesh; n: number;
+    baseY: Float32Array; phase: Float32Array; amp: number; w: number;
+  }[] = [];
   /**
    * ── THE ENVELOPE, MEASURED ───────────────────────────────────────────────
    * Half-width of DEAD-FLAT graded ground either side of the centreline, in
@@ -2991,6 +3174,7 @@ export class Props {
   private poolMat: THREE.MeshBasicMaterial | null = null;
   private coneMat: THREE.MeshBasicMaterial | null = null;
   private lastNight = -1;
+  private lastDusk = -1;
   private animCentre = new THREE.Vector3();
   private lightSection = { s0: 0, s1: 0 };
 
@@ -3055,6 +3239,28 @@ export class Props {
       this.buildOutlyingBuildings();
       this.buildLandmarks();
       this.buildFarSilhouettes();
+    } else if (this.isStreet) {
+      // ═══ HARBOUR STREET CIRCUIT — the third register. ═══════════════════
+      // The suppression IS the venue: no guardrail, no telegraph, no
+      // hedgerows, no villages, no valley bridge or viaduct (gated in
+      // buildBridges), no km posts, no chevrons, no alpine landmarks or far
+      // silhouettes — the city and the sea replace all of it, and the budget
+      // the alpine dressing used is what the facades are paid with.
+      this.defineStreetMaterials();
+      this.streetInit();
+      this.buildEnvelope();
+      this.buildStreetBarriers();
+      this.buildStartFinish();      // gantry, grid decals, pit wall, stand
+      this.buildStreetPit();
+      this.buildVenueDressing();    // marshal posts + braking boards
+      this.buildTunnel();
+      this.buildCasino();
+      this.buildPiscineStand();
+      this.buildStreetFacades();
+      this.buildHarbour();
+      // NO buildFloodlights(): `floodAlwaysOn` bakes ONLY the tunnel
+      // luminaire chain published by buildTunnel — a street at golden hour
+      // has no stadium masts (contract seam 4).
     } else {
       this.buildGuardrail();
       this.buildGuidePosts();
@@ -3115,7 +3321,13 @@ export class Props {
     this.venueMerger.build(this.object, this.geos, {
       chunk: 220, chunkMin: 240, lod: this.lod, tag: 'v.',
       shadowCutoff: (k) => this.shadowFar(k),
-      drawCutoff: () => Infinity,
+      // Street only, so the incumbent venues render exactly as before: the
+      // harbour fence mesh and the hoardings dissolve at the distances the
+      // V_*_CUT constants were derived for. The facades this venue adds are
+      // what the reclaimed fill pays for.
+      drawCutoff: this.isStreet
+        ? (k) => (k === 'catchMesh' ? V_FENCE_MESH_CUT : k === 'hoarding' ? V_HOARD_CUT : Infinity)
+        : () => Infinity,
     });
     this.farMerger.build(this.object, this.geos, { forceCast: false, forceReceive: false, tag: 'far.' });
     this.inst.build(this.object, this.lod, this.geos, this.mats);
@@ -3927,6 +4139,8 @@ export class Props {
       // 20 mm board — nothing a 162 mm cascade-2 texel can hold past ~120 m —
       // and the crowd sheet is painted onto a deck that is already a caster.
       case 'hoarding': return 120;
+      // a 3 mm canvas sheet: its shadow on the facade matters to ~100 m, no further
+      case 'awning': return 100;
       case 'catchMesh': case 'crowdTex': return 0;
       // buildings, walls, roofs, hedgerows — real occluders, keep them
       default: return sd * 1.3;
@@ -4260,6 +4474,160 @@ export class Props {
       b.box(0, 0, -0.06, 0.56, 0.38, 0.28, _c2.setRGB(0.10, 0.11, 0.13));
       this.inst.define('floodHead', {
         geo: b.geometry(), mat: e.mat, cutoff: 1e6, cast: false, colored: true, bucketed: false,
+      });
+    }
+
+    // ── harbour kinds (street venue). Defined unconditionally like floodHead:
+    // an empty kind costs one small geometry and keeps the archetype table
+    // identical across circuits, which is what keeps prop diffs readable.
+    // `onBuild` captures each built bucket for the heave in `update()`.
+    const bob = (amp: number, w: number) => (mesh: THREE.InstancedMesh) => {
+      const n = mesh.count;
+      const arr = mesh.instanceMatrix.array as Float32Array;
+      const baseY = new Float32Array(n);
+      const phase = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        baseY[i] = arr[i * 16 + 13];
+        phase[i] = (arr[i * 16 + 12] * 0.131 + arr[i * 16 + 14] * 0.173) % TAU;
+      }
+      this.bobbers.push({ mesh, n, baseY, phase, amp, w });
+    };
+    // quay bollard — squat cast-iron mushroom
+    {
+      const e = m.entry('metal');
+      const b = new RawBuilder(e.uvScale);
+      b.identity();
+      b.grime(0, 0.2, 0.4);
+      b.lathe([0.13, 0, 0.115, 0.06, 0.10, 0.44, 0.13, 0.52, 0.10, 0.62, 0.0, 0.70], 9,
+        _c1.setRGB(1, 1, 1));
+      this.inst.define('bollard', {
+        geo: b.geometry(), mat: e.mat, cutoff: small, cast: true, colored: true,
+        bucketed: true, shadowCutoff: 90,
+      });
+    }
+    // mooring buoy — origin at the waterline
+    {
+      const e = m.entry('metal');
+      const b = new RawBuilder(e.uvScale);
+      b.identity();
+      b.lathe([0.0, -0.12, 0.28, 0.0, 0.34, 0.22, 0.24, 0.44, 0.06, 0.55, 0.05, 0.92, 0.0, 0.98], 9,
+        _c1.setRGB(1, 1, 1));
+      this.inst.define('buoy', {
+        geo: b.geometry(), mat: e.mat, cutoff: mid, cast: false, colored: true,
+        bucketed: true, cell: 400, onBuild: bob(0.10, 1.9),
+      });
+    }
+    // superyacht — 26 m motor yacht, origin at the waterline, bow along +Z
+    {
+      const e = m.entry('metal');
+      const b = new RawBuilder(e.uvScale);
+      // Hull white held WELL under 1.0: pass-02's 1.06 × the metal gain made
+      // every moored yacht a clipped white mass — "white ziggurats". 0.88 ×
+      // gain still reads gelcoat-white against the sea without blooming.
+      const hull = _c1.setRGB(0.88, 0.89, 0.92).clone();
+      const dk = new THREE.Color(0.62, 0.50, 0.36);
+      const band = new THREE.Color(0.07, 0.09, 0.12);
+      b.identity();
+      b.grime(0.35, 0.55, 0.3);           // boot-stripe waterline soiling
+      const BW = 6.2, midL = 18;
+      const zf = -2.5 + midL / 2;         // midbody front
+      const stemZ = zf + 7.5;
+      const zb = -2.5 - midL / 2;         // stern
+      // ── FLARED midbody, not a box: topsides lean outward from a narrower
+      // waterline, with a dark antifoul band below the knuckle — hull
+      // curvature and the dark hull band the critic asked for.
+      const xw0 = BW * 0.42;              // half-beam at the waterline
+      const xw1 = BW * 0.4507;            // half-beam at the knuckle (y 0.55)
+      const xw2 = BW / 2;                 // half-beam at deck (y 2.4)
+      const bandDk = new THREE.Color(0.10, 0.12, 0.15);
+      // right side (+X): antifoul band, then flared topsides
+      b.face(xw0, -0.6, zf, xw0, -0.6, zb, xw1, 0.55, zb, xw1, 0.55, zf,
+        0, 0, midL, 1.15, bandDk);
+      b.face(xw1, 0.55, zf, xw1, 0.55, zb, xw2, 2.4, zb, xw2, 2.4, zf,
+        0, 0, midL, 1.85, hull);
+      // left side (−X)
+      b.face(-xw0, -0.6, zb, -xw0, -0.6, zf, -xw1, 0.55, zf, -xw1, 0.55, zb,
+        0, 0, midL, 1.15, bandDk);
+      b.face(-xw1, 0.55, zb, -xw1, 0.55, zf, -xw2, 2.4, zf, -xw2, 2.4, zb,
+        0, 0, midL, 1.85, hull);
+      // raked transom: deck edge overhangs the waterline aft
+      b.face(xw0, -0.6, zb, -xw0, -0.6, zb, -xw2, 2.4, zb - 0.9, xw2, 2.4, zb - 0.9,
+        0, 0, BW, 3.1, hull);
+      // bow: two flanks + foredeck closing the dropped +Z face to a stem
+      b.face(BW / 2, -0.6, zf, BW / 2, 2.4, zf, 0, 2.6, stemZ, 0, -0.2, stemZ,
+        0, 0, 8, 3, hull);
+      b.face(-BW / 2, 2.4, zf, -BW / 2, -0.6, zf, 0, -0.2, stemZ, 0, 2.6, stemZ,
+        0, 0, 8, 3, hull);
+      b.face(BW / 2, 2.4, zf, -BW / 2, 2.4, zf, -0.12, 2.6, stemZ, 0.12, 2.6, stemZ,
+        0, 0, 6, 7.5, hull);
+      b.grime(null);
+      b.box(0, 2.44, -2.5, BW - 0.6, 0.07, midL - 0.6, dk);               // teak deck
+      // navy sheer stripe along the gunwale — the nautical read at a glance
+      b.box(0, 2.34, -2.5, BW + 0.04, 0.12, midL - 0.2, band);
+      // hull glazing band — the long dark window strip modern superyachts
+      // carry mid-topside. At 300 m it is the difference between "white slab"
+      // and "yacht": a second dark horizontal against the white, between the
+      // antifoul line and the sheer stripe.
+      b.box(0, 1.52, -3.2, BW * 0.93, 0.30, midL * 0.62, bandDk);
+      // ── superstructure. The pass-01 stack was two boxes and the critic saw
+      // "HVAC plant rooms" on the skyline: what says YACHT from 400 m is the
+      // RAKE — every vertical surface leans, every deck steps back aft.
+      const hw2 = (BW - 1.6) / 2;
+      b.box(0, 3.25, -5.0, BW - 1.6, 1.6, 11, hull);                       // main house
+      b.box(0, 3.30, -5.0, BW - 1.5, 0.65, 10.4, band);                    // glazing band
+      // raked windscreen wedge closing the house front
+      b.face(-hw2 + 0.2, 2.48, 1.7, hw2 - 0.2, 2.48, 1.7,
+        hw2 - 0.55, 4.07, 0.5, -hw2 + 0.55, 4.07, 0.5, 0, 0, 4.4, 2.0, hull);
+      b.triFace(hw2 - 0.2, 2.48, 1.7, 0, 0, hw2, 2.48, 0.5, 1.4, 0,
+        hw2 - 0.55, 4.07, 0.5, 1.2, 1.7, hull);
+      b.triFace(-hw2, 2.48, 0.5, 0, 0, -hw2 + 0.2, 2.48, 1.7, 1.4, 0,
+        -hw2 + 0.55, 4.07, 0.5, 0.2, 1.7, hull);
+      // upper deck: shorter, stepped aft, its own rake
+      const uw = (BW - 2.7) / 2;
+      b.box(0, 4.55, -7.0, BW - 2.7, 1.2, 6.5, hull);
+      b.box(0, 4.60, -7.0, BW - 2.6, 0.50, 6.0, band);
+      b.face(-uw + 0.1, 4.07, -2.7, uw - 0.1, 4.07, -2.7,
+        uw - 0.4, 5.17, -3.75, -uw + 0.4, 5.17, -3.75, 0, 0, 3.2, 1.5, hull);
+      // radar arch + mast cluster — the skyline silhouette that says "boat"
+      b.cyl(BW / 2 - 1.5, 5.2, -9, 0.55, 6.3, -9.4, 0.09, 0.07, 6, hull);
+      b.cyl(-(BW / 2 - 1.5), 5.2, -9, -0.55, 6.3, -9.4, 0.09, 0.07, 6, hull);
+      b.cyl(-0.6, 6.25, -9.4, 0.6, 6.25, -9.4, 0.07, 0.07, 5, hull, true, true);
+      b.cyl(0, 6.3, -9.4, 0, 8.5, -9.6, 0.05, 0.02, 5, hull, false, true);   // main mast
+      b.cyl(-0.85, 7.15, -9.5, 0.85, 7.15, -9.5, 0.025, 0.025, 4, hull);     // spreader
+      b.lathe([0.0, 0.0, 0.17, 0.07, 0.21, 0.2, 0.17, 0.33, 0.0, 0.4], 8, hull,
+        0, 6.55, -9.4);                                                      // radome
+      // bow staff — tiny, and it finishes the profile
+      b.cyl(0, 2.6, stemZ - 0.15, 0, 3.35, stemZ - 0.3, 0.02, 0.015, 4, hull);
+      this.inst.define('superyacht', {
+        geo: b.geometry(), mat: e.mat, cutoff: mid * 1.6, cast: true, colored: true,
+        bucketed: true, cell: 400, shadowCutoff: 240, onBuild: bob(0.05, 0.8),
+      });
+    }
+    // sailboat — 9.5 m sloop at anchor, furled main on the boom
+    {
+      const e = m.entry('metal');
+      const b = new RawBuilder(e.uvScale);
+      const hull = _c1.setRGB(0.89, 0.90, 0.93).clone();
+      const sail = new THREE.Color(0.96, 0.94, 0.87);
+      b.identity();
+      const BW = 2.7, midL = 6.5;
+      const zf = -0.4 + midL / 2;
+      const stemZ = zf + 3.0;
+      b.box(0, 0.42, -0.4, BW, 0.84, midL, hull, 0x3f & ~16);
+      b.face(BW / 2, 0.0, zf, BW / 2, 0.84, zf, 0, 0.95, stemZ, 0, 0.1, stemZ,
+        0, 0, 3.2, 0.9, hull);
+      b.face(-BW / 2, 0.84, zf, -BW / 2, 0.0, zf, 0, 0.1, stemZ, 0, 0.95, stemZ,
+        0, 0, 3.2, 0.9, hull);
+      b.face(BW / 2, 0.84, zf, -BW / 2, 0.84, zf, -0.06, 0.95, stemZ, 0.06, 0.95, stemZ,
+        0, 0, 2.7, 3.0, hull);
+      b.box(0, 1.05, -1.0, BW - 0.9, 0.45, 3.2, hull);                    // coachroof
+      b.cyl(0, 0.85, 0.8, 0, 11.6, 0.8, 0.07, 0.03, 6, hull, false, true); // mast
+      b.cyl(0, 1.95, 0.8, 0, 1.85, -2.6, 0.05, 0.04, 5, hull, false, true); // boom
+      b.cyl(0, 2.08, 0.65, 0, 1.98, -2.45, 0.09, 0.07, 5, sail);          // furled main
+      b.cyl(0, 11.5, 0.8, 0, 1.0, stemZ - 0.2, 0.012, 0.012, 3, hull);    // forestay
+      this.inst.define('sailboat', {
+        geo: b.geometry(), mat: e.mat, cutoff: mid, cast: true, colored: true,
+        bucketed: true, cell: 400, shadowCutoff: 160, onBuild: bob(0.09, 1.3),
       });
     }
   }
@@ -5697,10 +6065,14 @@ export class Props {
       const cx = c.p.x - c.r.x * 0.19, cz = c.p.z - c.r.z * 0.19;
       const seg = Math.hypot(cx - ax, cz - az);
       const u0 = (run / 30) % 1, u1 = u0 + seg / 30;
-      // u stays keyed to arc length (u0 → frame k, u1 → frame k+1) so adjacent
-      // quads share it at their common edge; only the winding is reversed.
+      // u keyed to arc length, NEGATED. Pass-02 frame 10 showed the old
+      // mapping (u increasing along +s) rendered the lettering MIRROR-FLIPPED
+      // as seen from the carriageway on this wall's winding. Each frame keeps
+      // its own arc-length u (adjacent quads still share the value at their
+      // common edge — that is what keeps the text unbroken) but the direction
+      // is reversed, which is exactly a horizontal flip of the banner.
       bb.face(cx, c.p.y + 0.18, cz, ax, a.p.y + 0.18, az, ax, a.p.y + 0.80, az, cx, c.p.y + 0.80, cz,
-        u1, 0, u0, 1, _c1.setRGB(1, 1, 1));
+        -u1, 0, -u0, 1, _c1.setRGB(1, 1, 1));
       run += seg;
     }
 
@@ -5868,13 +6240,34 @@ export class Props {
   /** Instanced low-poly spectators with a vertex-shader shimmer. */
   private buildCrowd(M: THREE.Matrix4, rows: number, bays: number, seatW: number, rise: number, depth: number, width: number) {
     const e = this.mats.entry('metal');
-    const b = new RawBuilder(e.uvScale);
     const c = _c1.setRGB(1, 1, 1);
-    b.identity();
-    // torso (tapered), shoulders, head — ~50 tris, reads as a person at 30 m+
-    b.lathe([0.0, 0.0, 0.15, 0.02, 0.17, 0.42, 0.20, 0.74, 0.13, 0.86, 0.0, 0.88], 7, c);
-    b.lathe([0.0, 0.86, 0.085, 0.90, 0.10, 0.99, 0.06, 1.06, 0.0, 1.08], 7, c);
-    const geo = b.geometry();
+    // Torso and head are SEPARATE instanced meshes sharing the same matrix
+    // list: pass-02 tinted both with one instance colour and the critic read
+    // "pastel bowling-pin shapes with no heads". The torso takes the shirt
+    // colour, the head an independent skin tone, and both geometries carry a
+    // baked top-light gradient (bright shoulders, dark hem) so the figures
+    // shade like people instead of unlit pins.
+    const bT = new RawBuilder(e.uvScale);
+    bT.identity();
+    bT.lathe([0.0, 0.0, 0.15, 0.02, 0.17, 0.42, 0.20, 0.74, 0.13, 0.86, 0.0, 0.88], 7, c);
+    const geo = bT.geometry();
+    const bH = new RawBuilder(e.uvScale);
+    bH.identity();
+    bH.lathe([0.0, 0.84, 0.085, 0.88, 0.10, 0.99, 0.06, 1.08, 0.0, 1.10], 7, c);
+    const geoH = bH.geometry();
+    const bakeShade = (g: THREE.BufferGeometry, y0: number, y1: number, lo: number) => {
+      const pos = g.getAttribute('position');
+      const col = g.getAttribute('color');
+      if (!pos || !col) return;
+      for (let i = 0; i < pos.count; i++) {
+        const t = clamp((pos.getY(i) - y0) / (y1 - y0), 0, 1);
+        const s = lo + (1 - lo) * t;
+        col.setXYZ(i, col.getX(i) * s, col.getY(i) * s, col.getZ(i) * s);
+      }
+      col.needsUpdate = true;
+    };
+    bakeShade(geo, 0.0, 0.86, 0.52);
+    bakeShade(geoH, 0.84, 1.10, 0.74);
 
     const mat = new THREE.MeshStandardMaterial({
       color: 0xffffff, vertexColors: true, roughness: 0.92, metalness: 0,
@@ -5901,11 +6294,17 @@ export class Props {
     const want = this.cfg.crowd;
     const mats: THREE.Matrix4[] = [];
     const cols: THREE.Color[] = [];
+    const skins: THREE.Color[] = [];
     const shirt = [
       new THREE.Color(0.62, 0.14, 0.14), new THREE.Color(0.14, 0.22, 0.45),
       new THREE.Color(0.85, 0.82, 0.76), new THREE.Color(0.20, 0.36, 0.22),
       new THREE.Color(0.72, 0.55, 0.16), new THREE.Color(0.30, 0.30, 0.33),
       new THREE.Color(0.55, 0.30, 0.48),
+    ];
+    const skin = [
+      new THREE.Color(0.80, 0.60, 0.44), new THREE.Color(0.55, 0.36, 0.23),
+      new THREE.Color(0.89, 0.73, 0.60), new THREE.Color(0.42, 0.27, 0.16),
+      new THREE.Color(0.83, 0.64, 0.48),
     ];
     for (let r = 0; r < rows && mats.length < want; r++) {
       for (let s = 0; s < bays && mats.length < want; s++) {
@@ -5914,7 +6313,10 @@ export class Props {
         const edge = 1 - Math.abs(s / (bays - 1) - 0.5) * 1.7;
         if (this.rng.next() > clamp(edge, 0.12, 0.95) * 0.9) continue;
         const x = -width / 2 + seatW * (s + 0.5) + this.rng.range(-0.06, 0.06);
-        const y = r * rise + rise + 0.2;
+        // roughly half the crowd SITS — the pose split is what stops a full
+        // stand from reading as one repeated pin
+        const seated = this.rng.bool(0.45);
+        const y = r * rise + rise + 0.2 - (seated ? 0.30 : 0);
         const z = r * depth + depth * 0.5 + this.rng.range(-0.05, 0.05);
         // facing the track (local −Z), like the seats they are standing at
         const m = new THREE.Matrix4().makeRotationY(Math.PI + this.rng.range(-0.4, 0.4));
@@ -5924,28 +6326,33 @@ export class Props {
         m.premultiply(M);
         mats.push(m);
         cols.push(this.rng.pick(shirt));
+        skins.push(this.rng.pick(skin));
       }
     }
-    if (!mats.length) { geo.dispose(); return; }
+    if (!mats.length) { geo.dispose(); geoH.dispose(); return; }
     const n = mats.length;
-    const mesh = new THREE.InstancedMesh(geo, mat, n);
-    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3);
     const rand = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      mesh.setMatrixAt(i, mats[i]);
-      mesh.setColorAt(i, cols[i]);
-      rand[i] = this.rng.next();
-    }
-    geo.setAttribute('aRand', new THREE.InstancedBufferAttribute(rand, 1));
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    mesh.castShadow = false;
-    mesh.matrixAutoUpdate = false;
-    mesh.name = 'props.crowd';
-    mesh.computeBoundingSphere();
-    this.object.add(mesh);
-    this.geos.push(geo);
-    this.crowdMesh = mesh;
+    for (let i = 0; i < n; i++) rand[i] = this.rng.next();
+    const addLayer = (g: THREE.BufferGeometry, tint: THREE.Color[], name: string) => {
+      const mesh = new THREE.InstancedMesh(g, mat, n);
+      mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3);
+      for (let i = 0; i < n; i++) {
+        mesh.setMatrixAt(i, mats[i]);
+        mesh.setColorAt(i, tint[i]);
+      }
+      g.setAttribute('aRand', new THREE.InstancedBufferAttribute(rand, 1));
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      mesh.castShadow = false;
+      mesh.matrixAutoUpdate = false;
+      mesh.name = name;
+      mesh.computeBoundingSphere();
+      this.object.add(mesh);
+      this.geos.push(g);
+      return mesh;
+    };
+    this.crowdMesh = addLayer(geo, cols, 'props.crowd');
+    addLayer(geoH, skins, 'props.crowdHeads');
   }
 
   /** Two chequered flags on poles by the line, waving in the vertex shader. */
@@ -6087,6 +6494,24 @@ export class Props {
 
     // ── the barrier line.
     const sStart = this.startS();
+    const street = this.isStreet;
+    /**
+     * STREET stand-off. `barrierOffset` (1.6 m) from the tarmac edge instead
+     * of the 4 m `V_BARRIER_MIN` floor — that closeness IS the venue. The one
+     * exception is the start-line keep-clear corridor: nothing solid may stand
+     * within `hw + KC_LAT` there (the player's first frame is composed in it),
+     * so the line eases out to the pit-wall setback over 24 m and back.
+     */
+    const streetWant = (f: Frame): number => {
+      const sd = this.startDs(f.s);
+      const m0 = KC_S0 - 24, m1 = KC_S1 + 24;
+      let t = 0;
+      if (sd > m0 && sd < m1) {
+        t = sd < KC_S0 ? (sd - m0) / (KC_S0 - m0) : sd > KC_S1 ? (m1 - sd) / (m1 - KC_S1) : 1;
+        t = clamp(t, 0, 1);
+      }
+      return f.hw + lerp(this.streetOff, KC_LAT + KC_MARGIN + 0.2, t);
+    };
     for (let i = 0; i < N; i++) {
       const f = this.frames[i];
       for (let sIdx = 0; sIdx < 2; sIdx++) {
@@ -6094,7 +6519,9 @@ export class Props {
         const env = sIdx === 0 ? this.envL[i] : this.envR[i];
         // Inboard of the bench edge by the barrier's own clearance, and never
         // closer to the tarmac than the run-off is wide enough to allow.
-        const want = Math.max(f.hw + V_BARRIER_MIN, env - V_BARRIER_CLEAR);
+        const want = street
+          ? streetWant(f)
+          : Math.max(f.hw + V_BARRIER_MIN, env - V_BARRIER_CLEAR);
         const lat = side * want;
         const x = f.p.x + f.r.x * lat, z = f.p.z + f.r.z * lat;
         // Foot: the LOW corner of a small footprint, buried slightly, so no
@@ -6107,18 +6534,32 @@ export class Props {
       // Type. Concrete through the start complex (the pit wall and the main
       // stand's frontage are both walls), TecPro on the outside of anything
       // tight enough to be arrived at badly, Armco everywhere else.
-      const ds = Math.abs(this.startDs(f.s));
+      const sd = this.startDs(f.s);
+      const ds = Math.abs(sd);
       const t = ds < 130 ? 2 : 1;
       this.vtL[i] = t; this.vtR[i] = t;
+      if (street) {
+        // Concrete wall + low fence where the track fronts the harbour; the
+        // pit wall (buildPitWall, +r through the start complex) replaces the
+        // run entirely — two parallel walls at the same setback z-fight.
+        const hs = this.harbourSide ? this.harbourSide[i] : 0;
+        if (hs === -1) this.vtL[i] = 2;
+        else if (hs === 1) this.vtR[i] = 2;
+        if (sd > -64 && sd < 64) this.vtR[i] = 0;
+      }
     }
-    for (const c of this.corners) {
-      if (c.radius > V_TECPRO_RADIUS) continue;
-      const i0 = this.frameAt(c.s0 - 40), i1 = this.frameAt(c.s1 + 20);
-      const span = ((i1 - i0 + N) % N) + 1;
-      for (let k = 0; k < span; k++) {
-        const i = (i0 + k) % N;
-        if (Math.abs(this.startDs(this.frames[i].s)) < 130) continue;
-        if (c.outside < 0) this.vtL[i] = 3; else this.vtR[i] = 3;
+    // TecPro is a permanent-circuit gesture; a street's corners are walled
+    // and tyre-stacked like everywhere else (see buildStreetBarriers).
+    if (!street) {
+      for (const c of this.corners) {
+        if (c.radius > V_TECPRO_RADIUS) continue;
+        const i0 = this.frameAt(c.s0 - 40), i1 = this.frameAt(c.s1 + 20);
+        const span = ((i1 - i0 + N) % N) + 1;
+        for (let k = 0; k < span; k++) {
+          const i = (i0 + k) % N;
+          if (Math.abs(this.startDs(this.frames[i].s)) < 130) continue;
+          if (c.outside < 0) this.vtL[i] = 3; else this.vtR[i] = 3;
+        }
       }
     }
     void sStart;
@@ -6584,9 +7025,1742 @@ export class Props {
     void N;
   }
 
+  // ═══════════════════════════════════════════════════════════════════════
+  //  THE HARBOUR STREET VENUE — Monte Carlo.
+  //
+  //  Everything below is reached ONLY from the `isStreet` constructor arm and
+  //  is therefore provably inert on the four incumbent circuits. Cross-
+  //  subsystem inputs are duck-typed to the frozen contract seams:
+  //    seam 2  road.coveredRanges()          → tunnel bore / portals / lamps
+  //    seam 3  terrain.seaLevelY / isHarbourWater → quay, moorings
+  //    seam 4  this.floodlights              → Environment bakes the tunnel
+  //                                            luminaires (floodAlwaysOn)
+  //  Every consumer degrades to "build nothing" when a seam is absent.
+  // ═══════════════════════════════════════════════════════════════════════
+
+  /** Resolve the street venue's cross-subsystem inputs, once, at boot. */
+  /**
+   * The two street-only material entries: slate mansards and awning canvas.
+   * Built HERE, not in `PropMaterials` — the constructor has no venue and the
+   * incumbents must not pay for canvases they never draw. Registered with
+   * Environment structurally, exactly the way the tunnel luminaire material is
+   * (contract: every new material calls `registerMaterial` at construction).
+   */
+  private defineStreetMaterials() {
+    const envReg = this.ctx.env as unknown as { registerMaterial?: (m: THREE.Material) => void };
+    const reg = envReg && typeof envReg.registerMaterial === 'function'
+      ? (m: THREE.Material) => envReg.registerMaterial!(m)
+      : (_m: THREE.Material) => {};
+    const tier = this.ctx.quality.tier;
+    {
+      const tex = buildSlateTexture(tier === 'low' ? 128 : 256);
+      this.mats.disposables.push(tex);
+      const mat = new THREE.MeshStandardMaterial({
+        map: tex, roughness: 0.88, metalness: 0, vertexColors: true,
+        envMapIntensity: 0.7,
+      });
+      reg(mat);
+      this.mats.map.set('slate', { mat, uvScale: 1 / 1.6, cast: true, receive: true });
+      this.mats.disposables.push(mat);
+    }
+    {
+      const tex = buildAwningTexture(tier === 'low' ? 128 : 256);
+      this.mats.disposables.push(tex);
+      // DoubleSide: an awning is seen from underneath half the time it is seen
+      // at all, and the count is small enough that the extra fill is noise.
+      const mat = new THREE.MeshStandardMaterial({
+        map: tex, roughness: 0.92, metalness: 0, vertexColors: true,
+        side: THREE.DoubleSide, envMapIntensity: 0.55,
+      });
+      reg(mat);
+      this.mats.map.set('awning', { mat, uvScale: 1, cast: true, receive: true });
+      this.mats.disposables.push(mat);
+    }
+  }
+
+  private streetInit() {
+    // Barrier stand-off from the published profile (contract seam 6).
+    const m = circuitModule as unknown as {
+      getCircuitVenue?: () => { barrierOffset?: number } | undefined;
+    };
+    if (typeof m.getCircuitVenue === 'function') {
+      const v = m.getCircuitVenue();
+      if (v && typeof v.barrierOffset === 'number' && v.barrierOffset > 0.4) {
+        this.streetOff = v.barrierOffset;
+      }
+    }
+    // Tunnel spans (contract seam 2).
+    const road = this.ctx.road as unknown as {
+      coveredRanges?: () => { s0: number; s1: number }[];
+    };
+    if (typeof road.coveredRanges === 'function') {
+      const r = road.coveredRanges();
+      if (Array.isArray(r)) {
+        this.covered = r.filter((rg) => rg
+          && Number.isFinite(rg.s0) && Number.isFinite(rg.s1) && rg.s1 - rg.s0 > 8);
+      }
+    }
+    // The sea (contract seam 3).
+    const terr = this.ctx.terrain as unknown as {
+      seaLevelY?: number;
+      isHarbourWater?: (x: number, z: number) => boolean;
+    };
+    if (typeof terr.isHarbourWater === 'function' && typeof terr.seaLevelY === 'number') {
+      this.harbourWater = terr.isHarbourWater.bind(this.ctx.terrain);
+      this.seaY = terr.seaLevelY;
+    }
+
+    // ── which side of each frame fronts the water, and where the quay edge is.
+    // Probed from the road spline (contract note 7: derive, never hard-code).
+    const N = this.frames.length;
+    this.harbourSide = new Int8Array(N);
+    this.harbourEdge = new Float32Array(N);
+    if (this.harbourWater) {
+      for (let i = 0; i < N; i++) {
+        const f = this.frames[i];
+        if (this.inCovered(f.s, 6)) continue;
+        for (const side of [-1, 1] as const) {
+          let found = -1;
+          for (let dd = 8; dd <= 42; dd += 2) {
+            const lat = side * (f.hw + dd);
+            if (this.harbourWater(f.p.x + f.r.x * lat, f.p.z + f.r.z * lat)) { found = dd; break; }
+          }
+          if (found > 0) {
+            // refine the waterline to half a metre
+            let edge = found;
+            for (let dd = found - 2; dd <= found; dd += 0.5) {
+              const lat = side * (f.hw + dd);
+              if (this.harbourWater(f.p.x + f.r.x * lat, f.p.z + f.r.z * lat)) { edge = dd; break; }
+            }
+            this.harbourSide[i] = side;
+            this.harbourEdge[i] = f.hw + edge - 0.8;   // coping just behind the line
+            break;
+          }
+        }
+      }
+      // close single-frame flickers, then smooth the edge inside each run —
+      // a quay wall that steps every 2 m is the loudest possible tell
+      for (let i = 0; i < N; i++) {
+        if (this.harbourSide[i]) continue;
+        const p = this.harbourSide[(i - 1 + N) % N], q = this.harbourSide[(i + 1) % N];
+        if (p !== 0 && p === q) {
+          this.harbourSide[i] = p;
+          this.harbourEdge[i] = (this.harbourEdge[(i - 1 + N) % N] + this.harbourEdge[(i + 1) % N]) / 2;
+        }
+      }
+      for (let pass = 0; pass < 2; pass++) {
+        const tmp = new Float32Array(N);
+        for (let i = 0; i < N; i++) {
+          const s0 = this.harbourSide[i];
+          if (!s0) { tmp[i] = this.harbourEdge[i]; continue; }
+          let sum = 0, cnt = 0;
+          for (let dd = -2; dd <= 2; dd++) {
+            const k = (i + dd + N) % N;
+            if (this.harbourSide[k] === s0) { sum += this.harbourEdge[k]; cnt++; }
+          }
+          tmp[i] = sum / Math.max(1, cnt);
+        }
+        this.harbourEdge.set(tmp);
+      }
+    }
+
+    // ── the Casino plateau: the crest of the climb, measured not named.
+    let hi = 0;
+    for (let i = 1; i < N; i++) if (this.frames[i].p.y > this.frames[hi].p.y) hi = i;
+    this.casinoS = this.frames[hi].s;
+
+    // ── the hairpin and the chicane: where the tyre stacks go.
+    if (this.corners.length) {
+      const L = this.len;
+      const byR = this.corners.slice().sort((a, b) => a.radius - b.radius);
+      const hairpin = byR[0];
+      this.stackCorners.push(hairpin);
+      // the chicane: the first opposite-signed pair after the tunnel exit,
+      // failing that the tightest adjacent opposite-signed pair on the lap
+      let pair: [Corner, Corner] | null = null;
+      if (this.covered.length) {
+        const exit = this.covered[0].s1;
+        const after = this.corners.slice().sort(
+          (a, b) => (((a.s0 - exit) % L) + L) % L - ((((b.s0 - exit) % L) + L) % L),
+        );
+        for (let k = 0; k + 1 < after.length; k++) {
+          const a = after[k], b = after[k + 1];
+          if (Math.sign(a.k) !== Math.sign(b.k) && (((b.s0 - a.s1) % L) + L) % L < 90) {
+            pair = [a, b];
+            break;
+          }
+        }
+      }
+      if (!pair) {
+        let best = Infinity;
+        for (let k = 0; k < this.corners.length; k++) {
+          const a = this.corners[k], b = this.corners[(k + 1) % this.corners.length];
+          const gap = (((b.s0 - a.s1) % L) + L) % L;
+          if (Math.sign(a.k) !== Math.sign(b.k) && gap < 90 && a.radius + b.radius < best) {
+            best = a.radius + b.radius;
+            pair = [a, b];
+          }
+        }
+      }
+      if (pair && pair[0] !== hairpin && pair[1] !== hairpin) {
+        this.stackCorners.push(pair[0], pair[1]);
+      }
+    }
+  }
+
+  /** Whether built arc length `s` lies inside a covered (tunnel) span. */
+  private inCovered(s: number, margin = 0): boolean {
+    const L = this.len;
+    for (const rg of this.covered) {
+      const d = (((s - rg.s0) % L) + L) % L;
+      if (d <= rg.s1 - rg.s0 + margin || d >= L - margin) return true;
+    }
+    return false;
+  }
+
+  /**
+   * MONACO PROTECTION — armco at arm's length, the whole lap.
+   *
+   * The same `vbx/vbz/vby/vt*` tables and the same `venueQuad` winding rule as
+   * the permanent-circuit barriers (front faces MUST wind toward the track or
+   * FrontSide culls one whole side of the lap), but the line stands at
+   * `barrierOffset` (1.6 m) instead of 4 m+, red/white through the corners,
+   * concrete wall + low spectator fence on the harbour side, and NO 5.2 m
+   * debris fence — the facades stand right there and the fence would erase
+   * them. The COLLIDERS are unchanged from the circuit branch: same chord,
+   * same array, same `V_FENCE_TOP` gate height, so physics sees exactly the
+   * contract it binds today.
+   */
+  private buildStreetBarriers() {
+    const N = this.frames.length;
+    const stride = Math.max(1, Math.round(V_BAY / FRAME_STEP));
+    const bArm = this.venueMerger.get('galv');
+    const bCon = this.venueMerger.get('render');
+    const bMesh = this.venueMerger.get('catchMesh');
+    const bBoard = this.venueMerger.get('hoarding');
+    bArm.identity(); bCon.identity(); bMesh.identity(); bBoard.identity();
+
+    // Paint tints stay AT OR UNDER 1.0: the pass-02 red sat at 1.42 and read
+    // as an emissive candy blotch under direct sun (critic: "appears to glow"),
+    // because anything over white is over the bloom threshold before lighting
+    // even starts. Galvanised map × these = worn signal red / sun-bleached
+    // white, non-emissive by construction.
+    const armWhite = new THREE.Color(0.92, 0.94, 0.97);
+    const armRed = new THREE.Color(0.98, 0.16, 0.13);
+    const conc = new THREE.Color(0.80, 0.79, 0.76);
+    const meshC = new THREE.Color(0.70, 0.72, 0.74);
+    const postC = new THREE.Color(0.68, 0.70, 0.72);
+    const white = new THREE.Color(1, 1, 1);
+
+    // Red/white bays through the corners — the loudest street-circuit
+    // signature there is. Plain sun-bleached white elsewhere.
+    const cornerBit = new Uint8Array(N);
+    for (const c of this.corners) {
+      if (c.radius > 220) continue;
+      const i0 = this.frameAt(c.s0 - 16), i1 = this.frameAt(c.s1 + 12);
+      const span = ((i1 - i0 + N) % N) + 1;
+      for (let k = 0; k < span; k++) cornerBit[(i0 + k) % N] = 1;
+    }
+
+    // ── THE RAILS ARE A REAL W-SECTION NOW ────────────────────────────────
+    // Pass 01 drew every street rail as one flat vertical quad, and the critic
+    // read it exactly as that. The road venue already owns the correct answer
+    // — `W_PROFILE` swept along frames with per-vertex crest/flange shading on
+    // the anisotropic galv maps, sigma posts and bolted spacer blocks — so the
+    // street rail is built from the same parts, TWO beams high (the stacked
+    // double rail every metre of the real principality runs), red/white per
+    // bay through the corners.
+    //
+    // Beam heights ride the ROAD (f.p.y + offsets), not the measured barrier
+    // foot: on the seafront the ground beyond the kerb falls to the beach, and
+    // a rail keyed to that foot sank until its top edge was below the tarmac —
+    // frame 01's "open beach, no barrier" is that defect. The posts still
+    // reach down to the real ground, however far down that is.
+    const normR = profileNormals(W_PROFILE);
+    const arcR = profileArc(W_PROFILE);
+    const mirrored = mirrorProfile(W_PROFILE);
+    const normL = profileNormals(mirrored);
+    const arcL = profileArc(mirrored);
+    const shadeFor = (prof: number[]) => {
+      const np = prof.length / 2;
+      const sh = new Float32Array(np);
+      for (let j = 0; j < np; j++) {
+        const y = prof[j * 2 + 1];
+        sh[j] = 0.68 + 0.28 * smoothstep(-RAIL_HALF, RAIL_HALF * 0.55, y);
+      }
+      return sh;
+    };
+    const shadeR = shadeFor(W_PROFILE);
+    const shadeL = shadeFor(mirrored);
+    /**
+     * Per-frame paint: red/white per bay through corners, white elsewhere.
+     * The red is WEATHERED per bay — a deterministic hash drifts each red bay
+     * toward a chalky bleached tone and each white bay a touch off-white, so
+     * the run reads as repainted-over-seasons steel rather than fresh plastic.
+     */
+    const bleached = new THREE.Color(0.70, 0.30, 0.24);
+    const bayHash = (b: number) => {
+      const x = Math.sin(b * 12.9898 + 4.1) * 43758.5453;
+      return x - Math.floor(x);
+    };
+    const paintAt = (i: number, out: THREE.Color) => {
+      const bayIdx = Math.floor(this.frames[i].s / V_BAY);
+      if (!cornerBit[i]) return out.copy(armWhite).multiplyScalar(0.94 + 0.06 * bayHash(bayIdx));
+      if (bayIdx & 1) return out.copy(armRed).lerp(bleached, bayHash(bayIdx) * 0.5);
+      return out.copy(armWhite).multiplyScalar(0.92 + 0.08 * bayHash(bayIdx));
+    };
+    /** Paint-region key: which constant colour a frame belongs to. */
+    const paintKey = (i: number) =>
+      (cornerBit[i] ? 2 : 0) + (Math.floor(this.frames[i].s / V_BAY) & 1);
+
+    for (let sIdx = 0; sIdx < 2; sIdx++) {
+      const side = (sIdx === 0 ? -1 : 1) as -1 | 1;
+      const types = sIdx === 0 ? this.vtL : this.vtR;
+      const prof = side > 0 ? mirrored : W_PROFILE;
+      const norm = side > 0 ? normL : normR;
+      const arc = side > 0 ? arcL : arcR;
+      const shade = side > 0 ? shadeL : shadeR;
+
+      // contiguous Armco runs. None can wrap the lap seam — the start complex
+      // is concrete for ±130 m — so a linear walk is exact.
+      let i = 0;
+      while (i < N) {
+        if (types[i] !== 1) { i++; continue; }
+        let j = i;
+        while (j < N && types[j] === 1) j++;
+        this.streetRailRun(bArm, i, j - 1, sIdx, side, prof, norm, arc, shade, paintAt, paintKey);
+        i = j;
+      }
+
+      // ── concrete walls, spectator fence, hoardings — per V_BAY bay ───────
+      let bay = 0;
+      for (let k = 0; k < N; k += stride) {
+        const type = types[k];
+        bay++;
+        if (type === 0) continue;             // the pit wall owns this run
+        const j2 = (k + stride) % N;
+        const f = this.frames[k];
+        const fb = this.frames[j2];
+        const ax = this.vbx[k * 2 + sIdx], az = this.vbz[k * 2 + sIdx], ay = this.vby[k * 2 + sIdx];
+        const bx = this.vbx[j2 * 2 + sIdx], bz = this.vbz[j2 * 2 + sIdx], by = this.vby[j2 * 2 + sIdx];
+        const inX = -side * f.r.x, inZ = -side * f.r.z;
+
+        if (type === 2) {
+          const h = V_WALL_H;
+          // Top edge referenced to the ROAD where the ground falls away (the
+          // same beach failure as the rails): the base stays buried at the
+          // measured foot, the wall face just grows taller on the outside.
+          const ta = Math.max(ay + h, f.p.y + h - 0.55);
+          const tb = Math.max(by + h, fb.p.y + h - 0.55);
+          bCon.grime(Math.min(ay, by), 0.7, 0.45);
+          this.venueQuad(bCon, side, ax, az, bx, bz, ay, by, ta, tb, 0, 0,
+            0, 0, V_BAY, h, conc);
+          // top cap, wound up — inherits the same side inversion as the face
+          const capX = inX * -V_BARRIER_T, capZ = inZ * -V_BARRIER_T;
+          const capC = _c3.copy(conc).multiplyScalar(1.06);
+          if (side > 0) {
+            bCon.face(bx, tb, bz, ax, ta, az,
+              ax + capX, ta, az + capZ, bx + capX, tb, bz + capZ,
+              0, 0, V_BAY, V_BARRIER_T, capC);
+          } else {
+            bCon.face(ax, ta, az, bx, tb, bz,
+              bx + capX, tb, bz + capZ, ax + capX, ta, az + capZ,
+              0, 0, V_BAY, V_BARRIER_T, capC);
+          }
+          bCon.grime(null);
+
+          // harbour side: low spectator fence standing on the wall
+          if (this.harbourSide && this.harbourSide[k] === side
+            && Math.abs(this.startDs(f.s)) > 130) {
+            const rise = 1.0;                  // fence panel above the wall cap
+            bArm.identity();
+            bArm.cyl(ax, ta - 0.5, az, ax, ta + rise, az, 0.042, 0.036, 5, postC, false, true);
+            this.venueQuad(bMesh, side, ax, az, bx, bz,
+              ta, tb, ta + rise, tb + rise, 0, 0,
+              0, 1, V_BAY / 2, 0.5, meshC);
+          }
+          continue;
+        }
+
+        // sponsor hoardings: short runs on the straights only — the corners
+        // keep their red/white rail bare, Monaco-fashion
+        if (!cornerBit[k] && (bay % 8) < 3 && !this.inCovered(f.s, 10)) {
+          const o = V_HOARD_IN;
+          // keyed to the road, like the rails — a board keyed to a beach foot
+          // buries itself
+          const hy0 = Math.max(ay, f.p.y - 0.75);
+          const hy1 = Math.max(by, fb.p.y - 0.75);
+          vcellUV(HOARD_CELLS[bay % HOARD_CELLS.length], _uvr, 2);
+          this.venueQuad(bBoard, side,
+            ax + inX * o, az + inZ * o, bx + inX * o, bz + inZ * o,
+            hy0 + V_HOARD_Y0, hy1 + V_HOARD_Y0, hy0 + V_HOARD_Y1, hy1 + V_HOARD_Y1,
+            0, 0, _uvr.u0, _uvr.v0, _uvr.u1, _uvr.v1, white);
+        }
+      }
+
+      // ── colliders: a CLOSED RING, both sides, no exceptions ──────────────
+      // Live QA: a car that ran wide DROVE INTO THE SEA. The old chain broke
+      // at every type-0 frame (the pit-wall span) and at the lap seam when N
+      // was not a multiple of the chord stride, which left 4–10 m diagonal
+      // holes at each end of the pit wall — straight onto the harbour basin.
+      // The pit wall still publishes its own overlapping run; physics caps
+      // duplicated contacts to one wall's impulse budget, so overlap is safe
+      // and a hole is not. The vbx line is defined on every frame (it eases
+      // out around the start complex), so the ring is walked unconditionally
+      // and closed explicitly back to its first point.
+      const cs = Math.max(1, Math.round(V_COLLIDER_CHORD / FRAME_STEP));
+      let px = 0, pz = 0, have = false;
+      let fx = 0, fz = 0;
+      for (let i = 0; i < N; i += cs) {
+        const x = this.vbx[i * 2 + sIdx], z = this.vbz[i * 2 + sIdx];
+        if (!have) { fx = x; fz = z; }
+        if (have) this.pushBarrier(px, pz, x, z, V_FENCE_TOP, types[i] === 2 ? 0.45 : 0.38);
+        px = x; pz = z; have = true;
+      }
+      if (have) this.pushBarrier(px, pz, fx, fz, V_FENCE_TOP, 0.4);
+    }
+
+    // ── tyre stacks at the chicane and the hairpin only. Stacks everywhere
+    // would hide the armco this venue exists to show.
+    for (const c of this.stackCorners) {
+      const sIdx = c.outside < 0 ? 0 : 1;
+      const i0 = this.frameAt(c.s0 - 10), i1 = this.frameAt(c.s1 + 6);
+      const span = ((i1 - i0 + N) % N) + 1;
+      for (let k = 0; k < span; k += 2) {
+        const i = (i0 + k) % N;
+        const f = this.frames[i];
+        const inX = -c.outside * f.r.x, inZ = -c.outside * f.r.z;
+        const x = this.vbx[i * 2 + sIdx] + inX * 0.36;
+        const z = this.vbz[i * 2 + sIdx] + inZ * 0.36;
+        this.yawBasis(_m4, x, this.vby[i * 2 + sIdx], z, Math.atan2(f.t.x, f.t.z) + k);
+        this.inst.push('tyreStack', _m4,
+          (k & 2) ? _c1.setRGB(10, 10, 9.5) : _c1.setRGB(1, 1, 1));
+      }
+    }
+  }
+
+  /**
+   * One contiguous street Armco run: TWO stacked W-beams swept along the
+   * published barrier line, sigma posts every frame (2 m) reaching down to the
+   * real ground, and a bolted spacer block behind the top beam. Same profile,
+   * same galv maps, same shading rules as the road venue's guardrail — the
+   * only things street about it are the line it stands on and the paint.
+   */
+  private streetRailRun(
+    b: RawBuilder, i0: number, i1: number, sIdx: number, side: -1 | 1,
+    prof: number[], norm: number[], arc: number[], shade: Float32Array,
+    paint: (i: number, out: THREE.Color) => THREE.Color,
+    paintKey: (i: number) => number,
+  ) {
+    const n = i1 - i0 + 1;
+    if (n < 2) return;
+    // Rebased frames ON the barrier line, Y at the road crown PLUS the
+    // banking arm (f.r.y × lateral — the same term railRun bakes): the beams
+    // ride the road, the posts take up whatever the ground does below them.
+    const framesLocal: Frame[] = [];
+    for (let i = i0; i <= i1; i++) {
+      const f = this.frames[i];
+      const bx = this.vbx[i * 2 + sIdx], bz = this.vbz[i * 2 + sIdx];
+      const latMag = Math.hypot(bx - f.p.x, bz - f.p.z);
+      const side2 = sIdx === 0 ? -1 : 1;
+      framesLocal.push({
+        p: new THREE.Vector3(bx, f.p.y + f.r.y * side2 * latMag, bz),
+        t: f.t, r: f.r, u: f.u, hw: f.hw, k: f.k, s: f.s,
+      });
+    }
+    const grimeBase = (li: number) => this.vby[(i0 + li) * 2 + sIdx];
+    // lower beam centre 0.30, upper at the road-venue standard height
+    const upperV = RAIL_TOP - RAIL_HALF;
+    // ── CRISP BAYS. One sweep over the whole run interpolates ring colour
+    // across every 2 m segment, and with 4 m bays that made HALF the rail a
+    // red→white gradient — the critic's "melted-candy smear". Sweeping each
+    // constant-paint span separately (spans share their boundary ring, each
+    // side emitting it in its own colour) turns every bay edge into a hard
+    // paint line, which is what a masked-and-sprayed rail actually has.
+    let a = 0;
+    while (a < n - 1) {
+      let e = a;
+      while (e < n - 1 && paintKey(i0 + e + 1) === paintKey(i0 + a)) e++;
+      const end = Math.min(e + 1, n - 1);          // include the boundary ring
+      paint(i0 + a, _c3);
+      const runC = _c3.clone();
+      const tint = (_li: number, out: THREE.Color) => out.copy(runC);
+      for (const v of [0.30, upperV]) {
+        sweep(b, framesLocal, a, end, prof, norm, arc,
+          0, v, tint, undefined, true, shade, grimeBase, 0.6, 0.32);
+      }
+      a = end;
+    }
+    // posts + bolted spacer blocks, every frame — 2 m module like the real rail
+    for (let li = 0; li < n; li++) {
+      const i = i0 + li;
+      const f = this.frames[i];
+      const px = framesLocal[li].p.x, pz = framesLocal[li].p.z;
+      const beamY = framesLocal[li].p.y + upperV;
+      const groundY = this.terrainAt(px, pz);
+      const footY = Math.min(groundY, f.p.y + 0.1) - 0.4;
+      const h = Math.max(0.55, beamY - footY);
+      const yaw = Math.atan2(f.t.x, f.t.z);
+      _m4.makeRotationY(yaw);
+      _m4b.makeScale(1, h, 1);                  // prototype spans y ∈ [−1, 0]
+      _m4.multiply(_m4b);
+      _m4.setPosition(px, beamY, pz);
+      // Posts stay GALVANIZED — real principality rails are painted on the
+      // beam faces only; a red sigma post is what made the run read as a
+      // slot-car kit. The spacer block sits on the painted beam, so it keeps
+      // the bay colour.
+      this.inst.push('railPost', _m4, _c1.setRGB(0.96, 0.97, 0.99));
+      // spacer + bolts facing the carriageway, on the top beam
+      this.basis(_m4, px, beamY, pz, -side * f.r.x, 0, -side * f.r.z);
+      paint(i, _c1);
+      this.inst.push('railHead', _m4, _c1);
+    }
+  }
+
+  /**
+   * The pit complex at street-circuit scale: six garages on a lane the
+   * profile's `envelopePit` grades, one glazed hospitality storey, team
+   * fascias. The pit WALL is buildPitWall's, called once from
+   * buildStartFinish — the circuit branch's double call is a documented
+   * defect this branch avoids.
+   */
+  private buildStreetPit() {
+    const sStart = this.startS();
+    const bays = 6;
+    const bayW = 11.0;
+    const total = bays * bayW;
+
+    const bs = this.merger.get('render');
+    const bm = this.merger.get('metal');
+    const bg = this.merger.get('glass');
+    const bf = this.merger.get('hoarding');
+    const cream = new THREE.Color(0.80, 0.75, 0.62);
+    const dark = new THREE.Color(0.20, 0.21, 0.23);
+    const glass = new THREE.Color(0.55, 0.62, 0.70);
+    const white = new THREE.Color(1, 1, 1);
+
+    for (let k = 0; k < bays; k++) {
+      const s = sStart - total * 0.5 + (k + 0.5) * bayW;
+      const i = this.frameAt(s);
+      const f = this.frames[i];
+      const yaw = Math.atan2(f.t.x, f.t.z);
+      const yawFP = yaw + Math.PI / 2;
+      const lat = f.hw + V_PIT_LANE_OUT;
+      const ox = f.p.x + f.r.x * lat, oz = f.p.z + f.r.z * lat;
+      const depth = 7.5, halfX = bayW / 2, halfZ = depth / 2;
+      const fcx = ox + Math.sin(yawFP) * halfZ, fcz = oz + Math.cos(yawFP) * halfZ;
+      const g = this.footprintGround(fcx, fcz, halfX, halfZ, yawFP, 4, 4);
+      const gy = clamp(g.max, g.min, g.min + 1.4);
+
+      _m4.makeRotationY(yawFP);
+      _m4.setPosition(ox, gy, oz);
+      const M = _m4.clone();
+      bs.setMatrix(M); bm.setMatrix(M); bg.setMatrix(M); bf.setMatrix(M);
+
+      const H = 5.2;
+      bs.grime(g.min, 1.0, 0.40);
+      bs.box(0, H / 2, halfZ, bayW, H, depth, cream, 0x3f & ~32);
+      bs.grime(null);
+      bm.box(0, 1.9, 0.35, bayW - 1.8, 3.8, 0.5, dark);
+      bm.box(0, 4.0, 0.1, bayW, 0.45, 0.5, _c3.copy(cream).multiplyScalar(0.86));
+      bg.box(0, H + 1.3, 0.55, bayW - 1.0, 2.2, 0.3, glass);
+      bs.box(0, H + 2.6, halfZ, bayW, 0.45, depth, cream);
+      vcellUV(VCELL.team0 + (k % 4), _uvr, 1);
+      bf.face(
+        -bayW / 2 + 0.5, 4.1, 0.02, bayW / 2 - 0.5, 4.1, 0.02,
+        bayW / 2 - 0.5, 5.1, 0.02, -bayW / 2 + 0.5, 5.1, 0.02,
+        _uvr.u0, _uvr.v0, _uvr.u1, _uvr.v1, white,
+      );
+      this.pushBarrierBox(fcx, fcz, halfX, halfZ, yawFP, 3.0, 0.45);
+    }
+  }
+
+  /** One grandstand on the piscine front — the only stand off the pit straight. */
+  private buildPiscineStand() {
+    if (!this.harbourSide) return;
+    const N = this.frames.length;
+    let bestLen = 0, bestStart = 0, bestSide = 0;
+    let i = 0;
+    while (i < N) {
+      const s0 = this.harbourSide[i];
+      if (!s0) { i++; continue; }
+      let j = i;
+      while (j < N && this.harbourSide[j] === s0) j++;
+      if (j - i > bestLen) { bestLen = j - i; bestStart = i; bestSide = s0; }
+      i = j;
+    }
+    if (bestLen * FRAME_STEP < 140) return;
+    const iAt = (bestStart + Math.round(bestLen * 0.6)) % N;
+    const f = this.frames[iAt];
+    const side = -bestSide as -1 | 1;      // landward, looking over the pool front
+    if (Math.abs(this.startDs(f.s)) < 170) return;   // never into the start complex
+    this.venueStand(f.s, side, 26);
+    const env = side < 0 ? this.envL[iAt] : this.envR[iAt];
+    const lat = side * (env + 12);
+    this.claimed.push({ x: f.p.x + f.r.x * lat, z: f.p.z + f.r.z * lat, r: 22 });
+  }
+
+  /**
+   * White half-annulus arch header proud of a facade — the cheapest belle-
+   * époque tell there is. Emitted in the given local frame, in the XY plane
+   * at `zP`, spanning θ = π…0 left to right so the ring winds toward +Z.
+   */
+  private archHeader(
+    b: RawBuilder, M: THREE.Matrix4, cx: number, y: number, r: number, zP: number,
+    col: THREE.Color,
+  ) {
+    b.setMatrix(M);
+    b.group();
+    const segs = 6, band = 0.22;
+    let p0x = cx - r, p0y = y, q0x = cx - r - band, q0y = y;
+    for (let k = 1; k <= segs; k++) {
+      const th = Math.PI - (k / segs) * Math.PI;
+      const p1x = cx + Math.cos(th) * r, p1y = y + Math.sin(th) * r;
+      const q1x = cx + Math.cos(th) * (r + band), q1y = y + Math.sin(th) * (r + band);
+      b.face(p0x, p0y, zP, p1x, p1y, zP, q1x, q1y, zP, q0x, q0y, zP,
+        0, 0, 0.4, band, col);
+      p0x = p1x; p0y = p1y; q0x = q1x; q0y = q1y;
+    }
+  }
+
+  /**
+   * One belle-époque street block. Origin at the plan centre on the lowest
+   * footprint corner (placement rule: level + skirt down, nothing floats);
+   * local +Z faces the track. The FRONT carries the full kit — punched
+   * openings with reveals via `addFacade`, balustraded balconies, cornices,
+   * pilasters, striped awnings, mansard roof band with dormers — and the
+   * returns and rear are plain masonry, because the camera lives on the road.
+   */
+  private addStreetBlock(
+    x: number, z: number, yaw: number, w: number, d: number, storeys: number,
+    rng: RNG, grand: boolean,
+  ) {
+    const bs = this.merger.get('render');
+    const br = this.merger.get('slate');
+    const bIron = this.merger.get('metal');
+    const bAwn = this.merger.get('awning');
+    // ── EIGHT palette combos, not five colours ──────────────────────────────
+    // Wall ≤ 0.83 so the render material's ×1.8 gain cannot clip a sunlit
+    // wall; each combo carries its own trim, SHUTTER colour and awning
+    // colourway so two neighbouring blocks in the same wall tint still differ.
+    const palette: {
+      wall: THREE.Color; trim: THREE.Color; shutter: THREE.Color; awn: number;
+    }[] = [
+      { wall: new THREE.Color(0.82, 0.76, 0.62), trim: new THREE.Color(0.91, 0.90, 0.87), shutter: new THREE.Color(0.30, 0.38, 0.34), awn: 0 },   // cream / sage
+      { wall: new THREE.Color(0.80, 0.66, 0.44), trim: new THREE.Color(0.90, 0.88, 0.83), shutter: new THREE.Color(0.26, 0.32, 0.41), awn: 1 },   // ochre / gustavian blue
+      { wall: new THREE.Color(0.74, 0.52, 0.38), trim: new THREE.Color(0.88, 0.86, 0.82), shutter: new THREE.Color(0.24, 0.34, 0.29), awn: 2 },   // terracotta / green
+      { wall: new THREE.Color(0.81, 0.68, 0.60), trim: new THREE.Color(0.92, 0.91, 0.88), shutter: new THREE.Color(0.33, 0.34, 0.37), awn: 0 },   // rose / dove grey
+      { wall: new THREE.Color(0.78, 0.75, 0.66), trim: new THREE.Color(0.89, 0.88, 0.84), shutter: new THREE.Color(0.36, 0.28, 0.23), awn: 2 },   // pale stone / walnut
+      { wall: new THREE.Color(0.77, 0.71, 0.52), trim: new THREE.Color(0.90, 0.89, 0.85), shutter: new THREE.Color(0.27, 0.35, 0.31), awn: 1 },   // sand / green
+      { wall: new THREE.Color(0.71, 0.75, 0.72), trim: new THREE.Color(0.91, 0.91, 0.89), shutter: new THREE.Color(0.29, 0.31, 0.42), awn: 0 },   // eau-de-nil / blue
+      { wall: new THREE.Color(0.83, 0.70, 0.49), trim: new THREE.Color(0.91, 0.89, 0.84), shutter: new THREE.Color(0.32, 0.25, 0.28), awn: 2 },   // apricot / aubergine
+    ];
+    const pal = rng.pick(palette);
+    const col = pal.wall;
+    const trim = pal.trim;
+    // Per-block proportion jitter: identical floor heights on every block was
+    // half of the "one prefab repeated" read — a street's cornice line steps.
+    const groundH = 3.5 + rng.range(0, 0.5), storeyH = 2.95 + rng.range(0, 0.3);
+    const h = groundH + (storeys - 1) * storeyH;
+    // Two roofscapes: mansard (slate band + dormers) or flat behind a parapet
+    // (pale gravel deck + rooftop clutter). The mix is what breaks the
+    // ridge-line repetition in the vista frames.
+    const mansard = rng.next() < 0.68;
+    const roofRise = mansard ? rng.range(1.9, 2.5) : 0.9;
+
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    const probe = (lx: number, lz: number) =>
+      this.terrainAt(x + lx * c + lz * s, z - lx * s + lz * c);
+    let lo = Infinity;
+    for (const [px, pz] of [[w / 2, d / 2], [-w / 2, d / 2], [w / 2, -d / 2], [-w / 2, -d / 2]] as const) {
+      lo = Math.min(lo, probe(px, pz));
+    }
+    const skirt = Math.max(0.35, probe(0, 0) - lo + 0.5);
+    _m4.makeRotationY(yaw);
+    _m4.setPosition(x, lo, z);
+    const M = _m4.clone();
+    const halfD = d / 2;
+    guardOpen('streetBlock', M, w / 2 + 1.3, halfD + 1.3, -skirt - 0.2, h + roofRise + 1.8);
+
+    // ── front facade: full belle-époque layout ──────────────────────────────
+    type Hole = { x0: number; y0: number; x1: number; y1: number; glass: boolean; lit: boolean };
+    const litChance = 0.24;
+    const holes: Hole[] = [];
+    /** Upper-storey french windows on the FRONT, kept for the ornament passes. */
+    const wins: { cx: number; x0: number; x1: number; y0: number; y1: number; st: number }[] = [];
+    const perStorey = clamp(Math.floor(w / 3.0), 2, 5);
+    for (let st = 1; st < storeys; st++) {
+      const base = groundH + (st - 1) * storeyH;
+      for (let k = 0; k < perStorey; k++) {
+        const cx = -w / 2 + (w * (k + 1)) / (perStorey + 1);
+        holes.push({
+          x0: cx - 0.56, y0: base + 0.32, x1: cx + 0.56, y1: base + 2.37,
+          glass: true, lit: rng.next() < litChance,
+        });
+        wins.push({ cx, x0: cx - 0.56, x1: cx + 0.56, y0: base + 0.32, y1: base + 2.37, st });
+      }
+    }
+    const nArc = clamp(Math.floor(w / 3.4), 2, 4);
+    const arcXs: number[] = [];
+    for (let k = 0; k < nArc; k++) {
+      const cx = -w / 2 + (w * (k + 1)) / (nArc + 1);
+      holes.push({
+        x0: cx - 0.85, y0: 0.12, x1: cx + 0.85, y1: 2.9,
+        glass: k !== (nArc >> 1), lit: rng.next() < 0.3,
+      });
+      arcXs.push(cx);
+    }
+    // holes shift into the facade frame (translated −skirt); `wins` stays in
+    // the M frame the relief passes below emit in — do NOT shift it.
+    for (const ho of holes) { ho.y0 += skirt; ho.y1 += skirt; }
+    _m4b.makeRotationY(0);
+    _m4.makeTranslation(0, -skirt, halfD);
+    _m4b.multiply(_m4);
+    _m4b.premultiply(M);
+    this.addFacade('render', _m4b.clone(), w, h + skirt, 0.32, holes, col, lo, 0.60);
+
+    // ── returns + rear: same plaster, sparse openings, real cornice returns —
+    // "facade treatment on ALL faces": the returns are what the ridge-line and
+    // three-quarter shots actually see.
+    const sides: { ang: number; half: number; wF: number; punched: boolean }[] = [
+      { ang: Math.PI, half: halfD, wF: w, punched: false },
+      { ang: Math.PI / 2, half: w / 2, wF: d, punched: true },
+      { ang: -Math.PI / 2, half: w / 2, wF: d, punched: true },
+    ];
+    for (const fc of sides) {
+      const sh: Hole[] = [];
+      if (fc.punched) {
+        const perS = clamp(Math.floor(d / 3.4), 1, 3);
+        for (let st = 1; st < storeys; st++) {
+          const base = groundH + (st - 1) * storeyH + skirt;
+          for (let k = 0; k < perS; k++) {
+            const cx = -fc.wF / 2 + (fc.wF * (k + 1)) / (perS + 1);
+            sh.push({
+              x0: cx - 0.55, y0: base + 0.5, x1: cx + 0.55, y1: base + 1.9,
+              glass: true, lit: rng.next() < 0.12,
+            });
+          }
+        }
+      }
+      _m4b.makeRotationY(fc.ang);
+      _m4.makeTranslation(0, -skirt, fc.half);
+      _m4b.multiply(_m4);
+      _m4b.premultiply(M);
+      this.addFacade('render', _m4b.clone(), fc.wF, h + skirt, 0.32, sh, col, lo, 0.60);
+    }
+
+    // ── white reliefs. The builder transform rule applies: set immediately
+    // before each primitive — addFacade above touched this same builder.
+    // String courses per storey, wrapped around all four faces.
+    for (let st = 1; st < storeys; st++) {
+      const yb = groundH + (st - 1) * storeyH;
+      bs.setMatrix(M);
+      bs.box(0, yb - 0.10, 0, w + 0.18, 0.16, d + 0.18, trim, 0x3f & ~4 & ~8);
+    }
+    // two-step crowning cornice with a frieze bead under it, all faces
+    bs.setMatrix(M);
+    bs.box(0, h - 0.30, 0, w + 0.22, 0.13, d + 0.22, trim, 0x3f & ~4 & ~8);
+    bs.box(0, h + 0.10, 0, w + 0.42, 0.30, d + 0.42, trim);
+    bs.box(0, h + 0.32, 0, w + 0.56, 0.12, d + 0.56, trim);
+    for (const sgn of [-1, 1] as const) {
+      bs.setMatrix(M);
+      bs.box(sgn * (w / 2 - 0.33), h / 2, halfD + 0.045, 0.66, h, 0.11,
+        _c3.copy(col).multiplyScalar(1.08));
+    }
+
+    // ── per-window ornament: sills, under-sill weather streaks, shutters ───
+    const shutterCh = grand ? 0.4 : 0.8;
+    for (const wn of wins) {
+      const wh = wn.y1 - wn.y0;
+      bs.setMatrix(M);
+      // weather streak washing down from the sill — the age story at 10 m
+      bs.face(wn.x0 + 0.06, wn.y0 - 0.62, halfD + 0.012, wn.x1 - 0.06, wn.y0 - 0.62, halfD + 0.012,
+        wn.x1 - 0.06, wn.y0 - 0.02, halfD + 0.012, wn.x0 + 0.06, wn.y0 - 0.02, halfD + 0.012,
+        0, 0, 1.0, 0.6, _c3.copy(col).multiplyScalar(0.80));
+      // projecting stone sill
+      bs.box(wn.cx, wn.y0 - 0.05, halfD + 0.08, (wn.x1 - wn.x0) + 0.24, 0.09, 0.22, trim);
+      // moulded window surround head
+      bs.box(wn.cx, wn.y1 + 0.10, halfD + 0.06, (wn.x1 - wn.x0) + 0.30, 0.14, 0.16, trim);
+      if (rng.bool(shutterCh)) {
+        for (const sg of [-1, 1] as const) {
+          const sx = sg < 0 ? wn.x0 - 0.20 : wn.x1 + 0.20;
+          bs.setMatrix(M);
+          bs.box(sx, (wn.y0 + wn.y1) / 2, halfD + 0.045, 0.36, wh - 0.06, 0.05, pal.shutter);
+          // louvre mid-rail — one line is enough to say "shutter" at 15 m
+          bs.box(sx, (wn.y0 + wn.y1) / 2, halfD + 0.078, 0.36, 0.05, 0.02,
+            _c3.copy(pal.shutter).multiplyScalar(0.78));
+        }
+      }
+    }
+
+    // ── balconies ──────────────────────────────────────────────────────────
+    if (grand) {
+      // full-width stone balustraded balconies on the grander blocks
+      for (let st = 1; st < storeys; st++) {
+        if (!rng.bool(0.8)) continue;
+        const yb = groundH + (st - 1) * storeyH;
+        bs.setMatrix(M);
+        bs.box(0, yb + 0.07, halfD + 0.26, w * 0.84, 0.14, 0.60, trim);
+        bs.box(0, yb + 0.52, halfD + 0.52, w * 0.84, 0.76, 0.09,
+          _c3.copy(trim).multiplyScalar(0.96));
+        bs.box(0, yb + 0.95, halfD + 0.52, w * 0.84, 0.10, 0.14, trim);
+      }
+    } else {
+      // wrought-iron juliet balconies on the french windows of the lower
+      // storeys — the single loudest belle-époque tell after the mansard.
+      // Held to storeys 1–3: that is where the road camera actually looks.
+      const iron = new THREE.Color(0.085, 0.09, 0.10);
+      for (const wn of wins) {
+        if (wn.st > 3 || !rng.bool(0.65)) continue;
+        const bw = (wn.x1 - wn.x0) + 0.52;
+        const yb = wn.y0 - 0.02;
+        bs.setMatrix(M);
+        bs.box(wn.cx, yb - 0.06, halfD + 0.22, bw + 0.14, 0.10, 0.48, trim);   // stone deck
+        bIron.setMatrix(M);
+        bIron.box(wn.cx, yb + 0.44, halfD + 0.45, bw, 0.045, 0.045, iron);     // top rail
+        bIron.box(wn.cx, yb + 0.10, halfD + 0.45, bw, 0.028, 0.028, iron);     // kick rail
+        const nb = clamp(Math.round(bw / 0.30), 4, 6);
+        for (let bi = 0; bi <= nb; bi++) {
+          const bx2 = wn.cx - bw / 2 + (bw * bi) / nb;
+          bIron.box(bx2, yb + 0.26, halfD + 0.45, 0.022, 0.38, 0.022, iron, 0x33);
+        }
+        for (const sg of [-1, 1] as const) {
+          bIron.box(wn.cx + sg * (bw / 2), yb + 0.44, halfD + 0.235, 0.04, 0.04, 0.43, iron);
+        }
+      }
+    }
+
+    // arched headers over the arcade on the grander blocks
+    if (grand) {
+      _m4b.makeRotationY(0);
+      _m4b.premultiply(M);
+      const Mf = _m4b.clone();
+      for (const cx of arcXs) this.archHeader(bs, Mf, cx, 2.9, 0.85, halfD + 0.035, trim);
+    }
+
+    // ── the shopfront layer: fascia band + CANVAS awnings with real sag ────
+    // Own material (`awning`): the pass-01 awnings borrowed the venue barrier
+    // stripe and the critic caught the copy-paste. Narrow fabric stripes, a
+    // per-palette colourway, and a two-chord belly with a hanging valance.
+    if (!grand) {
+      bs.setMatrix(M);
+      bs.box(0, 3.30, halfD + 0.05, w * 0.92, 0.52, 0.10,
+        _c3.copy(pal.shutter).multiplyScalar(1.12));
+      if (rng.bool(0.75)) {
+        const band = awningV(pal.awn);
+        const vMid = (band.v0 + band.v1) / 2;
+        const cWhite = new THREE.Color(1, 1, 1);
+        const shadowC = new THREE.Color(0.86, 0.86, 0.86);
+        for (const cx of arcXs) {
+          if (!rng.bool(0.8)) continue;
+          const wA = 2.4;
+          const yTop = 3.02, yHem = 2.42;
+          const z0a = halfD + 0.06, z1a = halfD + 1.05;
+          const zMid = (z0a + z1a) / 2;
+          const yMid = (yTop + yHem) / 2 - 0.16;      // the canvas belly
+          bAwn.setMatrix(M);
+          // outer chord: hem → belly (u along the width, stripes at 1 m tile)
+          bAwn.face(cx - wA / 2, yHem, z1a, cx + wA / 2, yHem, z1a,
+            cx + wA / 2, yMid, zMid, cx - wA / 2, yMid, zMid,
+            0, band.v0 + 0.05, wA, vMid, cWhite);
+          // inner chord: belly → wall bar
+          bAwn.face(cx - wA / 2, yMid, zMid, cx + wA / 2, yMid, zMid,
+            cx + wA / 2, yTop, z0a, cx - wA / 2, yTop, z0a,
+            0, vMid, wA, band.v1, shadowC);
+          // hanging valance off the hem
+          bAwn.face(cx - wA / 2, yHem - 0.24, z1a, cx + wA / 2, yHem - 0.24, z1a,
+            cx + wA / 2, yHem, z1a, cx - wA / 2, yHem, z1a,
+            0, band.v0, wA, band.v0 + 0.05, cWhite);
+        }
+      }
+    }
+
+    // ── the ROOF. Pass-02's flat tops were the loudest failure in the dawn
+    // vista: the full-footprint cap was a painted-metal slab at 0.86 albedo
+    // and clipped to paper white in any direct sun. Every top surface is now
+    // COURSED SLATE (dark blue-grey map, roughness 0.88 — physically unable
+    // to blow out) and the flat variant reads as a real roof deck behind a
+    // parapet with chimneys and plant clutter, not an unshaded lid.
+    const slateTint = new THREE.Color(0.96, 0.98, 1.03);
+    const deckTint = new THREE.Color(0.80, 0.83, 0.90);   // × slate map ≈ 0.3 albedo
+    if (mansard) {
+      const inset = Math.min(1.5, Math.min(w, d) * 0.18);
+      const ex = w / 2 + 0.28, ez = halfD + 0.28;
+      const tx = w / 2 - inset, tz = halfD - inset, ty = h + roofRise;
+      br.setMatrix(M);
+      br.face(-ex, h, ez, ex, h, ez, tx, ty, tz, -tx, ty, tz, 0, 0, w, 2.6, slateTint);
+      br.face(ex, h, -ez, -ex, h, -ez, -tx, ty, -tz, tx, ty, -tz, 0, 0, w, 2.6, slateTint);
+      br.face(ex, h, ez, ex, h, -ez, tx, ty, -tz, tx, ty, tz, 0, 0, d, 2.6, slateTint);
+      br.face(-ex, h, -ez, -ex, h, ez, -tx, ty, tz, -tx, ty, -tz, 0, 0, d, 2.6, slateTint);
+      // crown deck: slate courses too, a shade darker than the band — from the
+      // vista stations this IS the roof, so it takes the real material
+      br.box(0, ty + 0.07, 0, tx * 2 + 0.2, 0.14, tz * 2 + 0.2, deckTint);
+      // zinc ridge trim: a narrow edging line only, never a slab
+      bIron.setMatrix(M);
+      bIron.box(0, ty + 0.16, tz, tx * 2 + 0.2, 0.06, 0.18, _c3.setRGB(0.42, 0.44, 0.48));
+      bIron.box(0, ty + 0.16, -tz, tx * 2 + 0.2, 0.06, 0.18, _c3.setRGB(0.42, 0.44, 0.48));
+      const nd = clamp(Math.floor(w / 5.5), 1, 3);
+      for (let k = 0; k < nd; k++) {
+        const dx = (k - (nd - 1) / 2) * (w / (nd + 0.4));
+        const dz = halfD - inset * 0.55;
+        br.setMatrix(M);
+        br.box(dx, h + 0.75, dz, 1.0, 1.5, 1.0, slateTint);
+        const g2 = this.merger.get(rng.bool(0.3) ? 'lit' : 'glass');
+        g2.setMatrix(M);
+        g2.face(dx - 0.28, h + 0.35, dz + 0.51, dx + 0.28, h + 0.35, dz + 0.51,
+          dx + 0.28, h + 1.15, dz + 0.51, dx - 0.28, h + 1.15, dz + 0.51,
+          0, 0, 1, 1, _c1.setRGB(1, 1, 1));
+      }
+    } else {
+      // flat roof: parapet ring in the wall render, slate-grey deck sunk
+      // behind it so the parapet's own shadow lies across the deck edge
+      const px2 = w / 2 + 0.12, pz2 = halfD + 0.12;
+      bs.setMatrix(M);
+      bs.box(0, h + 0.45, pz2, w + 0.36, 0.9, 0.24, _c3.copy(col).multiplyScalar(0.97));
+      bs.box(0, h + 0.45, -pz2, w + 0.36, 0.9, 0.24, _c3.copy(col).multiplyScalar(0.97));
+      bs.box(px2, h + 0.45, 0, 0.24, 0.9, d + 0.12, _c3.copy(col).multiplyScalar(0.97));
+      bs.box(-px2, h + 0.45, 0, 0.24, 0.9, d + 0.12, _c3.copy(col).multiplyScalar(0.97));
+      br.setMatrix(M);
+      br.box(0, h + 0.14, 0, w - 0.3, 0.24, d - 0.3, deckTint);
+      // plant clutter: an access head and a low tank, the two shapes that say
+      // "someone maintains this roof" from the vista stations
+      bIron.setMatrix(M);
+      bIron.box(w * rng.range(-0.24, 0.24), h + 0.85, d * rng.range(-0.2, 0.2),
+        1.5, 1.2, 1.8, _c3.setRGB(0.36, 0.38, 0.41));
+      if (rng.bool(0.6)) {
+        bIron.box(w * rng.range(-0.3, 0.3), h + 0.62, -d * 0.24,
+          1.0, 0.7, 1.0, _c3.setRGB(0.30, 0.32, 0.35));
+      }
+    }
+    if (rng.bool(0.8)) {
+      bs.setMatrix(M);
+      bs.box(w * 0.3 * (rng.bool() ? 1 : -1), h + roofRise + 0.55, 0, 0.7, 1.3, 0.55,
+        _c3.copy(col).multiplyScalar(0.94));
+    }
+    if (rng.bool(0.5)) {
+      bs.setMatrix(M);
+      bs.box(w * rng.range(-0.35, -0.15), h + roofRise + 0.45, d * 0.18, 0.55, 1.1, 0.5,
+        _c3.copy(col).multiplyScalar(0.90));
+    }
+    guardClose();
+  }
+
+  /**
+   * The frame-walking facade placer: belle-époque blocks lining the lap just
+   * behind the barriers, both sides, with varied heights and setbacks so the
+   * skyline reads designed. Denser through the climb / Casino / harbour
+   * front, sparser on the tunnel approach; the quay side, the tunnel span and
+   * the start complex are left to their own builders.
+   */
+  private buildStreetFacades() {
+    const rng = new RNG(0x0c1a0b5);
+    const L = this.len;
+    const budget = this.cfg.streetBlocks;
+    let placed = 0;
+    const portalNear = (s: number) => {
+      for (const rg of this.covered) {
+        for (const ps of [rg.s0, rg.s1]) {
+          const dd = Math.abs((((s - ps) % L) + L) % L);
+          if (Math.min(dd, L - dd) < 90) return true;
+        }
+      }
+      return false;
+    };
+    const nearS = (a: number, b: number, tol: number) => {
+      const dd = (((a - b) % L) + L) % L;
+      return Math.min(dd, L - dd) < tol;
+    };
+
+    const sideBudget = Math.ceil(budget / 2);
+    for (const side of [-1, 1] as const) {
+      let s = rng.range(0, 8);
+      let placedSide = 0;
+      while (s < L - 6 && placed < budget && placedSide < sideBudget) {
+        const f0 = this.frames[this.frameAt(s)];
+        let w = rng.range(10.5, 17.5);
+        if (Math.abs(f0.k) > 1 / 120) w = Math.min(w, 12);
+        const sMid = s + w / 2;
+        const adv = w + rng.range(0.4, 2.8);
+        const i = this.frameAt(sMid);
+        const f = this.frames[i];
+        const sd = this.startDs(sMid);
+        // the start complex: pit lane right, grandstand left, gantry
+        if (sd > -170 && sd < 110) { s += adv; continue; }
+        // the tunnel bore + portal approaches
+        if (this.inCovered(sMid, 22) || this.inCovered(s, 22) || this.inCovered(s + w, 22)) {
+          s += adv;
+          continue;
+        }
+        // the quay side belongs to the harbour
+        if (this.harbourSide && this.harbourSide[i] === side) { s += adv; continue; }
+        // a hairpin interior is too tight for a flat frontage
+        if (Math.abs(f.k) > 1 / 42) { s += adv; continue; }
+        // density: dense at the Casino crest and along the harbour front,
+        // sparse on the tunnel approach so the portal reads from a distance
+        let density = 0.86;
+        if (portalNear(sMid)) density = 0.42;
+        else if (nearS(sMid, this.casinoS, 220)) density = 0.97;
+        else if (this.harbourSide && this.harbourSide[i] !== 0) density = 0.95;
+        if (rng.next() > density) { s += adv + rng.range(6, 16); continue; }
+
+        const gap = rng.range(3.4, 6.8);
+        const depth = rng.range(9, 13);
+        const bLat = f.hw + this.streetOff;
+        const lat = side * (bLat + gap + depth / 2);
+        const x = f.p.x + f.r.x * lat, z = f.p.z + f.r.z * lat;
+        const rad = Math.hypot(w, depth) / 2;
+        let clash = false;
+        for (const p of this.claimed) {
+          if ((p.x - x) ** 2 + (p.z - z) ** 2 < (p.r + rad) ** 2) { clash = true; break; }
+        }
+        if (clash) { s += adv; continue; }
+        // NEVER in the water. The harbour-side skip above only guards the
+        // quay side of the ROAD; a block whose footprint lands past a bend of
+        // the basin (or on the open-sea shelf) stood hull-deep in the sea in
+        // the harbour vista. Presence-gated: inert off-street.
+        if (this.harbourWater) {
+          const rr = rad + 2;
+          let wet = false;
+          for (const [dx, dz] of [[0, 0], [rr, 0], [-rr, 0], [0, rr], [0, -rr]] as const) {
+            // Either predicate drowns the block: isHarbourWater where the
+            // surface mesh is declared, OR measured ground below sea level —
+            // the flooded quarter around the quai run answers false to the
+            // first and still stands in open water.
+            if (this.harbourWater(x + dx, z + dz)
+              || (this.seaY > -1e8 && this.terrainAt(x + dx, z + dz) < this.seaY + 0.25)) {
+              wet = true; break;
+            }
+          }
+          if (wet) { s += adv; continue; }
+        }
+        // storeys: 3–7; taller at the crest and on the uphill (−X hill) side
+        let st = rng.int(3, 6);
+        if (nearS(sMid, this.casinoS, 260)) st = rng.int(4, 7);
+        const ground = this.terrainAt(
+          f.p.x + f.r.x * side * (bLat + 55), f.p.z + f.r.z * side * (bLat + 55));
+        if (ground > f.p.y + 8 && st < 7) st++;
+        const yaw = Math.atan2(-side * f.r.x, -side * f.r.z);
+        this.addStreetBlock(x, z, yaw, w, depth, clamp(st, 3, 7), rng,
+          placedSide % 3 === 0);
+        this.claimed.push({ x, z, r: rad });
+        placed++;
+        placedSide++;
+        s += adv;
+      }
+    }
+  }
+
+  /**
+   * THE CASINO — the landmark on the plateau. Sited at the measured crest of
+   * the climb (never a hard-coded coordinate), on the outside of the nearest
+   * tight corner: dome on a drum, twin corner turrets, porte-cochère toward
+   * the track, fountain plaza between it and the barrier. Claimed FIRST so
+   * the facade placer breaks its street wall around the forecourt.
+   */
+  private buildCasino() {
+    const iC = this.frameAt(this.casinoS);
+    const f = this.frames[iC];
+    const L = this.len;
+    let side: -1 | 1 = 1;
+    let bestD = Infinity;
+    for (const c of this.corners) {
+      const dd = (((c.s - this.casinoS) % L) + L) % L;
+      const d2 = Math.min(dd, L - dd);
+      if (c.radius < 140 && d2 < bestD) { bestD = d2; side = c.outside; }
+    }
+    if (bestD > 260) side = this.harbourSide && this.harbourSide[iC] === 1 ? -1 : 1;
+
+    const rng = new RNG(0xca51a0);
+    const bs = this.merger.get('render');
+    const bm = this.merger.get('metal');
+    // Verdigris copper is a DIELECTRIC crust, not polished metal: the pass-02
+    // dome took the painted-metal ORM's metalness and mirrored the sky, which
+    // is why the critic saw "a green glass dome … a greenhouse". The 'plastic'
+    // entry is the same painted-metal map with metalness stripped and rough
+    // 0.82 — matte weathered patina, highlights from sun shape only.
+    const bp = this.merger.get('plastic');
+    const cream = new THREE.Color(0.82, 0.77, 0.63);
+    const trim = new THREE.Color(0.89, 0.88, 0.85);
+    const patina = new THREE.Color(0.30, 0.46, 0.40);
+    const stonePale = new THREE.Color(0.58, 0.56, 0.52);
+
+    const plazaD = 13;
+    const w = 30, d = 18, hh = 13.2;
+    const front = f.hw + this.streetOff + plazaD;      // building face setback
+    const lat = side * (front + d / 2);
+    const x = f.p.x + f.r.x * lat, z = f.p.z + f.r.z * lat;
+    const yaw = Math.atan2(-side * f.r.x, -side * f.r.z);   // +Z faces the track
+
+    // Level on the HIGH corner (the plateau side), not the low one: keyed to
+    // g.min the whole complex sank down the hillside and the plateau station
+    // photographed a roof deck where a casino should be. On g.max the entrance
+    // storey, porte-cochère and marquee stand at plaza grade and clear the
+    // armco line; the skirt plinth runs down to meet the low-side ground.
+    const g = this.footprintGround(x, z, w / 2 + 12, d / 2 + 2, yaw, 6, 4);
+    const gy = g.max;
+    const skirt = Math.max(0.4, g.max - g.min + 0.5);
+    _m4.makeRotationY(yaw);
+    _m4.setPosition(x, gy, z);
+    const M = _m4.clone();
+    const halfD = d / 2;
+
+    // ── plaza + fountain first: terrain-conforming, outside the guard ──────
+    {
+      const pLat = side * (f.hw + this.streetOff + plazaD * 0.52);
+      const px = f.p.x + f.r.x * pLat, pz = f.p.z + f.r.z * pLat;
+      bs.identity();
+      bs.group();
+      const spokes = 12, rOut = plazaD * 0.62 + 4;
+      const cy = this.terrainAt(px, pz) + 0.14;
+      const cIn = _c1.setRGB(0.66, 0.64, 0.60);
+      const cEdge = _c2.setRGB(0.56, 0.54, 0.50);
+      const centre = bs.vert(px, cy, pz, 0, 1, 0, px, pz, cIn);
+      const ringIdx: number[] = [];
+      for (let k = 0; k < spokes; k++) {
+        const a = (k / spokes) * TAU;
+        const ox = px + Math.cos(a) * rOut, oz = pz + Math.sin(a) * rOut;
+        ringIdx.push(bs.vert(ox, this.terrainAt(ox, oz) - 0.22, oz, 0, 1, 0, ox, oz, cEdge));
+      }
+      for (let k = 0; k < spokes; k++) {
+        bs.tri(centre, ringIdx[(k + 1) % spokes], ringIdx[k]);
+      }
+      // fountain: basin, pedestal, still water
+      const bst2 = this.merger.get('stone');
+      bst2.identity();
+      bst2.grime(cy, 0.4, 0.3);
+      bst2.lathe([3.2, 0.02, 3.2, 0.62, 2.85, 0.68, 2.75, 0.2], 14, stonePale, px, cy, pz);
+      bst2.lathe([0.55, 0.2, 0.42, 1.35, 0.85, 1.5, 0.75, 1.72, 0.12, 1.8], 10, stonePale, px, cy, pz);
+      bst2.grime(null);
+      const bgw = this.merger.get('glass');
+      bgw.identity();
+      const wR = 2.6;
+      // wound b→a along +Z first so the water's normal is +Y (ẑ×x̂ = ŷ)
+      bgw.face(px - wR, cy + 0.5, pz - wR, px - wR, cy + 0.5, pz + wR,
+        px + wR, cy + 0.5, pz + wR, px + wR, cy + 0.5, pz - wR,
+        0, 0, 1, 1, _c1.setRGB(0.5, 0.65, 0.7));
+      // the JET — a bright vertical spike off the pedestal crown, tall enough
+      // to clear the armco from the plateau station. Without it the whole
+      // plaza hides below the barrier line and reads as empty asphalt.
+      bgw.lathe([0.18, 0.0, 0.13, 1.1, 0.06, 2.2, 0.0, 2.8], 8,
+        _c1.setRGB(0.88, 0.95, 1.0), px, cy + 1.75, pz);
+      bgw.lathe([0.0, 0.0, 0.34, 0.22, 0.42, 0.5, 0.30, 0.75, 0.0, 0.95], 8,
+        _c1.setRGB(0.92, 0.97, 1.0), px, cy + 3.9, pz);
+    }
+
+    // ── the building ───────────────────────────────────────────────────────
+    guardOpen('casino', M, w / 2 + 17.6, halfD + 9.2, -skirt - 0.3, hh + 8.4);
+    type Hole = { x0: number; y0: number; x1: number; y1: number; glass: boolean; lit: boolean };
+    const mkHoles = (fw: number, rows: number[], wwid: number, wh: number, door: boolean): Hole[] => {
+      const out: Hole[] = [];
+      const n = clamp(Math.floor(fw / 3.2), 2, 7);
+      for (const base of rows) {
+        for (let k = 0; k < n; k++) {
+          const cx = -fw / 2 + (fw * (k + 1)) / (n + 1);
+          if (door && base === rows[0] && Math.abs(cx) < 2.0) continue;
+          out.push({
+            x0: cx - wwid / 2, y0: base, x1: cx + wwid / 2, y1: base + wh,
+            glass: true, lit: rng.next() < 0.4,
+          });
+        }
+      }
+      if (door) out.push({ x0: -1.7, y0: 0.1, x1: 1.7, y1: 4.4, glass: false, lit: false });
+      return out;
+    };
+    // main mass: two grand storeys of tall arched windows
+    {
+      const rows = [1.4, 7.3];
+      const faces: { ang: number; half: number; fw: number; door: boolean }[] = [
+        { ang: 0, half: halfD, fw: w, door: true },
+        { ang: Math.PI, half: halfD, fw: w, door: false },
+        { ang: Math.PI / 2, half: w / 2, fw: d, door: false },
+        { ang: -Math.PI / 2, half: w / 2, fw: d, door: false },
+      ];
+      for (const fc of faces) {
+        const holes = mkHoles(fc.fw, rows, 1.5, 3.4, fc.door);
+        for (const ho of holes) { ho.y0 += skirt; ho.y1 += skirt; }
+        _m4b.makeRotationY(fc.ang);
+        _m4.makeTranslation(0, -skirt, fc.half);
+        _m4b.multiply(_m4);
+        _m4b.premultiply(M);
+        this.addFacade('render', _m4b.clone(), fc.fw, hh + skirt, 0.4, holes, cream, gy);
+      }
+      // arch headers over the front windows + cornices + parapet
+      const n = clamp(Math.floor(w / 3.2), 2, 7);
+      for (let k = 0; k < n; k++) {
+        const cx = -w / 2 + (w * (k + 1)) / (n + 1);
+        if (Math.abs(cx) < 2.0) continue;
+        this.archHeader(bs, M, cx, 4.8, 0.78, halfD + 0.045, trim);
+        this.archHeader(bs, M, cx, 10.7, 0.78, halfD + 0.045, trim);
+      }
+      // paired pilasters BETWEEN the upper arches — the vertical rhythm that
+      // says belle-époque civic rather than warehouse (critic: "real
+      // belle-epoque walls … pilasters")
+      for (let k = 0; k <= n; k++) {
+        const cx = -w / 2 + (w * (k + 0.5)) / (n + 1);
+        if (Math.abs(cx) < 2.6) continue;
+        bs.setMatrix(M);
+        bs.box(cx, (6.35 + hh) / 2, halfD + 0.07, 0.52, hh - 6.35, 0.14, trim);
+        bs.box(cx, hh - 0.45, halfD + 0.11, 0.72, 0.22, 0.18, trim);        // capital
+        bs.box(cx, 6.65, halfD + 0.11, 0.72, 0.22, 0.18, trim);             // base
+      }
+      // rusticated base: proud joint bands across the ground register, split
+      // around the doorway so no course bars the entrance
+      bs.setMatrix(M);
+      const rus = _c3.copy(cream).multiplyScalar(0.90).clone();
+      const doorHW = 2.0;
+      for (const ry of [0.55, 1.05, 1.55]) {
+        const segW = w / 2 - doorHW + 0.05;
+        bs.box(-(doorHW + segW / 2), ry, halfD + 0.045, segW, 0.34, 0.09, rus);
+        bs.box(doorHW + segW / 2, ry, halfD + 0.045, segW, 0.34, 0.09, rus);
+      }
+      bs.setMatrix(M);
+      bs.box(0, 6.35, halfD + 0.12, w + 0.3, 0.24, 0.3, trim);
+      bs.box(0, hh + 0.12, halfD + 0.2, w + 0.5, 0.34, 0.5, trim);
+      bs.box(0, hh + 0.62, halfD - 0.1, w + 0.2, 0.68, 0.24, _c3.copy(trim).multiplyScalar(0.97));
+      bs.box(0, hh + 1.0, halfD - 0.1, w + 0.3, 0.14, 0.32, trim);
+      // the main-mass ROOF: pass-02 left the box open to the sky and the
+      // plateau orbit looked straight into a hollow shell. Slate deck, sunk
+      // behind the parapet, meeting the drum.
+      const brC = this.merger.get('slate');
+      brC.setMatrix(M);
+      brC.box(0, hh + 0.28, 0, w - 1.2, 0.5, d - 1.2, _c3.setRGB(0.80, 0.83, 0.90));
+    }
+    // wings, one register lower, closed masses with punched fronts
+    for (const sgn of [-1, 1] as const) {
+      const ww = 11, wd = 13, wHt = 9.8;
+      _m4b.makeTranslation(sgn * (w / 2 + ww / 2 - 0.4), 0, -1.2);
+      _m4b.premultiply(M);
+      const Mw = _m4b.clone();
+      const bw2 = this.merger.get('render');
+      bw2.setMatrix(Mw);
+      bw2.grime(gy, 0.9, 0.36);
+      bw2.box(0, (wHt - skirt) / 2, 0, ww, wHt + skirt, wd, cream, 0x3f & ~16);
+      bw2.grime(null);
+      const holes = mkHoles(ww, [1.3, 5.9], 1.3, 2.7, false);
+      for (const ho of holes) { ho.y0 += skirt; ho.y1 += skirt; }
+      _m4b.makeRotationY(0);
+      _m4.makeTranslation(0, -skirt, wd / 2);
+      _m4b.multiply(_m4);
+      _m4b.premultiply(Mw);
+      this.addFacade('render', _m4b.clone(), ww, wHt + skirt, 0.34, holes, cream, gy);
+      // wing roof, FINISHED (pass-02 left a white trim slab as the visible
+      // top): a narrow white parapet ring around a full slate deck, plus a
+      // low slate attic ridge so the wing has a silhouette from the square
+      bw2.setMatrix(Mw);
+      bw2.box(0, wHt + 0.35, wd / 2 + 0.1, ww + 0.4, 0.7, 0.24, trim);
+      bw2.box(0, wHt + 0.35, -(wd / 2 + 0.1), ww + 0.4, 0.7, 0.24, trim);
+      bw2.box(ww / 2 + 0.1, wHt + 0.35, 0, 0.24, 0.7, wd + 0.1, trim);
+      bw2.box(-(ww / 2 + 0.1), wHt + 0.35, 0, 0.24, 0.7, wd + 0.1, trim);
+      const brf = this.merger.get('slate');
+      brf.setMatrix(Mw);
+      brf.box(0, wHt + 0.18, 0, ww - 0.2, 0.36, wd - 0.2, _c3.setRGB(0.80, 0.83, 0.90));
+      brf.box(0, wHt + 0.85, 0, ww - 1.6, 1.1, wd - 1.6, _c3.setRGB(0.96, 0.98, 1.03));
+    }
+    // corner turrets with patinated mini-domes
+    for (const sgn of [-1, 1] as const) {
+      bs.setMatrix(M);
+      bs.cyl(sgn * (w / 2 - 2.0), -0.2, halfD - 2.0, sgn * (w / 2 - 2.0), hh + 2.4, halfD - 2.0,
+        1.7, 1.6, 12, cream, false, false);
+      bs.box(sgn * (w / 2 - 2.0), hh + 2.5, halfD - 2.0, 3.8, 0.24, 3.8, trim);
+      bp.setMatrix(M);
+      bp.lathe([1.75, 0.0, 1.5, 0.9, 0.9, 1.7, 0.2, 2.15, 0.0, 2.2], 12, patina,
+        sgn * (w / 2 - 2.0), hh + 2.6, halfD - 2.0);
+    }
+    // the dome on its drum — matte verdigris (see `bp` above), with darker
+    // seam ribs so the crown reads as fitted copper sheet, not blown glass
+    bs.setMatrix(M);
+    bs.lathe([5.2, 0.0, 5.2, 2.3, 4.7, 2.6], 16, cream, 0, hh, -1.0);
+    bp.setMatrix(M);
+    bp.lathe([4.8, 2.5, 4.4, 3.8, 3.4, 5.0, 2.1, 5.9, 0.9, 6.4, 0.12, 6.6], 16, patina, 0, hh, -1.0);
+    {
+      const ribC = _c3.copy(patina).multiplyScalar(0.72).clone();
+      const nR = 8;
+      for (let k = 0; k < nR; k++) {
+        const a = (k / nR) * TAU;
+        const ca = Math.cos(a), sa = Math.sin(a);
+        bp.cyl(ca * 4.6, hh + 2.9, -1.0 + sa * 4.6, ca * 0.5, hh + 6.55, -1.0 + sa * 0.5,
+          0.075, 0.05, 4, ribC);
+      }
+    }
+    // gilded drum collar + finial ball — the glint that names the building
+    // from the plateau station at golden hour
+    const gold = new THREE.Color(1.35, 1.02, 0.42);
+    // bm carried whatever transform the previous 'metal' emitter left set —
+    // the collar and finial were being built ~970 m away (the boot-time STRAY
+    // GEOMETRY guard named this exact defect). The dome crown must be in M.
+    bm.setMatrix(M);
+    bm.cyl(0, hh + 2.44, -1.0, 0, hh + 2.62, -1.0, 4.62, 4.55, 16, gold);
+    bm.cyl(0, hh + 6.5, -1.0, 0, hh + 7.9, -1.0, 0.1, 0.03, 6, trim);
+    bm.lathe([0.0, 0.0, 0.22, 0.10, 0.27, 0.26, 0.22, 0.42, 0.0, 0.52], 10, gold,
+      0, hh + 7.55, -1.0);
+    // porte-cochère: canopy on paired columns, steps down to the plaza
+    bs.setMatrix(M);
+    for (const sx of [-3.6, 3.6]) {
+      for (const sz of [1.3, 4.7]) {
+        bs.cyl(sx, 0, halfD + sz, sx, 4.6, halfD + sz, 0.28, 0.24, 10, trim, false, false);
+      }
+    }
+    bs.box(0, 4.95, halfD + 3.0, 10.8, 0.55, 6.4, cream);
+    bs.box(0, 5.32, halfD + 3.0, 11.2, 0.2, 6.8, trim);
+    bs.box(0, -0.12, halfD + 3.4, 12.5, 0.35, 7.2, stonePale);
+    bs.box(0, -0.42, halfD + 4.6, 13.5, 0.35, 8.4, stonePale);
+    // ── MARQUEE — the lit fascia band around the porte-cochère canopy and a
+    // pair of globe lanterns flanking the steps. Always-on (tunnelGlow's
+    // precedent): a casino entrance is lit at 17:36, and the warm band over
+    // the door is the single strongest "casino, not apartment block" cue the
+    // plateau station can see over the barrier line.
+    {
+      const mq = new RawBuilder(1);
+      mq.setMatrix(M);
+      const warm = new THREE.Color(1, 1, 1);
+      mq.box(0, 4.92, halfD + 6.15, 10.9, 0.30, 0.12, warm);              // front fascia
+      mq.box(-5.42, 4.92, halfD + 3.0, 0.12, 0.30, 6.3, warm);            // side fascias
+      mq.box(5.42, 4.92, halfD + 3.0, 0.12, 0.30, 6.3, warm);
+      // globe lanterns on the forecourt steps
+      for (const sx of [-6.3, 6.3]) {
+        bs.cyl(sx, -0.4, halfD + 6.9, sx, 2.6, halfD + 6.9, 0.09, 0.06, 6, trim, false, true);
+        mq.lathe([0.0, 0.0, 0.24, 0.10, 0.30, 0.28, 0.24, 0.46, 0.0, 0.56], 8, warm,
+          sx, 2.6, halfD + 6.9);
+      }
+      const geo = mq.geometry('props.casinoMarquee');
+      this.geos.push(geo);
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0x181410, emissive: 0xffd9a0, emissiveIntensity: 2.6,
+        roughness: 0.45, metalness: 0, vertexColors: true,
+      });
+      const envReg = this.ctx.env as unknown as { registerMaterial?: (m: THREE.Material) => void };
+      if (envReg && typeof envReg.registerMaterial === 'function') envReg.registerMaterial(mat);
+      this.mats.disposables.push(mat);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.matrixAutoUpdate = false;
+      mesh.name = 'props.casinoMarquee';
+      this.object.add(mesh);
+    }
+    guardClose();
+
+    this.claimed.push({ x, z, r: 34 });
+    // hold the forecourt open too, so no street block wanders into it
+    const pcLat = side * (f.hw + this.streetOff + plazaD * 0.5);
+    this.claimed.push({
+      x: f.p.x + f.r.x * pcLat, z: f.p.z + f.r.z * pcLat, r: plazaD * 0.55,
+    });
+  }
+
+  /**
+   * THE TUNNEL — bore, portals and the luminaire chain (contract seams 2+4).
+   *
+   * The bore is a closed annular shell swept along re-based local frames the
+   * way the valley bridge does it (so UVs cannot tear at the lap seam): inner
+   * surfaces wound toward the road by the annulus authoring (outer boundary
+   * CCW, inner reversed), outer shell buried under the natural ground Terrain
+   * keeps over covered stations. The luminaires publish through
+   * `this.floodlights` — the SAME seam the stadium masts use — and
+   * Environment bakes them because `floodAlwaysOn` is set; the visible
+   * fixtures get a small ALWAYS-ON emissive material, because every other
+   * emissive in this file is night-gated and a tunnel lamp is lit at 17:36.
+   */
+  private buildTunnel() {
+    if (!this.covered.length) return;
+    const bs = this.merger.get('render');
+    const off = this.streetOff;
+    const glowB = new RawBuilder(1);
+    const warm = new THREE.Color(1, 1, 1);
+
+    for (const rg of this.covered) {
+      const span = rg.s1 - rg.s0;
+      if (span < 24) continue;
+      const n = Math.max(6, Math.ceil(span / FRAME_STEP));
+      const local: Frame[] = [];
+      let maxHw = 0;
+      for (let k = 0; k <= n; k++) {
+        const f = this.exactAt(rg.s0 + (span * k) / n);
+        maxHw = Math.max(maxHw, f.hw);
+        local.push({ p: f.p, t: f.t, r: f.r, u: f.u, hw: f.hw, k: 0, s: k * (span / n) });
+      }
+      const wIn = maxHw + off + 0.8;
+      const wOut = wIn + 0.55;
+      const spring = 3.3, crownIn = 5.5, springOut = 4.0, crownOut = 6.3;
+
+      // closed shell: outer surface CCW, inner surface reversed (annulus)
+      const segsA = 8;
+      const prof: number[] = [];
+      prof.push(wOut, -0.35, wOut, springOut);
+      for (let k = 1; k <= segsA; k++) {
+        const th = (k / segsA) * Math.PI;
+        prof.push(Math.cos(th) * wOut, springOut + Math.sin(th) * (crownOut - springOut));
+      }
+      prof.push(-wOut, -0.35, -wIn, -0.35, -wIn, spring);
+      for (let k = 1; k <= segsA; k++) {
+        const th = Math.PI - (k / segsA) * Math.PI;
+        prof.push(Math.cos(th) * wIn, spring + Math.sin(th) * (crownIn - spring));
+      }
+      prof.push(wIn, -0.35);
+      const norm = profileNormals(prof);
+      const arc = profileArc(prof);
+      // pre-lit inner wall: brightest at the luminaire band, dimmer at road
+      // level and on the soffit; the buried outer shell near-black. Free at
+      // runtime — it is vertex colour.
+      const np = prof.length / 2;
+      const shade = new Float32Array(np);
+      for (let jj = 0; jj < np; jj++) {
+        const pxv = prof[jj * 2], pyv = prof[jj * 2 + 1];
+        const isOuter = Math.abs(pxv) > wIn + 0.05 || pyv > crownIn + 0.05;
+        if (isOuter) { shade[jj] = 0.4; continue; }
+        shade[jj] = pyv < 3.8
+          ? lerp(0.68, 1.12, clamp((pyv - 0.3) / 3.5, 0, 1))
+          : lerp(1.12, 0.85, clamp((pyv - 3.8) / 1.7, 0, 1));
+      }
+      sweep(bs, local, 0, local.length - 1, prof, norm, arc, 0, 0,
+        (_i, out) => out.setRGB(0.70, 0.665, 0.62), undefined, false, shade,
+        (i) => local[i].p.y, 1.3, 0.38);
+
+      this.tunnelPortal(rg.s0, -1, wIn, spring, crownIn, wOut);
+      this.tunnelPortal(rg.s1, 1, wIn, spring, crownIn, wOut);
+
+      // ── the luminaire chain (fixtures + published emitters) ──────────────
+      const stepL = 12;
+      const nL = Math.max(2, Math.round(span / stepL));
+      for (let k = 0; k <= nL; k++) {
+        const s = rg.s0 + (span * k) / nL;
+        const f = this.exactAt(s);
+        const hy = f.p.y + crownIn - 0.32;
+        for (const sd of [-1.35, 1.35]) {
+          const cx = f.p.x + f.r.x * sd, cz = f.p.z + f.r.z * sd;
+          this.basis(_m4, cx, hy, cz, f.t.x, 0, f.t.z);
+          glowB.setMatrix(_m4);
+          glowB.box(0, -0.06, 0, 0.24, 0.12, 2.3, warm);
+        }
+        this.floodlights.push({
+          headX: f.p.x, headY: hy, headZ: f.p.z,
+          aimX: f.p.x, aimZ: f.p.z, roadY: f.p.y,
+          reach: stepL * 1.9, spread: f.hw + 2.6,
+          tanX: f.t.x, tanZ: f.t.z, power: 0.85,
+        });
+      }
+
+      // ── BORE-WALL COLLIDERS (live QA). The in-bore armco publishes through
+      // the main street ring, but the QA pass measured the tunnel span bare —
+      // so the bore wall itself is now solid too, belt and braces, through
+      // the same array physics already binds. Both walls, full span, one
+      // chord every 6 m, standing just outside the armco line so a car that
+      // ever crosses the rail still cannot leave the bore into the hillside.
+      const cwall = wIn - 0.25;
+      const nC = Math.max(2, Math.ceil(span / 6));
+      for (const sideW of [-1, 1] as const) {
+        let pxw = 0, pzw = 0, haveW = false;
+        for (let k = 0; k <= nC; k++) {
+          const f2 = this.exactAt(rg.s0 + (span * k) / nC);
+          const x = f2.p.x + f2.r.x * sideW * cwall;
+          const z = f2.p.z + f2.r.z * sideW * cwall;
+          if (haveW) this.pushBarrier(pxw, pzw, x, z, crownIn, 0.42);
+          pxw = x; pzw = z; haveW = true;
+        }
+      }
+    }
+
+    if (!glowB.empty) {
+      const geo = glowB.geometry('props.tunnelGlow');
+      this.geos.push(geo);
+      // Sodium-warm and ALWAYS ON: deliberately outside the night-gated
+      // emissive family in update(). Registered so Environment's material
+      // sweep gives it aerial perspective like everything else.
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0x141210, emissive: 0xffb46a, emissiveIntensity: 4.2,
+        roughness: 0.4, metalness: 0, vertexColors: true,
+      });
+      const envReg = this.ctx.env as unknown as { registerMaterial?: (m: THREE.Material) => void };
+      if (envReg && typeof envReg.registerMaterial === 'function') envReg.registerMaterial(mat);
+      this.mats.disposables.push(mat);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.matrixAutoUpdate = false;
+      mesh.name = 'props.tunnelLuminaires';
+      this.object.add(mesh);
+    }
+  }
+
+  /**
+   * A stone portal face closing one end of the bore: arch ring, keystone,
+   * cornice/parapet and stepped wing walls. `dir` −1 = the s0 face (looks
+   * back at oncoming traffic), +1 = the s1 face.
+   */
+  private tunnelPortal(
+    s: number, dir: -1 | 1, wIn: number, spring: number, crownIn: number, wOut: number,
+  ) {
+    const f = this.exactAt(s + dir * 0.3);
+    const bst = this.merger.get('stone');
+    // local +Z faces AWAY from the bore, toward the approaching camera
+    this.basis(_m4, f.p.x, f.p.y, f.p.z, f.t.x * dir, 0, f.t.z * dir);
+    const M = _m4.clone();
+    const stone = new THREE.Color(0.64, 0.60, 0.55);
+    const ring = new THREE.Color(0.72, 0.69, 0.63);
+
+    // arch outline, left → right (so the annulus ring winds toward +Z)
+    const wA = wIn + 0.3, sprA = spring + 0.15, crA = crownIn + 0.35;
+    const nA = 10;
+    const ax: number[] = [-wA], ay: number[] = [-0.3];
+    for (let k = 0; k <= nA; k++) {
+      const th = Math.PI - (k / nA) * Math.PI;
+      ax.push(Math.cos(th) * wA);
+      ay.push(sprA + Math.sin(th) * (crA - sprA));
+    }
+    ax.push(wA); ay.push(-0.3);
+
+    // matching outer boundary: the rectangle perimeter, walked proportionally
+    const W = wOut + 5.0, H = crA + 2.6;
+    const cum: number[] = [0];
+    for (let k = 1; k < ax.length; k++) {
+      cum.push(cum[k - 1] + Math.hypot(ax[k] - ax[k - 1], ay[k] - ay[k - 1]));
+    }
+    const total = cum[cum.length - 1];
+    const perim = (H + 0.3) * 2 + 2 * W;
+    const ox: number[] = [], oy: number[] = [];
+    for (let k = 0; k < ax.length; k++) {
+      const dAlong = (cum[k] / total) * perim;
+      if (dAlong <= H + 0.3) { ox.push(-W); oy.push(-0.3 + dAlong); }
+      else if (dAlong <= H + 0.3 + 2 * W) { ox.push(-W + (dAlong - H - 0.3)); oy.push(H); }
+      else { ox.push(W); oy.push(H - (dAlong - H - 0.3 - 2 * W)); }
+    }
+    bst.setMatrix(M);
+    bst.grime(f.p.y - 0.2, 1.2, 0.4);
+    // Radiating ashlar: alternate the course tint per segment so the face
+    // reads as fitted STONE from the approach, not one continuous render.
+    const courseA = stone;
+    const courseB = _c3.copy(stone).multiplyScalar(0.90).clone();
+    for (let k = 0; k + 1 < ax.length; k++) {
+      bst.face(ax[k], ay[k], 0, ax[k + 1], ay[k + 1], 0,
+        ox[k + 1], oy[k + 1], 0, ox[k], oy[k], 0,
+        0, 0, 2.6, 2.6, (k & 1) ? courseB : courseA);
+    }
+    bst.grime(null);
+
+    // voussoir band, slightly proud, pushed out radially from the arch centre
+    bst.setMatrix(M);
+    const ccy = sprA * 0.55;
+    for (let k = 1; k + 2 < ax.length; k++) {
+      const n0 = Math.hypot(ax[k], ay[k] - ccy) || 1;
+      const n1 = Math.hypot(ax[k + 1], ay[k + 1] - ccy) || 1;
+      const r0x = ax[k] + (ax[k] / n0) * 0.72, r0y = ay[k] + ((ay[k] - ccy) / n0) * 0.72;
+      const r1x = ax[k + 1] + (ax[k + 1] / n1) * 0.72, r1y = ay[k + 1] + ((ay[k + 1] - ccy) / n1) * 0.72;
+      bst.face(ax[k], ay[k], 0.14, ax[k + 1], ay[k + 1], 0.14,
+        r1x, r1y, 0.14, r0x, r0y, 0.14,
+        0, 0, 0.9, 0.72, ring);
+    }
+    bst.setMatrix(M);
+    bst.box(0, crA + 0.65, 0.2, 1.15, 1.5, 0.5, ring);                    // keystone
+    bst.box(0, H - 0.08, 0.22, W * 2 + 0.5, 0.24, 0.7, ring);             // cornice ledge
+    bst.box(0, H + 0.32, 0.08, W * 2 + 0.7, 0.68, 0.8, ring);             // parapet
+    // balustraded crown: post row + rail — the monumental finish the critic
+    // wanted the portal to read from the track
+    const nPost = Math.max(4, Math.round(W / 0.9));
+    for (let k = 0; k <= nPost; k++) {
+      const px2 = -W + (2 * W * k) / nPost;
+      bst.box(px2, H + 0.92, 0.08, 0.17, 0.52, 0.17, ring);
+    }
+    bst.box(0, H + 1.22, 0.08, W * 2 + 0.7, 0.13, 0.26, ring);            // top rail
+    // stepped wing walls raking back over the bore
+    for (const sgn of [-1, 1] as const) {
+      bst.grime(f.p.y - 0.2, 1.2, 0.42);
+      bst.box(sgn * (W + 2.2), H * 0.36 - 0.3, -1.4, 4.6, H * 0.72, 1.3, stone);
+      bst.box(sgn * (W + 5.7), H * 0.22 - 0.3, -2.3, 3.6, H * 0.44, 1.3, stone);
+      bst.grime(null);
+    }
+
+    // ── PORTAL COLLIDERS (live QA: "publish colliders for the … portal
+    // walls"). The face masonry either side of the arch opening and both
+    // stepped wing walls are solid: a car arriving wide at the portal hits
+    // stone, not a paper cut-out. Local space matches the geometry basis
+    // (+Z away from the bore), converted with the same rotation-Y convention
+    // `pushBarrierBox` uses.
+    {
+      const yawP = Math.atan2(f.t.x * dir, f.t.z * dir);
+      const cP = Math.cos(yawP), sP = Math.sin(yawP);
+      const lwx = (lx: number, lz: number) => f.p.x + lx * cP + lz * sP;
+      const lwz = (lx: number, lz: number) => f.p.z - lx * sP + lz * cP;
+      for (const sgn of [-1, 1] as const) {
+        // face strip between the arch reveal and the corner of the face
+        this.pushBarrier(
+          lwx(sgn * (wA + 0.1), 0.1), lwz(sgn * (wA + 0.1), 0.1),
+          lwx(sgn * W, 0.1), lwz(sgn * W, 0.1), crA, 0.42,
+        );
+        // stepped wing walls raking back over the bore
+        this.pushBarrierBox(lwx(sgn * (W + 2.2), -1.4), lwz(sgn * (W + 2.2), -1.4),
+          2.3, 0.65, yawP, H, 0.42);
+        this.pushBarrierBox(lwx(sgn * (W + 5.7), -2.3), lwz(sgn * (W + 5.7), -2.3),
+          1.8, 0.65, yawP, H * 0.5, 0.42);
+      }
+    }
+  }
+
+  /**
+   * THE HARBOUR (contract seam 3): quay wall + coping at the measured
+   * waterline, bollards, railings with gangway breaks, moored superyachts
+   * stern-to along the quay, sailboats and buoys in the basin. Hulls sit AT
+   * `seaLevelY`; `update()` gives them a slow heave. Absent seam → nothing.
+   */
+  private buildHarbour() {
+    if (!this.harbourWater || !this.harbourSide || !this.harbourEdge) return;
+    if (this.seaY < -1e8) return;
+    const N = this.frames.length;
+    const bst = this.merger.get('stone');
+    const bm = this.merger.get('metal');
+    const seaY = this.seaY;
+    const stone = new THREE.Color(0.68, 0.65, 0.60);
+    const cope = new THREE.Color(0.78, 0.76, 0.71);
+    const iron = new THREE.Color(0.16, 0.17, 0.19);
+    const rng = new RNG(0x5ea51de);
+
+    // ── quay wall + coping + furniture, per 4 m bay ────────────────────────
+    const step = 2;
+    let sinceBollard = 99;
+    let sinceLamp = 15;
+    for (let i = 0; i < N; i += step) {
+      const side = this.harbourSide[i] as -1 | 1 | 0;
+      if (!side) { sinceBollard = 99; sinceLamp = 15; continue; }
+      const j = (i + step) % N;
+      if (this.harbourSide[j] !== side) continue;
+      const fa = this.frames[i], fb = this.frames[j];
+      const la = side * this.harbourEdge[i], lb = side * this.harbourEdge[j];
+      const ax = fa.p.x + fa.r.x * la, az = fa.p.z + fa.r.z * la;
+      const bx = fb.p.x + fb.r.x * lb, bz = fb.p.z + fb.r.z * lb;
+      const oxA = fa.r.x * side, ozA = fa.r.z * side;    // outward, to the water
+      const oxB = fb.r.x * side, ozB = fb.r.z * side;
+      const deckA = this.terrainAt(ax - oxA * 1.2, az - ozA * 1.2) + 0.05;
+      const deckB = this.terrainAt(bx - oxB * 1.2, bz - ozB * 1.2) + 0.05;
+      bst.identity();
+      // tide staining at the waterline — the wear story a quay must tell
+      bst.grime(seaY + 0.35, 1.7, 0.5);
+      // the wall face winds toward the WATER: venueQuad with the side
+      // negated inverts the barrier winding, which faces it away from track
+      this.venueQuad(bst, -side as -1 | 1, ax, az, bx, bz,
+        seaY - 1.4, seaY - 1.4, deckA, deckB, 0, 0, 0, 0, 4, 5.5, stone);
+      bst.grime(null);
+      // coping: outer lip + top slab (wound up, with the side inversion)
+      const copA = deckA + 0.14, copB = deckB + 0.14;
+      this.venueQuad(bst, -side as -1 | 1, ax, az, bx, bz,
+        deckA, deckB, copA, copB, oxA * 0.14, ozA * 0.14, 0, 0, 4, 0.2, cope);
+      const aInX = ax - oxA * 0.55, aInZ = az - ozA * 0.55;
+      const aOutX = ax + oxA * 0.14, aOutZ = az + ozA * 0.14;
+      const bInX = bx - oxB * 0.55, bInZ = bz - ozB * 0.55;
+      const bOutX = bx + oxB * 0.14, bOutZ = bz + ozB * 0.14;
+      if (side > 0) {
+        bst.face(bInX, copB, bInZ, aInX, copA, aInZ,
+          aOutX, copA, aOutZ, bOutX, copB, bOutZ, 0, 0, 4, 0.7, cope);
+      } else {
+        bst.face(aInX, copA, aInZ, bInX, copB, bInZ,
+          bOutX, copB, bOutZ, aOutX, copA, aOutZ, 0, 0, 4, 0.7, cope);
+      }
+      // bollards every 12 m, iron railing with gangway breaks between them
+      sinceBollard += step * FRAME_STEP;
+      if (sinceBollard >= 12) {
+        sinceBollard = 0;
+        this.yawBasis(_m4, ax - oxA * 0.5, deckA + 0.12, az - ozA * 0.5,
+          Math.atan2(fa.t.x, fa.t.z));
+        this.inst.push('bollard', _m4, _c1.setRGB(0.14, 0.15, 0.17));
+      }
+      if (((i / step) % 9) > 2) {
+        bm.identity();
+        const pax = ax - oxA * 0.3, paz = az - ozA * 0.3;
+        const pbx = bx - oxB * 0.3, pbz = bz - ozB * 0.3;
+        bm.cyl(pax, deckA + 0.12, paz, pax, deckA + 1.02, paz, 0.035, 0.03, 5, iron);
+        bm.cyl(pax, deckA + 1.0, paz, pbx, deckB + 1.0, pbz, 0.022, 0.022, 4, iron);
+        bm.cyl(pax, deckA + 0.55, paz, pbx, deckB + 0.55, pbz, 0.018, 0.018, 4, iron);
+      }
+      // promenade lamp posts every ~30 m — the street-level life the critic
+      // found missing; the emissive heads pick up the dusk/night curve free
+      sinceLamp += step * FRAME_STEP;
+      if (sinceLamp >= 30) {
+        sinceLamp = 0;
+        const lpx = ax - oxA * 1.15, lpz = az - ozA * 1.15;
+        bm.identity();
+        bm.grime(deckA, 0.5, 0.4);
+        bm.lathe([0.24, 0.0, 0.26, 0.10, 0.10, 0.22, 0.075, 0.34, 0.0, 0.4], 8, iron,
+          lpx, deckA + 0.06, lpz);
+        bm.cyl(lpx, deckA + 0.35, lpz, lpx, deckA + 4.15, lpz, 0.075, 0.045, 6, iron);
+        bm.grime(null);
+        this.basis(_m4, lpx, deckA + 4.35, lpz, oxA * 0.2, -1, ozA * 0.2);
+        _m4b.makeRotationX(-Math.PI / 2);
+        _m4.multiply(_m4b);
+        this.inst.push('lampHead', _m4);
+      }
+    }
+
+    // ── moored craft. Superyachts stern-to along the quay, bows out, in TWO
+    // visible ranks (quay row + an anchored row further out) — a marina reads
+    // as rows, not sprinkles. Instance tints stay ≤ 1.0; the geometry already
+    // carries its whites at a level the sun cannot clip.
+    let superLeft = this.cfg.yachts;
+    let sailLeft = Math.round(this.cfg.yachts * 0.9);
+    let buoyLeft = 12;
+    for (const rank of [0, 1] as const) {
+      const standOff = rank === 0 ? 17.5 : 46;
+      const pitch = rank === 0 ? 16 : 24;
+      let sinceYacht = 0;
+      for (let i = 0; i < N && superLeft > 0; i += 2) {
+        const side = this.harbourSide[i] as -1 | 1 | 0;
+        if (!side) { sinceYacht = 12; continue; }
+        sinceYacht += 2 * FRAME_STEP;
+        if (sinceYacht < pitch) continue;
+        const f = this.frames[i];
+        const edge = this.harbourEdge[i];
+        const lat = side * (edge + standOff);
+        const cx = f.p.x + f.r.x * lat, cz = f.p.z + f.r.z * lat;
+        if (!this.harbourWater(cx, cz)) continue;
+        const bowLat = side * (edge + standOff + 12.5);
+        if (!this.harbourWater(f.p.x + f.r.x * bowLat, f.p.z + f.r.z * bowLat)) continue;
+        let clash = false;
+        for (const p of this.claimed) {
+          if ((p.x - cx) ** 2 + (p.z - cz) ** 2 < (p.r + 13) ** 2) { clash = true; break; }
+        }
+        if (clash) continue;
+        sinceYacht = 0;
+        const yaw = Math.atan2(side * f.r.x, side * f.r.z)
+          + (rank === 0 ? rng.range(-0.05, 0.05) : rng.range(-0.3, 0.3));
+        this.yawBasis(_m4, cx, seaY, cz, yaw);
+        this.inst.push('superyacht', _m4,
+          _c1.setRGB(rng.range(0.90, 1.0), rng.range(0.90, 0.99), rng.range(0.92, 1.0)));
+        this.claimed.push({ x: cx, z: cz, r: 15 });
+        superLeft--;
+      }
+    }
+    // sailboats + buoys further out in the basin
+    for (let t = 0; t < 420 && (sailLeft > 0 || buoyLeft > 0); t++) {
+      const i = rng.int(0, N - 1);
+      const side = this.harbourSide[i] as -1 | 1 | 0;
+      if (!side) continue;
+      const f = this.frames[i];
+      const lat = side * (this.harbourEdge[i] + rng.range(32, 85));
+      const px = f.p.x + f.r.x * lat, pz = f.p.z + f.r.z * lat;
+      if (!this.harbourWater(px, pz)) continue;
+      let cl = false;
+      for (const p of this.claimed) {
+        if ((p.x - px) ** 2 + (p.z - pz) ** 2 < (p.r + 6) ** 2) { cl = true; break; }
+      }
+      if (cl) continue;
+      if (sailLeft > 0 && rng.bool(0.72)) {
+        this.yawBasis(_m4, px, seaY, pz, rng.range(0, TAU));
+        this.inst.push('sailboat', _m4,
+          _c1.setRGB(rng.range(0.90, 1.0), rng.range(0.90, 1.0), rng.range(0.92, 1.0)));
+        this.claimed.push({ x: px, z: pz, r: 8 });
+        sailLeft--;
+      } else if (buoyLeft > 0) {
+        this.yawBasis(_m4, px, seaY, pz, rng.range(0, TAU));
+        this.inst.push('buoy', _m4, _c1.setRGB(1.5, 0.3, 0.2));
+        buoyLeft--;
+      }
+    }
+  }
+
   // ───────────────────────────────────────── bridges
 
   private buildBridges() {
+    // A masonry viaduct over a harbour street circuit is exactly the kind of
+    // imported-scenery tell this file's own comments warn about; the street
+    // venue's only structure over the road is the tunnel it builds itself.
+    if (this.isStreet) return;
     this.buildValleyBridge();
     this.buildViaduct();
   }
@@ -6846,11 +9020,22 @@ export class Props {
     col: THREE.Color,
     /** World Y of the ground at the foot of this wall; enables splash staining. */
     grimeY?: number,
+    /**
+     * Reveal darkening factor. 0.74 is the incumbent default; the street
+     * facades pass 0.60 — a deeper contact-shadow read the critic asked for
+     * ("recessed reveals with baked AO") without touching any other venue.
+     */
+    revealDark = 0.74,
   ) {
     const b = this.merger.get(wallKey);
     b.setMatrix(M);
     // Rain splash and mud throw stain the bottom ~0.7 m of any masonry wall.
-    if (grimeY !== undefined) b.grime(grimeY, 0.75, 0.34);
+    // Street facades (revealDark < 0.7 is only ever passed by the street
+    // builders) darken a full 1.5 m base course — pavement wear, not mud.
+    if (grimeY !== undefined) {
+      if (revealDark < 0.7) b.grime(grimeY, 1.5, 0.42);
+      else b.grime(grimeY, 0.75, 0.34);
+    }
     const xs = [-w / 2, w / 2];
     const ys = [0, h];
     for (const ho of holes) { xs.push(ho.x0, ho.x1); ys.push(ho.y0, ho.y1); }
@@ -6875,7 +9060,7 @@ export class Props {
     }
     // Reveals are darkened because they are self-shadowed in reality. Own Color
     // instances, not module scratch: the frame/pane colours below would alias.
-    const dark = col.clone().multiplyScalar(0.74);
+    const dark = col.clone().multiplyScalar(revealDark);
     const frameCol = new THREE.Color(0.88, 0.87, 0.84);
     for (const ho of holes) {
       const { x0, y0, x1, y1 } = ho;
@@ -9017,6 +11202,20 @@ export class Props {
       }
     }
 
+    // ── moored-craft heave (street harbour only; the array is empty
+    //    everywhere else, so this costs one length check per frame) ─────────
+    if (this.bobbers.length) {
+      const t = ctx.time;
+      for (let k = 0; k < this.bobbers.length; k++) {
+        const bo = this.bobbers[k];
+        const arr = bo.mesh.instanceMatrix.array as Float32Array;
+        for (let i = 0; i < bo.n; i++) {
+          arr[i * 16 + 13] = bo.baseY[i] + Math.sin(t * bo.w + bo.phase[i]) * bo.amp;
+        }
+        bo.mesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+
     // ── animation ───────────────────────────────────────────────────────────
     this.mats.uTime.value = ctx.time;
     if (this.rotor) {
@@ -9044,8 +11243,13 @@ export class Props {
       ? ((ctx.env as unknown as { floodIrradianceHere?: () => number }).floodIrradianceHere?.() ?? 0)
       : 0;
     const night = (1 - smoothstep(0.04, 0.34, daylight)) * (1 - 0.82 * clamp(floodLocal, 0, 1));
-    if (Math.abs(night - this.lastNight) > 0.004) {
+    // Interior-window dusk ramp: real cities switch their lights on while the
+    // sky is still bright. 'lit' panes alone follow it (critic: "occasional
+    // lit interior at dusk") — signs, boards and lamps stay on the night curve.
+    const dusk = 1 - smoothstep(0.18, 0.62, daylight);
+    if (Math.abs(night - this.lastNight) > 0.004 || Math.abs(dusk - this.lastDusk) > 0.004) {
       this.lastNight = night;
+      this.lastDusk = dusk;
       // Retroreflective gain: signs flare only when the camera faces them.
       this.mats.uRetro.value = night * 7.0;
       const sign = this.mats.entry('sign').mat as THREE.MeshStandardMaterial;
@@ -9057,7 +11261,7 @@ export class Props {
       const lamp = this.mats.entry('emissive').mat as THREE.MeshStandardMaterial;
       lamp.emissiveIntensity = 0.15 + night * 9.0;
       const lit = this.mats.entry('lit').mat as THREE.MeshStandardMaterial;
-      lit.emissiveIntensity = 0.04 + night * 2.6;
+      lit.emissiveIntensity = 0.04 + dusk * 0.55 + night * 2.6;
       // Metal-halide projectors, driven far harder than a street lamp's 9.0.
       // They are the only emitter in this world that has to survive being 400 m
       // away and two pixels across, which is what draws the far side of a night
@@ -9082,6 +11286,12 @@ export class Props {
     this.lod.length = 0;
     this.crowdMesh = null;
     this.rotor = null;
+    this.bobbers.length = 0;
+    this.harbourSide = null;
+    this.harbourEdge = null;
+    this.harbourWater = null;
+    this.covered.length = 0;
+    this.stackCorners.length = 0;
     this.flagMats.length = 0;
     this.rotorMats.length = 0;
     this.gridIdx = new Int32Array(0);

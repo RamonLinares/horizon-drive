@@ -56,14 +56,7 @@
  *
  * To design a fifth, put it back:
  *
- *   export const CANDIDATES = [
- *     { id: 'my-circuit', name: 'My Circuit', laps: 4, elements: [
- *       { name: 'Main Straight', straight: 800, hw: 4.30, rise: 0, free: true },
- *       ...
- *     ] },
- *   ];
- *
- * then iterate with `node tools/circuitlab.mjs --only=my-circuit --elements`
- * until every limit reads PASS, and only then edit `src/world/circuits.ts`.
- */
-export const CANDIDATES = [];
+ *   export const CANDIDATES = [];
+// The monte-carlo draft graduated to src/world/circuits.ts (CIRCUIT_MONTE_CARLO)
+// after clearing all ten limits plus race length on this bench. Per the rule
+// above, the draft copy was removed rather than left to drift.

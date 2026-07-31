@@ -111,7 +111,7 @@ import type { GameContext, IRoadNetwork, RoadSample } from '../core/types';
 import { clamp, lerp, smoothstep } from '../core/types';
 import { createRoadMaterials, type RoadMaterials } from './roadMaterial';
 import { getCircuitElements, getCircuitId, integrateLayout, layoutClosure } from './circuits';
-import { getCircuitVenue, type VenueProfile } from './circuits';
+import { getCircuitVenue, DESIGN_DS, SCALE, type VenueProfile } from './circuits';
 
 /**
  * THE CIRCUIT SCHEMA AND THE AUTHORED LAYOUTS NOW LIVE IN `./circuits.ts`.
@@ -346,6 +346,20 @@ const V_ACCEL = 6;
  * under braking, not at the apex.
  */
 const V_BRAKE_LEAD = 130;
+/**
+ * Flat ground kept BEYOND the barrier face on a STREET venue, metres — the
+ * wall's own foundation strip and the walkway squeezed behind it.
+ *
+ * A street circuit's bench floor is `hw + barrierOffset + this`, not the
+ * `hw + SHOULDER_W + VERGE_W + VERGE_WOBBLE` ≈ hw + 4.21 m the permanent
+ * circuits keep: Monaco's armco stands 1.6 m off the tarmac (the authored
+ * `barrierOffset`) and the closeness IS the venue — a 4.21 m graded verge
+ * would put the wall in the middle of an apron and the buildings behind an
+ * apron behind that. Only `applyVenueEnvelope` reads this, only when
+ * `venue.street` is set, so the incumbent floor expression is untouched
+ * everywhere probe97 hashes.
+ */
+const V_STREET_BENCH = 0.9;
 /** Vertical apron hung off the outer verge edge so no gap can ever show. */
 const APRON_DROP = 2.4;
 const APRON_W = 1.1;
@@ -551,6 +565,21 @@ interface Design {
   det: number;
   /** Solved lengths of the two `free` straights, metres. */
   freeLens: number[];
+  /**
+   * DESIGN-POINT index spans of every COVERED element — the element(s) NAMED
+   * exactly `'Tunnel'` on a street venue (contract seam 1). `[i0, i1]` are
+   * spline knot indices: the element's first collected point and the first
+   * point of the next element, so the span covers the whole element including
+   * both clothoids. EMPTY on every non-street venue and on every layout with
+   * no `'Tunnel'` element — which is all four shipped circuits — so everything
+   * downstream that checks `covered.length` is provably inert there.
+   *
+   * Knot indices rather than metres, deliberately: the built arc length of a
+   * station is only known once `RoadPath` has integrated the spline (the 3-D
+   * path is longer than the plan polyline wherever the road climbs), and
+   * RoadPath owns the t→s table that does that conversion exactly.
+   */
+  covered: Array<{ i0: number; i1: number }>;
 }
 
 /**
@@ -569,6 +598,33 @@ export function designCircuit(sampleHeight: (x: number, z: number) => number): D
   const cl = layoutClosure(circuit);
   const path = integrateLayout(circuit, cl.lens, true);
   const n = path.x.length;
+
+  // ── which design points are inside a COVERED element (the tunnel).
+  //
+  // Street venues only, and only the element NAMED exactly 'Tunnel' — the name
+  // is load-bearing (see the Monte Carlo layout header in circuits.ts). The
+  // walk below replays `integrateLayout`'s own step arithmetic — same SCALE,
+  // same DESIGN_DS, same Math.round, same solved free lengths — so the index
+  // spans land on precisely the points the integrator collected. The four
+  // shipped circuits take the `street !== true` branch and get an empty array,
+  // which is the presence gate everything downstream keys on.
+  const covered: Array<{ i0: number; i1: number }> = [];
+  if (getCircuitVenue().street === true) {
+    let base = 0, freeIdx = 0;
+    for (const e of circuit) {
+      const isTurn = e.angle !== undefined;
+      let len: number;
+      if (isTurn) {
+        len = (e.radius ?? 0) * SCALE * Math.abs((e.angle ?? 0) * DEG)
+            + (e.spiral ?? 0) * SCALE;
+      } else {
+        len = e.free ? cl.lens[freeIdx++] : (e.straight ?? 0) * SCALE;
+      }
+      const steps = Math.max(1, Math.round(len / DESIGN_DS));
+      if (e.name === 'Tunnel') covered.push({ i0: base, i1: base + steps });
+      base += steps;
+    }
+  }
 
   const x = new Float64Array(n), z = new Float64Array(n), hw = new Float64Array(n);
   for (let i = 0; i < n; i++) { x[i] = path.x[i]; z[i] = path.z[i]; hw[i] = path.hw[i]; }
@@ -638,6 +694,7 @@ export function designCircuit(sampleHeight: (x: number, z: number) => number): D
     freeAdjust: [cl.adjust[0] ?? 0, cl.adjust[1] ?? 0],
     det: cl.det,
     freeLens: cl.lens,
+    covered,
   };
 }
 
@@ -724,6 +781,15 @@ export function createFrameExtras(): FrameExtras {
 export class RoadPath {
   readonly length: number;
   readonly count: number;
+  /**
+   * COVERED spans in BUILT arc-length metres — the tunnel bore(s), converted
+   * from `Design.covered`'s knot indices through the same t→s table the frame
+   * bake uses, so `s0`/`s1` agree with `sample()`/`project()` to the metre.
+   * Empty on every circuit without a covered element, i.e. all four shipped
+   * ones. Order follows the element list; spans do not wrap the s = 0 seam
+   * (an element list starts at the start/finish straight, never mid-tunnel).
+   */
+  readonly coveredS: Array<{ s0: number; s1: number }> = [];
   readonly pos: Float32Array;
   readonly tan: Float32Array;
   readonly rgt: Float32Array;
@@ -764,6 +830,26 @@ export class RoadPath {
       tArr[k] = tt; sArr[k] = s;
     }
     this.length = s;
+
+    // ── covered spans: knot index → built arc length.
+    //
+    // `tArr` is uniform in the spline parameter (tArr[k] = (k/m)·period), so a
+    // knot's parameter — the chord-length cumsum `spline.t[i]` — maps linearly
+    // to a fractional row of the table, and one lerp of `sArr` reads off the
+    // built arc length there. Runs only when `Design.covered` is non-empty,
+    // which is only the street venue; on the four shipped circuits this loop
+    // body never executes and the array published as `coveredRanges()` stays
+    // empty.
+    for (const r of design.covered) {
+      const knotS = (i: number): number => {
+        const tt = spline.t[Math.max(0, Math.min(design.n, i))];
+        const kf = (tt / spline.period) * m;
+        const k0 = Math.max(0, Math.min(m - 1, Math.floor(kf)));
+        return sArr[k0] + (sArr[k0 + 1] - sArr[k0]) * (kf - k0);
+      };
+      this.coveredS.push({ s0: knotS(r.i0), s1: knotS(r.i1) });
+    }
+
     const n = Math.max(16, Math.round(s / FRAME_DS));
     const ds = s / n;
     this.count = n;
@@ -863,10 +949,29 @@ export class RoadPath {
     //  two edges and a circuit paints both: the entry and exit kerbs are as
     //  characteristic as the apex, and drivers use them just as hard. Copse and
     //  Blanchimont are 400 m-class and kerbed on both sides.
+    //  ── AND ON A STREET CIRCUIT, THE PERMANENT-CIRCUIT RULE IS WRONG AGAIN.
+    //
+    //  Monaco's language is a painted white edge line with the armco tight
+    //  behind it, and kerbs ONLY where a car actually attacks an apex or
+    //  rides an exit. The round-2 critique: "continuous red-white on both
+    //  sides of everything reads circuit-kit, not Monaco". With the circuit
+    //  rule (`cornerR` = 500 m, both sides at the same threshold) the whole
+    //  lap qualified — including the 200 m tunnel sweep — and the kerb ran
+    //  unbroken down both sides of the entire circuit.
+    //
+    //  The thresholds are BUILT radii (authored × SCALE 1.42). 110 m keeps
+    //  every attacked corner of the Monte Carlo plan — built radii run 60 m
+    //  (chicane) to 99 m (Tabac/Piscine) — and drops the Tunnel sweep (284),
+    //  Massenet (135), Antony Noghes (142) and every straight's residual
+    //  curvature; 66 m puts both-sides kerbing only on the hairpin (64) and
+    //  the chicane pair (60), which is where a street circuit doubles up.
+    //  Presence-gated on the optional `street` flag, so the two permanent
+    //  circuits and the road courses take exactly the branches they took.
     const kerbVenue = getCircuitVenue();
-    const kerbCircuit = kerbVenue.style === 'circuit';
-    const kerbR = kerbCircuit ? Math.max(120, kerbVenue.cornerR) : 165;
-    const kerbBothR = kerbCircuit ? kerbR : 95;
+    const kerbStreet = kerbVenue.street === true;
+    const kerbCircuit = kerbVenue.style === 'circuit' && !kerbStreet;
+    const kerbR = kerbCircuit ? Math.max(120, kerbVenue.cornerR) : kerbStreet ? 110 : 165;
+    const kerbBothR = kerbCircuit ? kerbR : kerbStreet ? 66 : 95;
     for (let i = 0; i < n; i++) {
       const k = Math.abs(cur[i]);
       rubRaw[i] = clamp(k * 250, 0, 1);
@@ -875,6 +980,43 @@ export class RoadPath {
         // the +right side, which is the side-1 kerb ribbon (`kbR`).
         if (cur[i] > 0) kRRaw[i] = 1; else kLRaw[i] = 1;
         if (k > 1 / kerbBothR) { kRRaw[i] = 1; kLRaw[i] = 1; }   // both sides
+      }
+    }
+    if (kerbStreet) {
+      // ── STREET: no kerb may reach the tunnel. The bore's own 200 m radius
+      //    is already below the kerb threshold, but the corner immediately
+      //    before the portal (Portier) ends close enough that its dilate
+      //    (3 m) + run-out blur (13 m) could carry a tapering kerb through
+      //    the portal face. Zeroing the RAW mask over the covered span plus
+      //    an 18 m pad (> dilate + blur) guarantees the bore stays bare and
+      //    the last kerb run tapers out before the portal. `coveredS` is
+      //    empty on every other circuit, so this loop body never runs there.
+      if (this.coveredS.length > 0) {
+        for (let i = 0; i < n; i++) {
+          const sv = i * ds;
+          for (const r of this.coveredS) {
+            if (sv > r.s0 - 18 && sv < r.s1 + 18) { kLRaw[i] = 0; kRRaw[i] = 0; break; }
+          }
+        }
+      }
+      // ── STREET: rubber is laid where it is SHED, and half of that is under
+      //    braking. `rubRaw` follows corner severity, which paints the apex
+      //    and nothing before it; the round-2 critique wanted the baked wheel
+      //    bands "concentrated in braking zones/apexes". Smear each corner's
+      //    rubber ~40 m upstream with a linear decay — the approach carries
+      //    fading rubber into the apex, the exit does not — so braking zones
+      //    read as used tarmac. Street-only: `ext.rubber` bakes into the road
+      //    ribbon's aRoad.w attribute, which probe97 hashes on the Ashcombe
+      //    pair, so the incumbents must (and do) skip this block entirely.
+      const back = Math.max(1, Math.round(40 / ds));
+      const src = Float64Array.from(rubRaw);
+      for (let i = 0; i < n; i++) {
+        if (src[i] < 0.02) continue;
+        for (let k = 1; k <= back; k++) {
+          const j = (i - k + n) % n;
+          const w = src[i] * (1 - k / back) * 0.85;
+          if (w > rubRaw[j]) rubRaw[j] = w;
+        }
       }
     }
     const rub = boxBlur(rubRaw, Math.max(1, Math.round(20 / ds)));
@@ -1667,6 +1809,21 @@ export class RoadNetwork implements IRoadNetwork {
     return w[i] + (w[j] - w[i]) * f;
   }
 
+  /**
+   * COVERED spans of the lap — the tunnel bore(s) — in built arc-length
+   * metres, `s0 < s1`, never wrapping the s = 0 seam. EMPTY on every circuit
+   * without a covered element, which is every circuit but Monte Carlo.
+   *
+   * Contract seam 2 (docs/monte-carlo-venue-contract.md): Props duck-types
+   * this (`typeof road.coveredRanges === 'function'`) to place the bore,
+   * portals and luminaire chain; Environment may read it for exposure
+   * hinting. Returns a fresh array of fresh records so no consumer can
+   * mutate another's view — boot-time calls only, this is not a hot path.
+   */
+  coveredRanges(): Array<{ s0: number; s1: number }> {
+    return this.path.coveredS.map(r => ({ s0: r.s0, s1: r.s1 }));
+  }
+
   constructor(private ctx: GameContext) {
     const design = designCircuit((x, z) => ctx.terrain.sampleHeight(x, z));
     this.design = design;
@@ -1685,6 +1842,10 @@ export class RoadNetwork implements IRoadNetwork {
     this.mats = createRoadMaterials(ctx, this.length);
     // A circuit is one carriageway with no lanes in it.
     this.mats.setCircuit(this.venue.style === 'circuit');
+    // …and a STREET circuit races it on the town's own tarmac: lighter, warmer
+    // base and Monaco-pitch kerb stripes. False (uniform 0, shader unchanged)
+    // on every venue that does not carry the optional `street` flag.
+    this.mats.setStreet(this.venue.street === true);
     this.build();
 
     this.object.name = 'road';
@@ -1728,8 +1889,25 @@ export class RoadNetwork implements IRoadNetwork {
       const R = k > 1e-6 ? 1 / k : Infinity;
       vc[i] = Number.isFinite(R) ? Math.min(V_TOP_SPEED, Math.sqrt(V_MU * 9.81 * R)) : V_TOP_SPEED;
     }
-    /** Built roadway half-width here — the bench can never be narrower. */
-    const roadAt = (i: number) => hw[i] + SHOULDER_W + VERGE_W + VERGE_WOBBLE;
+    /**
+     * Built roadway half-width here — the bench can never be narrower.
+     *
+     * TWO FLOORS. The incumbent one is the full public-road cross-section
+     * (shoulder + verge + wobble ≈ hw + 4.21 m) and it is what both F1
+     * circuits grade to — the expression is verbatim what shipped, so probe97
+     * cannot see this block. A STREET venue (presence-gated on the optional
+     * `street`/`barrierOffset` fields, absent on every shipped profile) floors
+     * at the barrier line instead: tarmac edge + the authored stand-off + a
+     * foundation strip. The `SHOULDER_W + 0.75` clamp is defensive — whatever
+     * is authored, the bench must still carry the built sealed shoulder and
+     * the kerb foot inside it.
+     */
+    const streetBench = v.street === true
+      && typeof v.barrierOffset === 'number' && v.barrierOffset > 0
+      ? Math.max(SHOULDER_W + 0.75, v.barrierOffset + V_STREET_BENCH) : 0;
+    const roadAt = streetBench > 0
+      ? (i: number) => hw[i] + streetBench
+      : (i: number) => hw[i] + SHOULDER_W + VERGE_W + VERGE_WOBBLE;
 
     // ── how fast the car is ACTUALLY going.
     //
@@ -1952,6 +2130,17 @@ export class RoadNetwork implements IRoadNetwork {
     if (n === 0) return;
     const step = this.envStep;
     const s = this.scratch;
+    /**
+     * COVERED stations (the tunnel) paint nothing. `paintSurface` publishes
+     * the overlay to the terrain SPLAT as well as to physics, and over the
+     * bore the corridor keeps its natural ground (seam 1) — a mown-grass or
+     * sealed-apron stripe rasterised there would draw itself across the
+     * hillside ABOVE the tunnel. Inside the bore the "run-off" is the wall
+     * Props stands at `barrierOffset`, so nothing is lost. Empty on every
+     * shipped circuit, so this predicate is constant-false exactly where
+     * probe97 watches.
+     */
+    const cov = this.path.coveredS;
 
     // One band per side per code, as an OFFSET polyline with half the band's
     // width: `paintSurface` brushes a disc of `halfWidths[i]` at every station,
@@ -1980,9 +2169,17 @@ export class RoadNetwork implements IRoadNetwork {
           // and gravel bands cover only where that code is in force.
           const on = code === 3 ? true : surf[j] === code;
           const d0 = road, d1 = on ? outer : road;
-          if (d1 - d0 < 0.75) {
+          let coveredHere = false;
+          if (cov.length > 0) {
+            const sv = j * step;
+            for (const r of cov) {
+              if (sv >= r.s0 && sv <= r.s1) { coveredHere = true; break; }
+            }
+          }
+          if (coveredHere || d1 - d0 < 0.75) {
             // Nothing to paint here: close the run so the brush does not bridge
-            // across a gap and paint a corner's trap down the next straight.
+            // across a gap and paint a corner's trap down the next straight —
+            // or through the tunnel and onto the hill above it.
             if (pts.length > 1) t.paintSurface(pts, Float32Array.from(half), code);
             pts.length = 0; half.length = 0;
             continue;
@@ -2070,6 +2267,27 @@ export class RoadNetwork implements IRoadNetwork {
     // Writes `envelopeL/R` and `maskWidthL/R` onto the points above; on a road
     // course it writes nothing and Terrain takes the path that shipped.
     this.applyVenueEnvelope(pts);
+    // ── seam 1: the covered-corridor flag (the Monte Carlo tunnel).
+    //
+    // Every corridor point whose station lies inside a covered span is marked
+    // `covered: true` before the points are handed to `flattenCorridor`.
+    // Terrain checks the field by PRESENCE, exactly as it checks `envelope`,
+    // and skips the grade-to-road and corridor-mask write there so natural
+    // ground stays over the bore. `coveredS` is non-empty only on the street
+    // venue's 'Tunnel' element, so on every shipped circuit no point gains the
+    // field and Terrain's shipped path is untouched expression for expression.
+    const cov = this.path.coveredS;
+    if (cov.length > 0) {
+      for (const p of pts) {
+        const sv = (p as THREE.Vector3 & Record<string, number>).s;
+        for (const r of cov) {
+          if (sv >= r.s0 && sv <= r.s1) {
+            (p as THREE.Vector3 & { covered?: boolean }).covered = true;
+            break;
+          }
+        }
+      }
+    }
     const names = [
       'flattenCorridor', 'carveCorridor', 'carveRoadCorridor', 'flattenRoadCorridor',
       'applyRoadCorridor', 'gradeCorridor', 'gradeRoadCorridor', 'setRoadCorridor',

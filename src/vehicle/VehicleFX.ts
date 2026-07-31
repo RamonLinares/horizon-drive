@@ -1293,7 +1293,15 @@ class ContactShadows {
     const d = this.data;
     for (let q = 0; q < CONTACT_QUADS; q++) {
       const o = q * 4 * CONTACT_STRIDE;
-      const hard = q === BODY_PAD ? 0.22 : 1;
+      // Body pad 0.22 -> 0.42. At 0.22 the profile was a near-flat plateau that
+      // held most of its value all the way to the ellipse edge, and seen from a
+      // low 3/4 camera the four stretched tyre pads plus that plateau merged in
+      // screen space into one uniform grey slab — the pass-01 "sharply
+      // rectangular dark patch the car floats on". 0.42 keeps the plateau under
+      // the floor pan but gives the last ~35% of the radius a real gradient, so
+      // the pad reads as an absence of light easing out at the sills instead of
+      // a shape with a boundary.
+      const hard = q === BODY_PAD ? 0.42 : 1;
       d[o + 3] = 0; d[o + 4] = 0; d[o + 6] = hard;
       d[o + CONTACT_STRIDE + 3] = 1; d[o + CONTACT_STRIDE + 4] = 0;
       d[o + CONTACT_STRIDE + 6] = hard;
@@ -1621,6 +1629,15 @@ export class VehicleFX implements IVehicleFX {
 
   // ── per-wheel emission state ────────────────────────────────────────────
   private readonly smokeAcc = new Float32Array(4);
+  /**
+   * Per-wheel tyre "heat": integrates while the tyre is scrubbed past ~0.35 of
+   * peak slip, decays fast when it is not. It is what lets the smoke threshold
+   * sit DOWN in the harness's own live-slide band (slipMax > 0.4 — see
+   * tools/capture.mjs attemptDrift) without re-opening the pass-03 "smoke wall
+   * while merely cornering" defect: a transient corner spike never accumulates
+   * enough heat to matter, a held slide saturates it inside half a second.
+   */
+  private readonly slipHeat = new Float32Array(4);
   private readonly dustAcc = new Float32Array(4);
   private readonly chipAcc = new Float32Array(4);
   private readonly sprayAcc = new Float32Array(4);
@@ -1663,6 +1680,11 @@ export class VehicleFX implements IVehicleFX {
   private wasAirborne = false;
   private prevThrottle = 0;
   private popTimer = 0;
+  /** Seconds since the throttle went (and stayed) above 0.55 — a lift only
+   *  counts as an overrun event after a real spell under load. */
+  private throttleHighT = 0;
+  /** Refractory period between pops so throttle jitter cannot machine-gun. */
+  private popCooldown = 0;
   private impactAcc = 0;
   private exhaustAcc = 0;
   private hazeAcc = 0;
@@ -1820,12 +1842,20 @@ export class VehicleFX implements IVehicleFX {
       // radians, z = streak metres per m/s, w = spin. y = 0.028 rad is ~16 px: the
       // cap that stops the handful of instances that wrap closest to the lens from
       // becoming 100 px soft discs smeared across the picture.
-      (this.motes.material.uniforms.uSize.value as THREE.Vector4).set(0.075, 0.028, 0.10, 0.35);
+      // WAVE 5, probe-verified: radius 0.075 / maxAngle 0.028 let the large end
+      // of the cubic size draw (2.6x) wrap near the lens as ~20 px warm discs —
+      // the round-3 "giant emissive orange bokeh blobs" in the daytime frames.
+      // Half the angular ceiling and a smaller radius keep the population at
+      // grit scale; the near fade below pushes the closest (largest-subtending)
+      // instances out of the frame entirely.
+      (this.motes.material.uniforms.uSize.value as THREE.Vector4).set(0.052, 0.013, 0.10, 0.35);
       (this.motes.material.uniforms.uVel.value as THREE.Vector3).set(0.25, -0.12, 0.1);
       (this.motes.material.uniforms.uAppVel.value as THREE.Vector3).set(0.25, -0.12, 0.1);
-      // Nothing inside 1.2 m contributes at all. Dust that close to the eye is out
-      // of focus in every real lens and is only ever read as dirt on the sensor.
-      (this.motes.material.uniforms.uNear.value as THREE.Vector2).set(1.2, 3.6);
+      // Nothing inside 2.2 m contributes at all (1.2 -> 2.2, wave 5). Dust that
+      // close to the eye is out of focus in every real lens and only ever reads
+      // as dirt on the sensor — and it is exactly the population that subtends
+      // the most angle, i.e. the bokeh blobs.
+      (this.motes.material.uniforms.uNear.value as THREE.Vector2).set(2.2, 5.0);
     }
 
     // Windscreen / lens droplets — a flat layer parked in front of the camera.
@@ -1935,10 +1965,19 @@ export class VehicleFX implements IVehicleFX {
   }
 
   private onGearShift(payload?: unknown): void {
+    // WAVE 5: upshift pops are gone. An automatic box upshifting under steady
+    // part throttle is exactly what happens in a 4th-gear cruise, and every
+    // such shift above 3400 rpm was firing the orange flame pair (round-3
+    // "backfire during 4th-gear cruise"). A backfire is unburnt fuel igniting
+    // on the OVERRUN, so the only shift that earns one is a lifted-throttle
+    // downshift (the engine-braking blip); power shifts stay silent and the
+    // hard-lift path in updateExhaust() covers the rest.
     const p = payload as { up?: boolean; rpm?: number } | undefined;
-    if (!p || p.up !== true) return;
+    if (!p || p.up === true) return;
     if ((p.rpm ?? 0) < 3400) return;
+    if (this.prevThrottle > 0.25 || this.popCooldown > 0) return;
     this.popTimer = 0.045;
+    this.popCooldown = 1.5;
   }
 
   // ───────────────────────────────────────────────────────────────── update
@@ -1970,6 +2009,7 @@ export class VehicleFX implements IVehicleFX {
           this.skidAlpha[i] = 0;
           this.smokeAcc[i] = this.dustAcc[i] = this.chipAcc[i] = 0;
           this.sprayAcc[i] = this.archAcc[i] = 0;
+          this.slipHeat[i] = 0;
           this.contactA[i] = 0;
         }
         this.wasAirborne = false;
@@ -2397,6 +2437,9 @@ export class VehicleFX implements IVehicleFX {
         this.groundHold[i] = 0;
         this.smokeAcc[i] = this.dustAcc[i] = this.chipAcc[i] = 0;
         this.sprayAcc[i] = this.archAcc[i] = 0;
+        // An airborne tyre stops being scrubbed; cool it so landing from a
+        // jump does not open the smoke gate on residual heat.
+        this.slipHeat[i] = Math.max(0, this.slipHeat[i] - dt * 1.8);
         continue;
       }
       const airFade = w.grounded ? 1 : clamp(this.groundHold[i] / 0.13, 0, 1);
@@ -2441,21 +2484,43 @@ export class VehicleFX implements IVehicleFX {
         // neutral 0.90 albedo under a golden-hour key measures (137,111,85),
         // ratio 1 : 0.64 : 0.36, which is the sun's colour, not the tyre's.
         //
-        // Rubber only smokes when it is genuinely sliding. Nothing below 0.8 of
-        // peak, full column past 1.75. Cross-checked against the opposite case:
-        // the 20-degree handbrake drift the harness scores gives tan(0.35) /
-        // tan(alphaPeak) ≈ 2.6, clamped to 2.5, so a real drift sits at s = 1.0
-        // and emits harder than it ever did before.
-        const s = clamp((slip - 0.80) / 0.95, 0, 1);
+        // Rubber only smokes when it is genuinely sliding. Nothing below ~0.6
+        // of peak, full column past 1.57. Cross-checked against the opposite
+        // case: the 20-degree handbrake drift the harness scores gives
+        // tan(0.35) / tan(alphaPeak) ≈ 2.6, clamped to 2.5, so a real drift
+        // sits at s = 1.0 and emits a full column.
+        // 0.80 -> 0.62 for pass 01: the drift beauty frame showed NO tyre
+        // smoke at all — the only particles in shot were two exhaust pops. A
+        // transitional slide (the capture rig holds the car right around peak
+        // slip while it lines the corner up) spent whole seconds in the
+        // 0.6-0.8 band emitting nothing.
+        // 0.62 -> 0.40 for round 3, and the reason is a measured MISMATCH, not
+        // taste: the capture harness declares a slide "live" at slipMax > 0.4
+        // (attemptDrift in tools/capture.mjs) and holds the car there through
+        // the shutter, so the entire band the rig aims for — 0.40..0.62 —
+        // emitted nothing and the drift-smoke money shot contained zero smoke
+        // (monaco-pass02 06: driftDeg 0, slip well under the old gate for the
+        // whole hold). The anti-regression duty the 0.62 floor carried moves to
+        // `slipHeat`: ordinary cornering (~0.15-0.35 of peak) never crosses the
+        // 0.35 heat threshold at all, and a sub-half-second spike above it
+        // multiplies the rate by ~0.2 — a wisp, not the pass-03 wall. A HELD
+        // slide saturates the heat inside ~0.5 s and pours.
+        const scrub = slip > 0.35 ? clamp((slip - 0.35) / 0.25, 0, 1.5) : -1.8;
+        this.slipHeat[i] = clamp(this.slipHeat[i] + scrub * dt * 2.4, 0, 1);
+        const s = clamp((slip - 0.40) / 0.95, 0, 1) * (0.20 + 0.80 * this.slipHeat[i]);
         // A standing burnout has no road speed at all, so gating purely on
         // speed silenced the one manoeuvre that is *entirely* tyre smoke —
         // wheelspin therefore opens the gate on its own. Note the sign: only
-        // *positive* slip ratio (wheel outrunning the car) counts. The negative
-        // branch is a locked wheel, and letting that bypass the speed gate is
-        // what kept a full-ABS stop pumping out smoke all the way down to
-        // standstill, leaving the car parked inside its own cloud.
+        // *positive* slip ratio (wheel outrunning the car) counts unguarded. The
+        // negative branch is a locked wheel, and letting that bypass the speed
+        // gate is what kept a full-ABS stop pumping out smoke all the way down
+        // to standstill, leaving the car parked inside its own cloud — so the
+        // locked branch only opens ABOVE ~30 km/h of road speed. That is the
+        // handbrake pull itself: rears locked at 70-95 km/h is the single
+        // smokiest second of the harness's drift entry, and it emitted nothing.
         const spin = clamp((w.slipRatio - 0.55) / 0.9, 0, 1);
-        const gate = Math.max(speedGate * moving, spin);
+        const lock = clamp((-w.slipRatio - 0.55) / 0.9, 0, 1) * smoothstep(8, 13, speed);
+        const gate = Math.max(speedGate * moving, spin, lock);
         // Rate is up (62 → 72) precisely *because* the gate is now honest: the
         // budget only ever gets spent on a real slide, so a drift can afford a
         // dense column of smaller sprites — which is what reads as volume —
@@ -2467,7 +2532,11 @@ export class VehicleFX implements IVehicleFX {
         this.smokeAcc[i] += rps * dt;
         let n = this.smokeAcc[i] | 0;
         this.smokeAcc[i] -= n;
-        if (n > 7) n = 7;
+        // 7 -> 10: the cap is per FRAME, and the capture harness renders at
+        // 5-16 fps — at 8 fps a full column wants 72 × 0.125 ≈ 9 spawns per
+        // frame per wheel, so 7 was silently thinning the exact frames the
+        // critics score. At 60 fps the accumulator never reaches the cap.
+        if (n > 10) n = 10;
         if (loose) surfaceDust(w.surface, _col);
         // Rear of the contact patch: rubber vaporises behind the leading edge,
         // and spawning on the wheel centre is what let a front-axle puff of any
@@ -2499,7 +2568,14 @@ export class VehicleFX implements IVehicleFX {
           // A small puff dissipates faster than a big one — and it is the tail
           // of long-lived puffs emitted in the last metres of a stop that used
           // to still be hanging round the bodywork when the shutter opened.
-          p.life = (1.5 + rnd() * 0.8) * (0.55 + 0.45 * scaleBySpeed);
+          // Base 1.5-2.3 s -> 2.0-3.0 s at full speed scale: the pass-01 drift
+          // finding asks for a column that HANGS through the corner ("enough
+          // spawn rate that a held drift leaves a hanging trail"), and at 2 s
+          // the trail was gone before the car finished the turn. The
+          // static-shot fog risk this was originally cut for is guarded by
+          // scaleBySpeed: in the last metres of a stop the factor bottoms out
+          // near 0.5, so end-of-stop puffs still die inside ~1.5 s.
+          p.life = (2.0 + rnd() * 1.0) * (0.50 + 0.50 * scaleBySpeed);
           p.size0 = 0.26 + rnd() * 0.24;
           // 1.7-2.9 m rather than 2.6-4.9 m. A plume is built out of *many*
           // medium sprites; the four-metre sphere is the thing that reads as one
@@ -2525,7 +2601,9 @@ export class VehicleFX implements IVehicleFX {
           p.opacity = clamp(0.55 * s * (0.5 + 0.5 * loadN) * (0.45 + 0.85 * rnd()), 0, 0.52);
           p.drag = 1.1;
           p.accelHalf = 0.45;
-          p.turb = 0.62;
+          // 0.62 -> 0.78: with the longer life the column needs more internal
+          // churn or the aged sprites flatten into one static smear.
+          p.turb = 0.78;
           p.groundY = gy;
           // Metres, not sprite radii: a 0.4 m feather against the tarmac keeps
           // the plume's contact with the road instead of dissolving its whole
@@ -3050,11 +3128,13 @@ export class VehicleFX implements IVehicleFX {
         i, cx, gy + ggx * (cx - this.wheelPlane[o5 + 3]) + ggz * (cz - this.wheelPlane[o5 + 4]), cz,
         sx, sz, px, pz,
         along, half,
-        // Ceiling 0.86 -> 0.74. Against the 0.34 tint that was a 57% darkening of
-        // the tarmac under one tyre — dark enough to read as an object lying on the
-        // road rather than as contact occlusion, which is half of why the user
-        // called these "pieces of the car".
-        clamp(0.42 + 0.36 * target, 0, 0.74),
+        // Ceiling 0.86 -> 0.74 -> 0.80. The pass-01 critics measured "no
+        // darkening at the actual tire contact patches" against the (then
+        // over-strong) body pad. With the body pad pulled down to 0.26 the
+        // hierarchy has to come from the patches themselves: floor up
+        // 0.42 -> 0.48 and ceiling back to 0.80, still below the 0.86 that
+        // read as an object lying on the road.
+        clamp(0.48 + 0.38 * target, 0, 0.80),
         ggx, ggz,
       );
     }
@@ -3130,13 +3210,18 @@ export class VehicleFX implements IVehicleFX {
         // proud of each sill — the same "straight-edged dark panel beside the
         // car" failure mode the note above describes, just at a smaller scale.
         // An occlusion pad must never be wider than the thing occluding, so it
-        // is inset inside the measured plan view and capped at the old values
-        // so this can only ever shrink it.
-        Math.min(2.05, this.bodyHalfL - 0.09), Math.min(1.05, this.bodyHalfW - 0.08),
-        // 0.44 -> 0.34. This is a sky-occlusion term under the floor; at 0.44
-        // against the 0.34 tint it was removing 29% of the tarmac's value over
-        // 10 m², which is a shape on the road rather than an absence of light.
-        0.34 * lift,
+        // is inset inside the measured plan view and capped so this can only
+        // ever shrink it. Insets widened 0.09/0.08 -> 0.22/0.15 for pass 01:
+        // with the tighter falloff exponent the visible footprint now ends
+        // safely INSIDE the silhouette ("never let the shadow footprint exceed
+        // the body outline by more than the softness radius").
+        Math.min(1.92, this.bodyHalfL - 0.22), Math.min(0.94, this.bodyHalfW - 0.15),
+        // 0.44 -> 0.34 -> 0.26. This is a sky-occlusion term under the floor;
+        // at 0.34 it still merged with the four tyre pads into the pass-01
+        // "grey rectangle the car floats on". 0.26 keeps the floor-pan
+        // darkening while leaving the tyre patches (0.48-0.80) unmistakably
+        // the darkest thing under the car.
+        0.26 * lift,
         gxSum * inv, gzSum * inv,
       );
     } else {
@@ -3337,9 +3422,25 @@ export class VehicleFX implements IVehicleFX {
     }
 
     // ── overrun pop: an upshift above 4000 rpm, or a hard lift ─────────────
-    const lifted = this.prevThrottle > 0.5 && tel.throttle < 0.2 && tel.rpm > 3200;
+    // rpm gate 3200 -> 4400. At 3200 every corner-entry lift fired the orange
+    // flame pair, and in the pass-01 drift frame those two bumper pops were the
+    // ONLY particles in shot — read by the critics as "drift smoke is two small
+    // orange bumper puffs". An overrun bang is a high-rpm event; routine lifts
+    // stay silent and the flame is reserved for the moments that earn it.
+    // WAVE 5, on top of the 4400 gate: the lift must END A REAL SPELL UNDER
+    // LOAD. A cruise controller (human or assist) holding ~a third throttle
+    // oscillates across the 0.5/0.2 pair every few seconds, and each crossing
+    // at motorway rpm fired the flame — the round-3 "backfire during 4th-gear
+    // cruise". Requiring 0.45 s continuously above 0.55 before the lift, plus
+    // a 1.5 s refractory shared with the downshift blip, means only a genuine
+    // accelerate-then-lift (corner entry, shift-and-coast) can pop.
+    if (this.popCooldown > 0) this.popCooldown -= dt;
+    const hadLoad = this.throttleHighT > 0.45;
+    this.throttleHighT = tel.throttle > 0.55 ? this.throttleHighT + dt : 0;
+    const lifted = hadLoad && this.prevThrottle > 0.5 &&
+      tel.throttle < 0.2 && tel.rpm > 4400 && this.popCooldown <= 0;
     this.prevThrottle = tel.throttle;
-    if (lifted && this.popTimer <= 0) this.popTimer = 0.03;
+    if (lifted && this.popTimer <= 0) { this.popTimer = 0.03; this.popCooldown = 1.5; }
     if (this.popTimer > 0) {
       this.popTimer -= dt;
       if (this.popTimer <= 0) {
@@ -3773,8 +3874,14 @@ export class VehicleFX implements IVehicleFX {
       // 17°, 0 above ~25°. Airborne dust is only *visible* when it is being
       // side-lit, and that is the whole justification for the effect existing.
       const golden = smoothstep(-0.03, 0.07, low) * (1 - smoothstep(0.10, 0.42, low));
-      const target = golden * clamp(env.daylight * 1.5, 0, 1) * (1 - this.rainAmount) *
-        (1 - 0.55 * clamp(env.cloudCover, 0, 1));
+      // WAVE 5: gated off around a stationary car. The justification for the
+      // field is air *stirred* into the key light — around a parked car in
+      // daylight the same sprites read as orange bokeh drifting through the
+      // frame (round-3 finding on the static daytime shots). Fades in between
+      // walking pace and ~14 km/h, so a rolling start still gets its dust.
+      const stirGate = smoothstep(0.8, 4.0, speed);
+      const target = golden * stirGate * clamp(env.daylight * 1.5, 0, 1) *
+        (1 - this.rainAmount) * (1 - 0.55 * clamp(env.cloudCover, 0, 1));
       this.moteAmount = damp(this.moteAmount, target, 1.5, dt);
       const vis = this.moteAmount > 0.01;
       this.motes.mesh.visible = vis;

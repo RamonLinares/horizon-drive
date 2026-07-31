@@ -118,7 +118,7 @@
 import * as THREE from 'three';
 import type { EnvironmentState, GameContext, IEnvironment } from '../core/types';
 import { clamp, createSurfaceSample, damp, lerp, smoothstep, TAU } from '../core/types';
-import { getCircuitConditions } from '../world/circuits';
+import { getCircuitConditions, getCircuitVenue } from '../world/circuits';
 import { Sky, SkyModel, atmosphereUniforms, patchAerialPerspective, skyQualityFor } from './Sky';
 import { CascadedShadows } from './CascadedShadows';
 
@@ -244,6 +244,19 @@ const GROUND_ALBEDO: ReadonlyArray<readonly [number, number, number]> = [
   [0.040, 0.052, 0.062], // Water
   [0.240, 0.235, 0.230], // Kerb
 ];
+/**
+ * Diffuse albedo of open MEDITERRANEAN sea water, for the `seaMix` venue dial.
+ *
+ * Deliberately NOT the GROUND_ALBEDO Water entry above: that is the bounce off
+ * the surface under the wheels (deep, near-neutral). What `seaMix` feeds is the
+ * sky integral's entire lower hemisphere — the ground disc below the horizon and
+ * therefore the bottom half of the IBL — and a harbour seen as a hemisphere is
+ * sunlit shallow water plus its own sky reflection, which reads azure: blue
+ * dominant, green carrying, red starved. Slightly brighter than deep water so
+ * facades over the basin pick up a visible blue-green bounce rather than a
+ * darker grey one.
+ */
+const SEA_ALBEDO: readonly [number, number, number] = [0.030, 0.080, 0.105];
 
 /**
  * CIE Planckian locus (Kim et al. cubic in 1/T) → xyY → linear sRGB, then
@@ -443,6 +456,71 @@ const FLOOD_TINT: readonly [number, number, number] = [0.98, 1.0, 1.06];
 // two lobes the peak energy is split between them, so this is roughly a
 // unity-preserving raise plus a real increase.
 const FLOOD_SPEC = 0.72;
+/**
+ * Strength of the anisotropic specular streak the tunnel road carries under
+ * each fixture (hdFloodTune.z; 0 everywhere but the always-on venue).
+ *
+ * The reference look — Monaco's own tunnel in any broadcast frame, and the
+ * round-2 finding asking for it by name — is a long thin smear of every ceiling
+ * lamp down the polished asphalt, which the roughness-gated Blinn pair above
+ * can never produce: tunnel tarmac sits at ~0.9 roughness, two full stops past
+ * the 0.55 gloss gate, and an isotropic lobe would be a dot rather than a
+ * streak anyway. The streak term is a separate elongated lobe (tangent
+ * component of the half-vector collapsed, so the highlight stretches ALONG the
+ * bore), weighted by the same baked irradiance as the diffuse wash so it
+ * localises under the bright pools and dies in the cadence gaps.
+ */
+// 0.5 -> 0.8 (wave 4, measured twice): the lobe is multiplied by the tint
+// that now carries TUNNEL_LEVEL, so 0.5 fell below visibility — but 1.5,
+// tried first, lifted the WHOLE carriageway ~45 display codes and flattened
+// the pool cadence right back out, because the lobe is direction-based and
+// covers the full road width at grazing view. 0.8 keeps the grazing
+// elongation under the pools without re-veiling the gaps. Only the always-on
+// venue compiles a non-zero hdFloodTune.z, so nothing else moves.
+const FLOOD_STREAK = 0.8;
+/**
+ * Fraction of the NON-EMISSIVE light a surface inside the bore loses to the
+ * bore itself (hdFloodTune.w; 0 everywhere but the always-on venue).
+ *
+ * THE ROUND-3 TUNNEL FINDING, ROOT-CAUSED IN PIXELS: the bake has a real 2:1
+ * pool/gap cadence (measured 0.70..1.24 on the CPU copy, 12 m period) and the
+ * probe frame still showed one flat tan wash — because the renderer has no
+ * global illumination, so the sky hemisphere, the IBL dome and the sun-key
+ * ambient all shine straight through 5 m of rock onto the carriageway. The
+ * ambient base was ~6x the flood modulation, and 2:1 on top of that is a 15 %
+ * ripple the tone curve flattens to nothing. No amount of lamp tuning can fix
+ * a bore that is not dark.
+ *
+ * So the baked irradiance mask — which on this venue exists ONLY along the
+ * bore — doubles as the occlusion the geometry cannot provide: where the lamp
+ * chain says "you are in the tunnel", the patch scales everything already in
+ * `outgoingLight` except the material's own emission (a tail lamp must not go
+ * out in a tunnel) down to 15 %, then adds the flood term on top. The mask
+ * follows the bake's spatial falloff, so the suppression fades out through the
+ * portals over the same metres the lamp wash does, and the exterior seen
+ * THROUGH a portal keeps its full daylight — which, at the bore-adapted
+ * exposure, is what makes the exit mouth read as the white blaze the reference
+ * footage shows. Identically 0 (an exact IEEE identity in the shader) on every
+ * incumbent and on the floodlit stadium venue.
+ */
+const BORE_SKY_OCC = 0.85;
+/**
+ * The tunnel installation's output relative to the stadium's FLOOD_PEAK
+ * (always-on venue only; every other venue multiplies by exactly 1).
+ *
+ * FLOOD_PEAK was solved as a RATIO against the night ambient (0.023): a
+ * floodlit circuit must sit ~6 stops above a black landscape. A tunnel burns
+ * in DAYLIGHT, and at 1.35 its pools rendered at the same linear luminance as
+ * the sunlit street outside the portal — which is why no exposure could make
+ * the bore read dark AND the exit blaze: the two ends of the contrast the
+ * whole shot is about were the same number. Physically, tunnel interior
+ * lighting is ~1000-2000 lux against tens of thousands outside; 0.32 puts the
+ * pools ~1.7 stops under the exterior, the bore-adapted exposure opens onto
+ * them, and the portal finally clips through the knee. Applied to the SHADER
+ * tint and to the METERED floodHere in the same expression, so the solve and
+ * the image cannot disagree.
+ */
+const TUNNEL_LEVEL = 0.32;
 
 /**
  * The uniform block, shared by every patched material.
@@ -466,7 +544,11 @@ const floodUniforms: Record<string, THREE.IUniform> = {
   hdFloodRect: { value: new THREE.Vector4(0, 0, 1, 0) },
   hdFloodY: { value: new THREE.Vector4(0, 1, 17, 16) },
   hdFloodTint: { value: new THREE.Vector3(0, 0, 0) },
-  hdFloodTune: { value: new THREE.Vector2(FLOOD_LAT_SPAN, FLOOD_SPEC) },
+  // (lateral span, specular strength, streak strength, unused). Was a Vector2;
+  // z carries FLOOD_STREAK on the always-on venue and stays 0 everywhere else,
+  // so the streak branch compiles into the flood variant but never executes on
+  // a stadium circuit.
+  hdFloodTune: { value: new THREE.Vector4(FLOOD_LAT_SPAN, FLOOD_SPEC, 0, 0) },
 };
 
 /**
@@ -486,10 +568,18 @@ uniform sampler2D hdFloodMap;
 uniform vec4 hdFloodRect;
 uniform vec4 hdFloodY;
 uniform vec3 hdFloodTint;
-uniform vec2 hdFloodTune;
+uniform vec4 hdFloodTune;
 varying vec3 vHdFloodW;
+// In-bore occlusion of the shaded fragment, written by the flood injection at
+// opaque_fragment and read by aerialApply at tonemapping_fragment (Sky.ts,
+// same fragment shader, later in main — the flood pars land before the aerial
+// pars because both patches append at the same fog_pars anchor and the flood
+// replace runs second). 0 everywhere the flood term is not present or not in
+// a bore, so every consumer degrades to an exact identity.
+float hdBoreOccG = 0.0;
 
-vec3 hdFloodlight(vec3 albedo, vec3 nrmW, float rough) {
+vec3 hdFloodlight(vec3 albedo, vec3 nrmW, float rough, out float hdBoreOcc) {
+  hdBoreOcc = 0.0;
   vec2 fuv = (vHdFloodW.xz - hdFloodRect.xy) * hdFloodRect.z;
   if (fuv.x < 0.0 || fuv.x > 1.0 || fuv.y < 0.0 || fuv.y > 1.0) return vec3(0.0);
   vec4 fl = texture2D(hdFloodMap, fuv);
@@ -503,6 +593,14 @@ vec3 hdFloodlight(vec3 albedo, vec3 nrmW, float rough) {
   // the circuit from reading as a grandstand.
   e *= smoothstep(-8.0, -1.5, dh) * (1.0 - smoothstep(hdFloodY.z, hdFloodY.z + hdFloodY.w, dh));
   if (e < 0.004) return vec3(0.0);
+  // In-bore sky occlusion (see BORE_SKY_OCC). The ramp saturates well below
+  // the cadence's dark gaps (~0.5 of packed range), so the suppression is a
+  // steady "you are under rock" state through the whole bore — the pool/gap
+  // alternation is carried by the additive term below, not by this mask —
+  // while the bake's own spatial falloff fades it out through the portals.
+  // hdFloodTune.w is 0 everywhere but the always-on venue, making this line
+  // an exact IEEE identity on every incumbent.
+  hdBoreOcc = hdFloodTune.w * smoothstep(0.03, 0.20, e);
   // ── A PAIR OF LUMINAIRE LINES, NOT ONE MEAN DIRECTION ────────────────
   //
   // fl.zw is the road's ACROSS axis here (see the FLOOD MAP block). The rigs
@@ -587,6 +685,31 @@ vec3 hdFloodlight(vec3 albedo, vec3 nrmW, float rough) {
       pow(max(dot(nrmW, hA), 0.0), shin) * max(ndlA, 0.0)
     + pow(max(dot(nrmW, hB), 0.0), shin) * max(ndlB, 0.0));
   }
+  // ── the tunnel streak (always-on venue only; hdFloodTune.z is 0 elsewhere,
+  // so this branch is uniform-coherent and free on every other circuit) ────
+  //
+  // The gloss-gated pair above is correct for a stadium and useless for the
+  // one surface the tunnel finding names: polished-but-matte asphalt viewed
+  // down the bore, where every real luminaire drags a long thin smear along
+  // the carriageway. That smear is anisotropic reflection — the surface's
+  // micro-grooves run with the traffic, so the lobe is tight ACROSS the road
+  // and enormous ALONG it. Model it the standard cheap way: collapse the
+  // tangent component of the half-vector before the dot, which stretches the
+  // highlight along the bore by construction. Weighted by the same baked
+  // irradiance e as the diffuse term (NO back-quotes in this comment — it is
+  // inside a JS template literal), so the streaks brighten under each
+  // pool of the cadence and die in the gaps — per-fixture streaks, not a
+  // painted stripe. The grazing factor keeps it out of top-down framings,
+  // where a real streak geometrically cannot exist.
+  if (hdFloodTune.z > 0.0) {
+    vec3 tanW = vec3(-ax.y, 0.0, ax.x);
+    vec3 hS = normalize(lA + lB + 2.0 * vdir);
+    hS -= tanW * dot(hS, tanW) * 0.92;
+    hS = normalize(hS);
+    float grz = 1.0 - max(dot(nrmW, vdir), 0.0);
+    spec += hdFloodTune.z * pow(max(dot(nrmW, hS), 0.0), 24.0)
+          * grz * grz * max(ndl, 0.0);
+  }
   return (albedo * wrapd + vec3(spec)) * e * hdFloodTint;
 }
 #endif
@@ -664,13 +787,25 @@ function patchFloodlight(material: THREE.Material): boolean {
         // marks with `#define STANDARD`. Lambert, Phong and Toon have no
         // roughness at all, so they take a matte constant — which is the right
         // answer for what this world draws with them anyway.
+        // The bore-occlusion out-param scales everything already accumulated
+        // in outgoingLight EXCEPT the material's own emission — a tail lamp
+        // must not dim inside the tunnel — before the flood term is added.
+        // `totalEmissiveRadiance` is in scope in every lit material three
+        // ships (and only lit materials are patched; see registerMaterial).
+        // Off the always-on venue hdBoreOcc is identically 0 and the mix is
+        // an exact identity.
+        '{\n' +
+        '  float hdBoreOcc;\n' +
         '#ifdef STANDARD\n' +
-        '  outgoingLight += hdFloodlight(diffuseColor.rgb, ' +
-          'inverseTransformDirection(normal, viewMatrix), material.roughness);\n' +
+        '  vec3 hdFloodL = hdFloodlight(diffuseColor.rgb, ' +
+          'inverseTransformDirection(normal, viewMatrix), material.roughness, hdBoreOcc);\n' +
         '#else\n' +
-        '  outgoingLight += hdFloodlight(diffuseColor.rgb, ' +
-          'inverseTransformDirection(normal, viewMatrix), 0.7);\n' +
-        '#endif\n#include <opaque_fragment>',
+        '  vec3 hdFloodL = hdFloodlight(diffuseColor.rgb, ' +
+          'inverseTransformDirection(normal, viewMatrix), 0.7, hdBoreOcc);\n' +
+        '#endif\n' +
+        '  outgoingLight = mix(outgoingLight, totalEmissiveRadiance, hdBoreOcc) + hdFloodL;\n' +
+        '  hdBoreOccG = hdBoreOcc;\n' +
+        '}\n#include <opaque_fragment>',
       );
   };
   anyMat.customProgramCacheKey = () => (prevKey ? prevKey.call(material) : '') + '|flood';
@@ -802,6 +937,53 @@ export class Environment implements IEnvironment {
    * the constructor and `restoreVenueConditions`.
    */
   private venueConditions = { timeOfDay: 12, cloudCover: 0.35, rain: 0, floodlit: false };
+  /**
+   * The venue's artificial lighting runs in DAYLIGHT — tunnel luminaires, not
+   * stadium masts. Session-fixed for exactly the same reason `floodlit` is: it
+   * participates in the compile decision (`floodlit || floodAlways` is what
+   * puts `|flood` on every lit material's program cache key), and a cache-key
+   * input that changed at runtime would recompile the world.
+   */
+  private floodAlways = false;
+  /**
+   * The tint the flood term shades with. Metal-halide white on a floodlit
+   * circuit; re-solved to warm sodium (~3000 K, via the same `blackbody` the
+   * sun uses) when `floodAlways`, because the emitters are then a tunnel's
+   * luminaire chain and a golden-hour bore lit 5600 K-white would read as a
+   * hole in the venue's colour script. Normalised to unit luminance exactly
+   * like FLOOD_TINT, so FLOOD_PEAK keeps its calibrated meaning.
+   */
+  private floodTintRGB: readonly [number, number, number] = FLOOD_TINT;
+  // ── the optional Mediterranean venue dials ────────────────────────────────
+  // All four default to a provably inert value and are written once, in the
+  // constructor, from OPTIONAL CircuitConditions fields that none of the four
+  // incumbent circuits declare — `?? 0` and `=== true` are what make "absent"
+  // and "off" the same code path, bit for bit.
+  /** Radians added to the solar/lunar azimuth AND the celestial pole. */
+  private northOffset = 0;
+  /** 0..1 marine haze, decoupled from cloud cover. */
+  private hazeBoost = 0;
+  /**
+   * `getCircuitVenue().street === true`, latched at construction (contract
+   * seam 5). Session-fixed like `floodlit`, because it feeds session-fixed
+   * decisions: the sky's band-softening uniform and the golden-hour punch
+   * below. False on all four incumbents, and every use multiplies or gates by
+   * it in an exact-identity way.
+   */
+  private streetVenue = false;
+  /**
+   * 0..1 — how much "golden-hour hero" this frame is: street venue x low sun x
+   * daylight x clear sky. Written by `updateLights` every frame; exactly 0 on
+   * every non-street venue, at noon, at night and under overcast.
+   *
+   * PUBLIC ON PURPOSE: PostFX (same subsystem owner) reads it to drive a
+   * display-referred black-point restore that counters the marine haze's
+   * additive veil — the "milky, lifted-black hero" finding. Not on
+   * IEnvironment (frozen contract); PostFX reads it duck-typed.
+   */
+  goldenPunch = 0;
+  /** 0..1 blend of the sky model's ground albedo toward SEA_ALBEDO. */
+  private seaMix = 0;
   private floodTex: THREE.DataTexture | null = null;
   private floodBaked = false;
   /** CPU copy of the red channel, for metering — see `floodIrradianceAt`. */
@@ -844,6 +1026,52 @@ export class Environment implements IEnvironment {
       // the first half-minute of a race is a bug, not a simulation.
       this.wetness = clamp(c.rain * 1.15, 0, 1);
       this.floodlit = c.floodlit;
+      // ── the optional Mediterranean fields ──────────────────────────────
+      // Absent on every incumbent circuit and on LEGACY_CONDITIONS, so the
+      // defaults must be — and are — exact no-ops: `az + 0`, `x + 0 * k` and
+      // `lerp(a, b, 0)` are all bit-identical to the untouched expressions,
+      // and `floodAlways` false leaves the compile decision to `floodlit`
+      // alone, exactly as before these fields existed.
+      this.northOffset = (c.sunAzimuthOffset ?? 0) * DEG;
+      this.hazeBoost = clamp(c.hazeBoost ?? 0, 0, 1);
+      this.seaMix = clamp(c.seaMix ?? 0, 0, 1);
+      this.floodAlways = c.floodAlwaysOn === true;
+      // Contract seam 5: street behaviour gates on the venue profile's
+      // OPTIONAL `street` flag. Read defensively — the field is declared on
+      // VenueProfile but this must be inert on any registry entry that
+      // pre-dates it.
+      this.streetVenue = (getCircuitVenue() as { street?: boolean }).street === true;
+      // The sky's band-softening dial (see uSkySoftBands in Sky.ts): 1 on the
+      // street venue, where the review measured hard horizontal cloud/cirrus
+      // bands slicing through the low sun disc on the menu frame. 0 leaves
+      // every incumbent's cloud maths bit-identical (each use is `x + 0 * k`
+      // or `x * (1 - 0)`, both exact in IEEE).
+      atmosphereUniforms.uSkySoftBands.value = this.streetVenue ? 1 : 0;
+      if (this.floodAlways) {
+        // Warm sodium for the tunnel luminaires — through the same Planckian
+        // locus as the sun, then normalised to unit luminance so FLOOD_PEAK
+        // means what it was solved to mean. Constructor-only; `_col` scratch.
+        //
+        // 3000 K -> 3300 K, measured off the pass-02 tunnel frame: grey asphalt
+        // (albedo 0.055/0.056/0.058) under the 3000 K wash rendered 131/83/42 —
+        // an r/b of 3.1, which is the chromaticity of packed DIRT, and the
+        // materials critic read the whole carriageway as exactly that. The
+        // warmth must come from the light (it does) but the light was so
+        // starved in blue that the albedo's neutrality was unrecoverable.
+        // 3300 K keeps the sodium identity while giving the road back enough
+        // blue to read as tinted asphalt rather than re-albedoed clay; the
+        // per-fixture pool cadence (see ensureFloodlights) does the rest by
+        // letting the true grey surface show in the gaps between pools.
+        blackbody(3300, _col);
+        const tl = lum(_col.r, _col.g, _col.b) || 1;
+        this.floodTintRGB = [_col.r / tl, _col.g / tl, _col.b / tl];
+        // Anisotropic specular streaking under the fixtures (see the streak
+        // block in GLSL_FLOOD_PARS). Non-zero ONLY here: a stadium venue and
+        // every incumbent keep z = 0 and the shader branch never runs.
+        (floodUniforms.hdFloodTune.value as THREE.Vector4).z = FLOOD_STREAK;
+        // In-bore sky occlusion (see BORE_SKY_OCC): also non-zero ONLY here.
+        (floodUniforms.hdFloodTune.value as THREE.Vector4).w = BORE_SKY_OCC;
+      }
       // Kept so the venue's authored look can be RESTORED after something has
       // overridden it. The capture harness overwrote `conditions` on all ten of
       // its stations, so the only nocturnal circuit in the game was reviewed at
@@ -944,7 +1172,8 @@ export class Environment implements IEnvironment {
 
   /**
    * Flood irradiance at the camera, 0..1 of FLOOD_IRR_REF, already gated by the
-   * night switch. Zero on a circuit that is not floodlit.
+   * night switch (or ungated, on a venue whose installation runs in daylight —
+   * see `floodAlways`). Zero on a circuit with no installation at all.
    *
    * Public so Props can back its RETROREFLECTIVE gain off where the venue is
    * lit from above: sheeting returns a headlight beam to the driver's eye and
@@ -996,9 +1225,10 @@ export class Environment implements IEnvironment {
       this.assertUncompiled(material);
       patchAerialPerspective(material);
       this.csm.patchMaterial(material);
-      // THIRD PATCH, SAME TICK, and only on a floodlit circuit. `this.floodlit`
-      // is fixed for the session (see the field), so `|flood` is either on every
-      // lit material's cache key or on none of them — there is no state in which
+      // THIRD PATCH, SAME TICK, and only on a venue with an installation —
+      // floodlit (stadium masts, night) or floodAlways (tunnel luminaires,
+      // daylight). Both are fixed for the session (see the fields), so
+      // `|flood` is either on every lit material's cache key or on none of them — there is no state in which
       // two materials disagree about whether the block is compiled in, which is
       // what would cost a dead program variant. A circuit that does not run
       // under lights compiles exactly the shaders it compiled before this
@@ -1009,7 +1239,7 @@ export class Environment implements IEnvironment {
       // to it. That is correct rather than a limitation — the unlit primitives
       // in this world are the power line and the additive light pools, and a
       // floodlight shining on a light pool is not a thing.
-      if (this.floodlit) patchFloodlight(material);
+      if (this.floodlit || this.floodAlways) patchFloodlight(material);
     } else if (
       m.isMeshBasicMaterial ||
       // Unlit primitives were being skipped, and the one thing in this world
@@ -1043,7 +1273,7 @@ export class Environment implements IEnvironment {
    * permanent state on a circuit that is not floodlit.
    */
   private ensureFloodlights() {
-    if (!this.floodlit || this.floodBaked) return;
+    if (!(this.floodlit || this.floodAlways) || this.floodBaked) return;
     const props = (this.ctx as unknown as { props?: { floodlights?: FloodMast[] } }).props;
     const masts = props && props.floodlights;
     if (!masts || masts.length === 0) return;
@@ -1127,14 +1357,37 @@ export class Environment implements IEnvironment {
           // of asphalt (0.11 against 0.056) and was receiving the same light.
           // The road has to be the brightest thing in a night frame, and the
           // only way to make it so is for the light to stop.
-          const u = (dx * tx + dz * tz) / m.reach;
+          // ── ALONG-ROAD SHAPE: flat sum on a stadium, CADENCE in a tunnel ─
+          //
+          // A stadium installation is designed to sum FLAT (see FLOOD_IRR_REF:
+          // reach is 1.8x the mast spacing precisely so the ripple is 2.6 %).
+          // A tunnel is the opposite brief, and the round-2 finding measured
+          // the consequence of ignoring that: "road and walls are one uniform
+          // tan value end to end, with no bright/dark cadence". Real bores
+          // read as alternating pools because the fixtures are discrete and
+          // the gaps genuinely darker. On the always-on venue only, the pool
+          // is therefore narrowed (Props publishes reach = 1.9x spacing) and
+          // the falloff squared. x0.37 gave a 2:1 pool/gap ratio in the bake —
+          // MEASURED IN PIXELS (wave 4) as invisible: with the bore-adapted
+          // exposure the pools sit past the tone curve's knee and a 2:1 linear
+          // ripple flattens to a few display codes. x0.31 puts the half-pool
+          // at 0.59 of the 12 m pitch, so adjacent pools barely meet: texel
+          // under a fixture ~1.0, midpoint ~0.12 — an ~8:1 linear alternation
+          // that survives the shoulder as the alternating warm pools the
+          // reference footage shows, while the dilation pass and LINEAR
+          // filtering keep the ramps smooth. The peak renormalisation below
+          // restores the map's calibrated range.
+          const reachEff = this.floodAlways ? m.reach * 0.31 : m.reach;
+          const u = (dx * tx + dz * tz) / reachEff;
           const uu = u * u;
           if (uu >= 1) continue;
           const vr = Math.abs((dx * rx + dz * rz) / m.spread);
           if (vr >= 1) continue;
           const t = clamp((vr - 0.34) / 0.66, 0, 1);
           const across = (1 - t * t) * (1 - t * t);
-          const w = m.power * (1 - uu) * across;
+          let along = 1 - uu;
+          if (this.floodAlways) along *= along;
+          const w = m.power * along * across;
           const k = j * res + i;
           accI[k] += w;
           accW[k] += w;
@@ -1160,6 +1413,32 @@ export class Environment implements IEnvironment {
           accDZ[k] += w * rz;
           accY[k] += w * m.roadY;
         }
+      }
+    }
+
+    // ── renormalise the tunnel cadence back into calibrated range ─────────
+    // FLOOD_IRR_REF was solved for the stadium's flat sum (~2.4 under a mast).
+    // The narrowed tunnel pools sum to ~0.85-1.2, which through the same
+    // reference would bake peaks near 0.4 and dim the whole bore by more than
+    // a stop. Rescaling the IRRADIANCE channel so the brightest texel lands at
+    // 0.92 restores FLOOD_PEAK's calibrated meaning — the pools reach the same
+    // brightness the wash had, and the cadence lives in the gaps between them.
+    // `accW` (the direction/datum weight) is deliberately untouched: the two
+    // arrays accumulate the same quantity but serve different divisions, and
+    // scaling the weight would corrupt the means. Always-on venue only.
+    if (this.floodAlways) {
+      let peakI = 0;
+      for (let k = 0; k < n; k++) if (accI[k] > peakI) peakI = accI[k];
+      if (peakI > 1e-6) {
+        // A first wave-4 attempt dimmed the BAKE here (0.92 -> 0.6) to darken
+        // the bore, and the pixels barely moved: floodHere dims with the map,
+        // the adaptation solve re-opens, and the render lands where it was.
+        // A self-metered scene cannot be darkened through its own light. The
+        // venue level lives in TUNNEL_LEVEL (updateLights) instead, where
+        // shading and metering scale together against an exterior that does
+        // not.
+        const scaleI = (FLOOD_IRR_REF * 0.92) / peakI;
+        for (let k = 0; k < n; k++) accI[k] *= scaleI;
       }
     }
 
@@ -1290,6 +1569,29 @@ export class Environment implements IEnvironment {
     for (const m of masts) headAbove += m.headY - m.roadY;
     headAbove /= masts.length;
     (floodUniforms.hdFloodY.value as THREE.Vector4).set(minY, ySpan, headAbove, headAbove * 0.9);
+    // The reconstructed luminaire pair's lateral stand-off. FLOOD_LAT_SPAN is
+    // the STADIUM geometry — masts 12-13 m out on the verge — and is plainly
+    // wrong for a tunnel, whose luminaire lines run along the bore's haunches a
+    // couple of metres either side of centre. Refit it from the emitters
+    // themselves (`spread` is the pool's across-road half-width, so the lamp
+    // lines sit well inside it), the same follow-Props-automatically policy the
+    // head height above uses. Only on the always-on venue: a floodlit circuit
+    // keeps the constant it was calibrated with, bit for bit.
+    if (this.floodAlways) {
+      let sp = 0;
+      for (const m of masts) sp += m.spread;
+      sp /= masts.length;
+      // 0.6 -> 0.22 of the mean pool half-width. `spread` is road half-width
+      // plus shoulder (~8 m in the bore), but the physical lamp rows hang a
+      // metre and a bit either side of the crown centreline — 0.6 put the
+      // reconstructed pair 4.9 m out, i.e. lighting the bore like a stadium
+      // from the verges, which flattened every wall and killed the overhead
+      // pool read. 0.22 (~1.8 m) puts the pair back over the carriageway:
+      // near-vertical key on the road, grazing light on the walls, and the
+      // streak lobe gets the geometry it needs.
+      (floodUniforms.hdFloodTune.value as THREE.Vector4).x =
+        clamp(sp * 0.22, 1.6, FLOOD_LAT_SPAN);
+    }
   }
 
   /**
@@ -1481,7 +1783,17 @@ export class Environment implements IEnvironment {
     const alt = Math.asin(sinAlt);
     const cosAlt = Math.cos(alt);
     // Azimuth measured from north, positive eastward.
-    const az = Math.atan2(-cd * Math.sin(H), cl * sd - sl * cd * Math.cos(H));
+    let az = Math.atan2(-cd * Math.sin(H), cl * sd - sl * cd * Math.cos(H));
+    // The venue's azimuth offset — the single funnel through which BOTH
+    // `solar()` and `lunar()` pass, so the sun, the moon and (via the star
+    // axis in `evaluate`) the celestial pole all swing together and the sky
+    // stays one consistent hemisphere. The offset exists because the solar
+    // model cannot otherwise choose WHERE the sun sets (latitude and day fix
+    // it due west) and `designCircuit` never rotates a plan; a harbour venue
+    // that wants golden hour over its water declares the swing instead.
+    // Branched, not added unconditionally: `!== 0` keeps the incumbent
+    // circuits' trigonometry untouched to the last bit.
+    if (this.northOffset !== 0) az += this.northOffset;
     out.set(cosAlt * Math.sin(az), sinAlt, cosAlt * Math.cos(az));
     return sinAlt;
   }
@@ -1539,7 +1851,21 @@ export class Environment implements IEnvironment {
 
     // Haze reference height: the local valley floor, heavily smoothed so the
     // whole distance fog does not breathe as the road undulates.
-    const h = terrain.sampleHeight(px, pz);
+    //
+    // ON A HARBOUR VENUE THE REFERENCE IS THE WATER, NOT THE GROUND. A marine
+    // aerosol layer is generated at and held to the sea surface; letting the
+    // reference track the terrain under the camera (the valley-floor logic,
+    // correct for inland radiation mist) made the layer FOLLOW the car up the
+    // hill climb, which is exactly the "uniform veil" the review measured —
+    // full haze density at every altitude. Pinning the profile to
+    // `terrain.seaLevelY` (contract seam 3, presence-checked; undefined on
+    // every non-street venue) turns altitude into an honest exit from the
+    // haze. Gated on the venue's own hazeBoost so a hypothetical sea-less
+    // hazeBoost circuit keeps the valley-floor behaviour.
+    const seaY = (terrain as unknown as { seaLevelY?: number }).seaLevelY;
+    const h = this.hazeBoost > 0 && typeof seaY === 'number'
+      ? seaY
+      : terrain.sampleHeight(px, pz);
     if (!this.fogRefInit) {
       this.fogRefInit = true;
       this.fogRefY = h;
@@ -1566,7 +1892,24 @@ export class Environment implements IEnvironment {
     // ── atmosphere parameters ────────────────────────────────────────────
     // Aerosol load is the main art dial: cloud/rain days scatter more, which
     // whitens the sky, softens the sun and thickens aerial perspective.
-    const mie = 1.3 + cover * 0.9 + rain * 2.2;
+    // `hazeBoost` is the marine-air term: salt aerosol over a warm sea, which
+    // is haze WITHOUT cloud. It is deliberately its own dial rather than a
+    // nudge to `cover`, because cover is coupled to everything a Mediterranean
+    // golden hour must not buy — the visible deck, `cloudCut` eating the key,
+    // `uAerialDeckMix` greying the fog — while aerosol only thickens the air.
+    // The sun stays a disc either way: `discE` and `cloudCut` read cover alone.
+    //
+    // 1.2 -> 0.5 ON THE MIE COUPLING, and the difference moved into the
+    // DISTANCE/HEIGHT-graded terms below. The review's "milky and colorless
+    // hero" is the fingerprint of buying haze through the whole-sky aerosol
+    // integral: mie whitens every sky pixel equally AND flattens the sun's
+    // extinction ratio toward neutral (aerosol extinction is spectrally flat,
+    // so the more of it, the less golden the low sun) — a veil on the lens,
+    // not air in the scene. The distance term (uSigmaM, Beer-Lambert per
+    // metre) and the marine-layer depth (uFogFalloff + the sea-pinned
+    // reference in sampleGround) buy the same sea-horizon depth cue graded by
+    // how much air the view actually crosses, which is what marine haze is.
+    const mie = 1.3 + cover * 0.9 + rain * 2.2 + this.hazeBoost * 0.5;
     this.model.mieBoost = mie;
     this.model.mieG = 0.76;
     // Multiple scattering is modelled as an extra *isotropic* event, which is a
@@ -1650,13 +1993,36 @@ export class Environment implements IEnvironment {
     atmosphereUniforms.uStarBrightness.value =
       0.036 * night * (1 - 0.62 * this.moonIllum * moonUp) * (1 - cover * 0.85);
 
+    // `seaMix` blends the landscape albedo toward SEA_ALBEDO at the single
+    // point every consumer shares: uGroundAlbedo drives the sky integral's
+    // ground disc AND (because the IBL is a capture of that same sky) the
+    // whole lower hemisphere of the environment probe — so one lerp here is
+    // what puts blue-green harbour bounce on the facades and the car's lower
+    // panels. Written every frame on top of the damped `landAlbedo`, so the
+    // land fraction still breathes with the surface under the car exactly as
+    // it did; `lerp(a, b, 0)` is bit-identical to `a` on the incumbents.
+    const sm = this.seaMix;
     (atmosphereUniforms.uGroundAlbedo.value as THREE.Vector3).set(
-      this.landAlbedo.r, this.landAlbedo.g, this.landAlbedo.b);
+      lerp(this.landAlbedo.r, SEA_ALBEDO[0], sm),
+      lerp(this.landAlbedo.g, SEA_ALBEDO[1], sm),
+      lerp(this.landAlbedo.b, SEA_ALBEDO[2], sm));
 
     // Star field rotation: spin about the celestial pole, which sits at
-    // altitude = latitude due north.
+    // altitude = latitude due north — where "north" includes the venue's
+    // azimuth offset, rotated by exactly the angle `horizontal()` adds to the
+    // sun and moon. Rotate one without the other and the pole desyncs from the
+    // solar arc: stars would wheel about a point the sun's own diurnal circle
+    // no longer centres on. (Invisible at golden hour, which is precisely why
+    // it is handled rather than left as a trap for the first night shot.)
     const lat = this.latitude * DEG;
-    _axis.set(0, Math.sin(lat), Math.cos(lat)).normalize();
+    if (this.northOffset !== 0) {
+      const clat = Math.cos(lat);
+      _axis
+        .set(Math.sin(this.northOffset) * clat, Math.sin(lat), Math.cos(this.northOffset) * clat)
+        .normalize();
+    } else {
+      _axis.set(0, Math.sin(lat), Math.cos(lat)).normalize();
+    }
     _q.setFromAxisAngle(_axis, -(s.timeOfDay / 24) * TAU);
     _mat4.makeRotationFromQuaternion(_q);
     (atmosphereUniforms.uStarMat.value as THREE.Matrix3).setFromMatrix4(_mat4);
@@ -1685,12 +2051,32 @@ export class Environment implements IEnvironment {
     // p99 111.4, p1 28.3 — the whole image inside the bottom 43% of the range with
     // no highlight and no shadow. 0.115 costs the valley floor about a third of its
     // opacity at 500 m and buys back the mid-ground's albedo.
-    const mist = 0.115 * Math.exp(-Math.pow((s.timeOfDay - 6.6) / 1.25, 2));
+    // The seaMix trim is the round-3 dawn fix: radiation mist is an INLAND
+    // phenomenon (cold ground under a clear night sky), and a harbour venue's
+    // dawn haze is already modelled — it is the marine layer, pinned to the
+    // sea surface and height-graded. Stacking the full inland bump on top of
+    // it is what the critic measured as "haze is a flat screen wash — near
+    // rooftops are as washed as the horizon": at 6.4 h the two terms together
+    // saturated the falloff clamp AND lifted sigma, so the veil hit full
+    // density at every altitude the vista contains. x(1 - 0.65·seaMix) takes
+    // a third of the bump out at the authored seaMix 0.5 (0.115 -> 0.078);
+    // the multiply-by-one at seaMix 0 keeps every incumbent bit-exact.
+    const mist = 0.115 * Math.exp(-Math.pow((s.timeOfDay - 6.6) / 1.25, 2))
+      * (1 - 0.65 * this.seaMix);
     // The base term was 0.22, which put ~2.1e-4 per metre of aerosol extinction
     // on a *clear noon* — a 4 km visual range. That is what collapsed the 2 km
     // ridgeline and the 200 m field onto one grey value. 0.09 gives a clear day
     // ~5.5e-5 (T = 0.90 at 2 km, 0.97 at 500 m) and still reaches 7e-4 in rain.
-    s.fogDensity = clamp(0.09 + cover * 0.22 + rain * 0.45 + mist, 0, 1);
+    // The hazeBoost coefficient is small ON PURPOSE: fogDensity feeds uSigmaM
+    // through pow(·, 1.6), so the top end is steep — this file's own history
+    // records the milky-ridgeline regression that over-buying extinction
+    // causes. 0.30 -> 0.38: this is the DISTANCE-graded half of the marine
+    // haze, and it inherits a share of what the mie coupling above gave up.
+    // At the venue's authored 0.15 the clear-sky base goes 0.123 → 0.180
+    // (aerosol extinction ~4.6e-5 → ~6.6e-5 per metre): 300 m keeps 98% of
+    // its contrast, the 2 km sea horizon keeps a visible depth veil.
+    s.fogDensity = clamp(
+      0.09 + cover * 0.22 + rain * 0.45 + mist + this.hazeBoost * 0.38, 0, 1);
     atmosphereUniforms.uSigmaM.value = lerp(2.2e-5, 7.0e-4, Math.pow(s.fogDensity, 1.6));
     // Rain and mist hug the ground; dry haze is deeper. The floor was 130 m,
     // which put the whole camera inside the densest part of the layer and gave
@@ -1701,8 +2087,30 @@ export class Environment implements IEnvironment {
     // a lower amplitude with the *same* scale height would just have thinned the
     // whole column evenly, and the point of dawn mist is that the valley floor
     // fogs while the ridge tops come through it. Same layer depth, less of it.
+    // Marine haze HUGS THE WATER — this is the HEIGHT-graded half of the
+    // re-split (see the mie note above). 0.55 -> 5.0: at the venue's 0.15 the
+    // layer depth comes in 1500 → ~525 m, and the profile is referenced to
+    // the SEA SURFACE rather than the ground under the camera (sampleGround),
+    // so the two together are what makes the haze a layer the venue sits IN
+    // rather than a tint the frame is dipped in: quay-level views read the
+    // full marine column, the hill climb rises out of it (~16% less density
+    // 90 m up), and a rooftop vista sees the harbour under a genuinely
+    // thicker blanket than its own foreground. Steep coupling is safe here
+    // because the clamp bounds it: a future hazeBoost of 0.35+ saturates to
+    // the 200 m floor — dense sea fog on the water, which is what that
+    // authored value would mean.
+    // The saturated-layer floor: 200 m inland, 120 m on a marine venue. This is
+    // the HEIGHT-grading half of the dawn fix (the mist trim above is the
+    // density half). With the reference pinned to the sea surface, a 200 m
+    // scale height still held 74 % of full density at the vista camera's
+    // ~60 m — which is why "foreground keeps contrast" failed. At 120 m the
+    // camera height carries 61 %, a 35 m rooftop 75 %, a 150 m ridge 29 %:
+    // the harbour sits in the blanket, the town grades out of it, and
+    // altitude is a real exit. hazeBoost === 0 selects exactly the old 200,
+    // so the four incumbents evaluate the identical expression.
     atmosphereUniforms.uFogFalloff.value =
-      1 / lerp(1500, 200, clamp(rain * 0.8 + mist * 6.5, 0, 1));
+      1 / lerp(1500, this.hazeBoost > 0 ? 120 : 200,
+        clamp(rain * 0.8 + mist * 6.5 + this.hazeBoost * 5.0, 0, 1));
     atmosphereUniforms.uAerialStrength.value = 1;
     atmosphereUniforms.uAerialG.value = 0.74 - 0.06 * rain;
     // Rain haze is thick, grey and close; the molecular blue-shift has nothing
@@ -1840,6 +2248,18 @@ export class Environment implements IEnvironment {
     const lowSunLift = 1 + 0.85 * smoothstep(0.36, 0.10, this.sinAlt);
     const sunI = SUN_PEAK * extL * above * cloudCut * (1 - 0.55 * rain) * lowSunLift;
 
+    // ── the golden-hour punch dial (street venue only) ───────────────────
+    // How much this frame is the venue's money shot: low clear sun over the
+    // harbour. Rides the same low arc as lowSunLift (1.0 by ~18 deg of
+    // elevation, ~0.98 at the authored 17.6 h / 6.9 deg), dies with daylight,
+    // with cloud and with rain, and is identically 0 off the street venue —
+    // so every consumer multiplying by it is exact-identity on incumbents.
+    // Consumers: the warm key pull just below, and PostFX's display-referred
+    // black-point restore (read duck-typed).
+    this.goldenPunch = this.streetVenue
+      ? smoothstep(0.32, 0.10, this.sinAlt) * s.daylight * cloudCut * above * (1 - rain)
+      : 0;
+
     // ── moon as the night key light ───────────────────────────────────────
     const moonUp = smoothstep(-0.02, 0.12, this.moonSinAlt);
     const moonI = MOON_PEAK * this.moonIllum * moonUp * (1 - this.state.daylight) * cloudCut;
@@ -1864,6 +2284,22 @@ export class Environment implements IEnvironment {
       s.sunIntensity = moonI;
       _lightDir.copy(this.moonSinAlt > 0 ? _moonDir : _sunDir);
     }
+    // ── the venue's warm low-sun key ─────────────────────────────────────
+    // The physical path (5650 K photosphere x integrated extinction) already
+    // warms a 7-degree sun, but the review asked for a 3200-3800 K FEEL on
+    // this venue's hero and the haze re-split above (less mie) leaves the
+    // extinction ratio a touch shy of it. A bounded pull toward blackbody
+    // 3450 K, scaled by goldenPunch, closes the gap on exactly the frames the
+    // venue is scripted around: at the authored 17.6 h it is a 34% lerp, at
+    // noon it is 0, and off the street venue the branch never runs. Sits
+    // BEFORE csm.setSun and the cloud/bounce colour maths, so the facades,
+    // cumulus undersides and the car's ground bounce all warm coherently
+    // rather than the key alone. `_col2` is scratch here — its next use
+    // (the ground-bounce block below) starts with an unconditional copy.
+    if (this.goldenPunch > 0 && useSun) {
+      blackbody(3450, _col2);
+      s.sunColor.lerp(_col2, 0.34 * this.goldenPunch);
+    }
     this.csm.setSun(s.sunColor, s.sunIntensity);
     // Overcast light is ambient, not directional: fade the shadow term out. Much
     // gentler than it was (0.72 * cover^1.5), because `cloudCut` above already
@@ -1871,6 +2307,24 @@ export class Environment implements IEnvironment {
     // 0.35 deck knocked 15% off every shadow in the frame on top of an already
     // weakened key, and shadow strength is the single thing this pass is for.
     this.csm.setIntensity(clamp(1 - 0.35 * cover * cover - 0.1 * rain, 0.35, 1));
+    // ── noon penumbra (street venue only) ────────────────────────────────
+    // The round-3 noon finding: "car casts only a soft under-blob, armco and
+    // the chain fence cast nothing" under a 54° sun. csmSoftness is an art
+    // multiplier over the physically correct PCSS penumbra (1.35 keeps
+    // distant occluders soft at the low sun elevations most frames live at),
+    // but at high sun the same multiplier smears the short, hard shadows the
+    // brief asks for. Ride it down toward the physical value as the sun
+    // climbs. Duck-typed into CascadedShadows' uniform record (no setter
+    // exists and that file has another owner); presence-checked so a build
+    // without the uniform degrades to the shipped constant. Venue-gated:
+    // incumbents keep 1.35 at every hour, bit for bit.
+    if (this.streetVenue) {
+      const csmU = (this.csm as unknown as {
+        uniforms?: Record<string, { value: number } | undefined>;
+      }).uniforms;
+      const soft = csmU && csmU.csmSoftness;
+      if (soft) soft.value = 1.35 - 0.5 * smoothstep(0.5, 0.82, this.sinAlt);
+    }
     // Sky occlusion inside cast shadows (see csmAmbientOcc in CascadedShadows).
     // Strongest exactly where the direct term is weakest — the low sun, where a
     // physically-correct shadow disappears into the sky ambient — and scaled by
@@ -2038,15 +2492,28 @@ export class Environment implements IEnvironment {
     //
     // They switch on with the light, on the SAME curve Props uses for its
     // emissive lamp heads (`1 - smoothstep(0.04, 0.34, daylight)`), so the
-    // luminaires and the light they cast come on together. On a circuit that is
-    // not floodlit this whole block is skipped and the tint stays at zero, so
-    // even a material that somehow carried the patch contributes nothing.
-    if (this.floodlit) {
+    // luminaires and the light they cast come on together — unless the venue
+    // declares `floodAlwaysOn`, in which case they simply burn (a tunnel is
+    // lit around the clock). On a circuit with no installation this whole
+    // block is skipped and the tint stays at zero, so even a material that
+    // somehow carried the patch contributes nothing.
+    if (this.floodlit || this.floodAlways) {
       const nightSwitch = 1 - smoothstep(0.04, 0.34, s.daylight);
-      const k = FLOOD_PEAK * nightSwitch;
+      // `floodAlways` ungates the contribution from night: a tunnel's
+      // luminaires burn at 17.6 h, that is the whole point of the field. On a
+      // floodlit circuit `floodAlways` is 0 and this is exactly `nightSwitch`.
+      const gate = Math.max(nightSwitch, this.floodAlways ? 1 : 0);
+      // TUNNEL_LEVEL: a tunnel's lamps are stops dimmer than a stadium's (see
+      // the constant). One factor, applied to shading and metering alike.
+      const k = FLOOD_PEAK * gate * (this.floodAlways ? TUNNEL_LEVEL : 1);
       (floodUniforms.hdFloodTint.value as THREE.Vector3).set(
-        FLOOD_TINT[0] * k, FLOOD_TINT[1] * k, FLOOD_TINT[2] * k);
-      this.floodHere = this.floodIrradianceAt(camera.position.x, camera.position.z) * nightSwitch;
+        this.floodTintRGB[0] * k, this.floodTintRGB[1] * k, this.floodTintRGB[2] * k);
+      // Metering keeps the same gate as the shading: on the always-on venue the
+      // bake holds irradiance only along the bore, so `floodHere` is zero on
+      // the open circuit and honest inside the tunnel — where the lamp wash
+      // genuinely is part of what the eye is adapted to.
+      this.floodHere = this.floodIrradianceAt(camera.position.x, camera.position.z) * gate *
+        (this.floodAlways ? TUNNEL_LEVEL : 1);
     }
 
     // METER THE FLOODLIGHTS, or the tone curve does not work in the dark.
@@ -2076,9 +2543,22 @@ export class Environment implements IEnvironment {
     // hemisphere. Adding it to the sun term would also have made
     // `targetExposure`'s `keyAlt` clamp bend it by the moon's altitude, which
     // has nothing to do with a floodlight.
+    // The bore occludes the sky the shader-side mask now removes (see
+    // BORE_SKY_OCC), so the meter must stop counting it: with the full sky
+    // ambient still in the solve, the exposure stayed pinned to open-road
+    // values and the darkened bore rendered ~1.5 stops under. Scaling the sky
+    // terms by the same in-bore depth the shading uses keeps meter and image
+    // telling one story — inside the tunnel the lamps ARE the ambient — and
+    // opens the eye exactly enough that the exterior seen through the portal
+    // clips into the adaptation blaze. `boreDepth` is identically 0 off the
+    // always-on venue (floodHere is 0 there in daylight, and the factor is
+    // gated on floodAlways besides), so every incumbent multiplies by 1.0.
+    const boreDepth = this.floodAlways
+      ? clamp(this.floodHere / (FLOOD_PEAK * TUNNEL_LEVEL), 0, 1)
+      : 0;
     this.ambientIrr =
-      lum(this.hemi.color.r, this.hemi.color.g, this.hemi.color.b) * dayHemi +
-      skyL * 2.0 * this.ctx.scene.environmentIntensity +
+      (lum(this.hemi.color.r, this.hemi.color.g, this.hemi.color.b) * dayHemi +
+        skyL * 2.0 * this.ctx.scene.environmentIntensity) * (1 - 0.7 * boreDepth) +
       this.floodHere;
 
     // Blurred IBL carries the ambient. Under overcast it must go *up*, not down:
@@ -2231,6 +2711,37 @@ export class Environment implements IEnvironment {
     // brightens exactly the low-sun frames the review calls flat and touches
     // nothing else.
     const keyAlt = s.sunIntensity > 0 && this.useSunKey ? this.sinAlt : this.moonSinAlt;
+    // ── in-bore adaptation (floodAlwaysOn venue only) ────────────────────
+    // Inside the tunnel the sun and most of the sky are occluded by geometry
+    // this solve cannot see, so metering the full daylight key there kept the
+    // exposure at open-road values and the sodium wash read ~1.5 stops too
+    // dim against it. `floodHere` is exactly "how deep into the lamp chain
+    // the camera is" (the bake holds irradiance only along the bore on this
+    // venue), so it stands in for the occlusion: at full bore depth 60% of
+    // the daylight metering is released and the eye opens onto the lamps —
+    // whose own irradiance stays in ambientIrr, honestly metered, which is
+    // what stops the solve over-opening. The portal ramp is smooth twice
+    // over: floodHere follows the baked pools' spatial falloff, and the
+    // caller damps exposure over ~1.5 s — the bright-exit bloom on the way
+    // out is the tone curve's shoulder doing its job, not a pump. On a
+    // floodlit (night) venue and on every incumbent `floodAlways` is false
+    // and this multiplies by exactly 1.
+    // 0.6 -> 0.75 of the daylight metering released at full bore depth. The
+    // round-2 ask is a +1.5 EV adaptation bloom at the exit portal; through
+    // the partial-adaptation solve (exposure ~ key^-0.45) the 0.6 release
+    // bought only ~+0.6 EV on the exterior seen through the portal, which the
+    // shoulder absorbed without visibly blooming. 0.75 lands the portal
+    // roughly a stop and a quarter over the open-road metering — genuinely
+    // clipping through the knee, so the exit reads as the white blaze the
+    // reference footage shows — while the lamps' own irradiance stays honestly
+    // metered in ambientIrr, which is what stops the solve over-opening on
+    // the pools themselves.
+    // Normalised by the VENUE's own peak (FLOOD_PEAK x TUNNEL_LEVEL), not the
+    // stadium's: floodHere carries TUNNEL_LEVEL now, and dividing by the raw
+    // FLOOD_PEAK would have quietly cut the release to a fifth.
+    const boreAdapt = this.floodAlways
+      ? 1 - 0.75 * clamp(this.floodHere / (FLOOD_PEAK * TUNNEL_LEVEL), 0, 1)
+      : 1;
     // 0.18 mid-grey lambertian under the key light, plus the ambient dome.
     // The floor on sin(altitude) stands in for vertical surfaces (the car's
     // flanks) catching a low sun that the ground plane barely sees.
@@ -2245,14 +2756,16 @@ export class Environment implements IEnvironment {
     // paint blowing out on upward panels is a live blocker elsewhere and this file
     // must not make it worse.
     const key =
-      (s.sunIntensity * lum(s.sunColor.r, s.sunColor.g, s.sunColor.b) * clamp(keyAlt, 0.12, 1) +
+      (s.sunIntensity * lum(s.sunColor.r, s.sunColor.g, s.sunColor.b) *
+        clamp(keyAlt, 0.12, 1) * boreAdapt +
         this.ambientIrr) *
         (0.18 / Math.PI) +
       // 0.12 -> 0.08. At a 6.9 degree sun this term was 38 % of the whole
       // metered key in a chase frame that is four fifths ground, so the solve
       // was stopping down for a sky that occupies a corner of the image. The
-      // shot exists to show the car.
-      skyL * 0.08;
+      // shot exists to show the car. `boreAdapt`: in the tunnel the sky is a
+      // portal-sized patch, not a dome.
+      skyL * 0.08 * boreAdapt;
     // Ceiling down from 5.0. Night was already pinned to the clamp, so cutting
     // the night fill would simply have been eaten by the solve opening further —
     // and the headlight pool, which is *not* ambient, would have got brighter

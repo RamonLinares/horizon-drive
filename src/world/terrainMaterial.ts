@@ -386,6 +386,15 @@ uniform vec4 uTerrainMid;            // x = mid-band weight amt, y = 1/tile, z =
 uniform vec4 uTerrainAnti;           // x = tile-warp metres, y = warp freq, z/w = near/far height-proxy gain
 uniform vec4 uTerrainRock;           // x/y = rock slope ramp (tan), z/w = cliff slope ramp (tan)
 uniform vec2 uTerrainTri;            // triplanar engagement ramp, in ( 1 - n.y )
+// Per-venue altitude bands. Defaults are EXACTLY the literals that shipped
+// (low 12→52, high 100→185), so on every incumbent circuit the compiled result
+// is unchanged; the harbour venue re-keys the low/sand band to its sea level.
+uniform vec4 uTerrainAlt;            // x/y = low band ramp, z/w = high band ramp
+// Venue switches. x = farmland-parcel enable (1 on every incumbent — the term
+// is multiplied by it, and ×1.0 is exact), y = sea level (−1000 sentinel on
+// non-coastal venues, which keeps the swash branch dead), z = swash band
+// height above sea level, w = unused.
+uniform vec4 uTerrainVenue;
 // Per-layer mean: rgb = linear-space mean albedo, w = mean roughness. What the
 // tile fetch resolves to once its repeat is sub-footprint (see farK below).
 uniform vec4 uTerrainLayerMean[ ${TERRAIN_LAYERS} ];
@@ -443,6 +452,18 @@ vec3 gSurfTint = vec3( 1.0 );
 float gSurfRough = 0.0;
 float gTRough = 1.0;
 float gTAO = 1.0;
+// Specular energy scale, applied to BOTH the direct GGX lobe and the IBL env
+// term via material.specularColorBlended / specularF90 (see the
+// lights_physical_fragment patch in onBeforeCompile). 1.0 — an exact identity
+// multiply — everywhere except the street venue's dry natural ground, where
+// it is what actually kills the "glitter foil" hillsides: a roughness floor
+// alone provably cannot, because Schlick's F90 = 1.0 grazing term reflects
+// 40-60 % of a bright Mediterranean sky at chase-camera angles REGARDLESS of
+// roughness, and per-pixel detail-normal variance turns that wash into
+// bloom-swollen fireflies. Dry soil and scrub return ~0 specular at every
+// angle; puddles and the wet swash band keep theirs — that gloss is water,
+// not ground.
+float gTSpecK = 1.0;
 vec3 gTNormalView = vec3( 0.0, 0.0, 1.0 );
 
 vec4 tAlb_( int layer, float tileM, vec3 wp, float sideW, float axisW ) {
@@ -509,11 +530,13 @@ void terrainShade() {
 
   float steep = smoothstep( uTerrainRock.x, uTerrainRock.y, tanS );
   float cliff = smoothstep( uTerrainRock.z, uTerrainRock.w, tanS );
-  float high = smoothstep( 100.0, 185.0, alt );
+  float high = smoothstep( uTerrainAlt.z, uTerrainAlt.w, alt );
   // Re-keyed to the new valley floor (17-30 m) rather than to sea level: with
   // the toe at -1 m the low/alluvial band sat below every part of the map and
-  // the sand layer was effectively unreachable.
-  float low = 1.0 - smoothstep( 12.0, 52.0, alt );
+  // the sand layer was effectively unreachable. The band edges are uniforms
+  // now (defaults identical to the shipped literals) because the harbour venue
+  // has a REAL sea level to key the sand band to.
+  float low = 1.0 - smoothstep( uTerrainAlt.x, uTerrainAlt.y, alt );
   float bowl = clamp( curv * 0.85, 0.0, 1.0 );      // concave: valley floor / puddle
   float ridge = clamp( -curv * 0.85, 0.0, 1.0 );    // convex: crest, wind-scoured
 
@@ -598,24 +621,63 @@ void terrainShade() {
   // gravel onto the seal -- better than the geometrically exact line a mesh
   // would give.
   float vSurf = texture( tTerrainSurf, duv ).r * 255.0;
+  float anyP = 0.0;
   if ( vSurf > 0.5 ) {
     float edge = ( tVal_( wp.xz * 0.55 ) - 0.5 ) * 0.55;
-    float sealed_ = smoothstep( 0.55, 1.45, vSurf + edge );
+    // Code 4 = CONCRETE QUAY (harbour venue only — nothing paints 4 on any
+    // incumbent circuit, so quay is 0 there and the ( 1.0 - quay ) factors
+    // below are exact x1.0: the shipped codes shade bit-for-bit as they did).
+    // Pale, slightly warm cast concrete: mostly the rock family with a gravel
+    // dusting, brighter than sealed run-off — a quay deck is poured and
+    // weathered by salt, not laid black.
+    float quay = smoothstep( 3.55, 4.45, vSurf + edge );
+    float sealed_ = smoothstep( 0.55, 1.45, vSurf + edge ) * ( 1.0 - quay );
     float trap = smoothstep( 1.55, 2.45, vSurf + edge ) * ( 1.0 - smoothstep( 2.55, 3.45, vSurf + edge ) );
-    float mown = smoothstep( 2.55, 3.45, vSurf + edge );
-    float any = max( sealed_, max( trap, mown ) );
+    float mown = smoothstep( 2.55, 3.45, vSurf + edge ) * ( 1.0 - quay );
+    float any = max( max( sealed_, quay ), max( trap, mown ) );
+    anyP = any;
     float g0 = w[ 0 ], g3 = w[ 3 ], g4 = w[ 4 ], g2 = w[ 2 ];
     w[ 0 ] = mix( g0, mown * 1.0 + trap * 0.04, any );
     w[ 1 ] = mix( w[ 1 ], 0.0, any );
-    w[ 2 ] = mix( g2, sealed_ * 1.0, any );
-    w[ 3 ] = mix( g3, trap * 0.72 + sealed_ * 0.10, any );
-    w[ 4 ] = mix( g4, trap * 0.48, any );
+    w[ 2 ] = mix( g2, sealed_ * 1.0 + quay * 0.88, any );
+    w[ 3 ] = mix( g3, trap * 0.72 + sealed_ * 0.10 + quay * 0.28, any );
+    w[ 4 ] = mix( g4, trap * 0.48 + quay * 0.08, any );
     w[ 5 ] = mix( w[ 5 ], 0.0, any );
     gSurfTint = mix( vec3( 1.0 ),
       sealed_ * vec3( 0.44, 0.445, 0.455 )
       + trap * vec3( 1.16, 1.06, 0.86 )
-      + mown * vec3( 0.86, 0.96, 0.80 ), any );
-    gSurfRough = mix( 0.0, sealed_ * -0.14 + trap * 0.12, any );
+      + mown * vec3( 0.86, 0.96, 0.80 )
+      + quay * vec3( 0.84, 0.83, 0.80 ), any );
+    gSurfRough = mix( 0.0, sealed_ * -0.14 + trap * 0.12 + quay * -0.04, any );
+  }
+
+  // ── street-venue pavement apron ─────────────────────────────────────────
+  // uTerrainVenue.w is 0 on every incumbent circuit, so this block is
+  // statically dead there (coherent uniform branch, weights untouched). On
+  // the harbour street venue the graded corridor bench between the tarmac
+  // and the parcels is CITY ground — the review read it as "bare dirt dunes
+  // between road and buildings". Re-key it to the same poured-concrete
+  // family as the painted quay (code 4), driven by the corridor mask the
+  // grading already writes, so pavement follows exactly the band the road
+  // flattened — and stops exactly where the tunnel skips the mask, so no
+  // pavement is painted over the bore's natural ground. Painted codes
+  // (sealed run-off, traps) keep priority via ( 1 − anyP ).
+  float pave = 0.0;
+  if ( uTerrainVenue.w > 0.5 ) {
+    pave = smoothstep( 0.10, 0.50, corridor ) * ( 1.0 - anyP );
+    if ( pave > 0.004 ) {
+      w[ 0 ] *= 1.0 - pave;
+      w[ 1 ] *= 1.0 - pave;
+      w[ 2 ] = mix( w[ 2 ], 0.88, pave );
+      w[ 3 ] = mix( w[ 3 ], 0.26, pave );
+      w[ 4 ] = mix( w[ 4 ], 0.06, pave );
+      w[ 5 ] *= 1.0 - pave;
+      // Pale warm poured concrete with ~7 m wear break-up so the apron is
+      // never one slab tone; a shade under the quay deck (traffic film).
+      float wear = 0.90 + 0.20 * tVal_( wp.xz * 0.145 );
+      gSurfTint = mix( gSurfTint, vec3( 0.80, 0.79, 0.76 ) * wear, pave );
+      gSurfRough = mix( gSurfRough, -0.02, pave );
+    }
   }
 
   float wsum = 1e-4;
@@ -930,7 +992,12 @@ void terrainShade() {
   float farmable = ( 1.0 - smoothstep( 0.06, 0.16, tanS ) )
                  * ( 1.0 - smoothstep( 40.0, 85.0, alt ) )
                  * ( 1.0 - corridor ) * ( 1.0 - wash )
-                 * ( 1.0 - smoothstep( 0.45, 0.75, bio.g ) );
+                 * ( 1.0 - smoothstep( 0.45, 0.75, bio.g ) )
+                 // Venue gate: 1.0 (exact) on every incumbent circuit; 0 on
+                 // the harbour venue, whose flat low ground is a coastal city
+                 // shelf and a seabed — crop parcels across either would be
+                 // the alpine-farmland cue this venue must not show.
+                 * uTerrainVenue.x;
   if ( farmable > 0.02 ) {
     vec2 pw = wp.xz + ( vec2( tVal_( wp.xz * 0.011 ), tVal_( wp.zx * 0.011 + 7.7 ) ) - 0.5 ) * 90.0;
     // 10 deg lattice rotation so parcel edges never align with the world axes.
@@ -956,6 +1023,69 @@ void terrainShade() {
                 * farmable * ( 1.0 - smoothstep( 900.0, 1600.0, vTDist ) );
     col *= mix( vec3( 1.0 ), vec3( 0.52, 0.62, 0.44 ), hedge * 0.85 );
     rough = mix( rough, min( rough + 0.10, 1.0 ), hedge );
+  }
+
+  // ── swash band (coastal venues only) ────────────────────────────────────
+  // uTerrainVenue.y is −1000 on every incumbent circuit, so this branch is
+  // statically dead there at runtime. On the harbour venue: ground within the
+  // swash band above sea level is permanently wet — darker, glossier, and it
+  // is what draws the shoreline as a line the eye can follow from any height.
+  // Ground BELOW sea level is under the opaque water mesh and never seen.
+  float swashK = 0.0;
+  if ( uTerrainVenue.y > -900.0 ) {
+    swashK = 1.0 - smoothstep( uTerrainVenue.y + 0.10,
+                               uTerrainVenue.y + uTerrainVenue.z, alt );
+    swashK *= 1.0 - smoothstep( 0.35, 0.75, tanS ); // cliffs shed, sand holds
+    col *= 1.0 - 0.34 * swashK;
+    rough = mix( rough, rough * 0.45, swashK );
+  }
+
+  // ── street-venue ground regrade: dry Mediterranean garrigue ─────────────
+  // Dead on every incumbent (uTerrainVenue.w == 0). The review's most
+  // repeated terrain blocker: the hillsides read as "sequined snow" /
+  // "gravel dunes" — a pale, high-frequency scree albedo with live specular
+  // glints, under a city that promises the Riviera. Three moves, all here:
+  //  1. ALBEDO toward garrigue: olive-khaki dry scrub, warm sienna soil,
+  //     grey limestone on slope-grade ground. The texture pass keeps its
+  //     value structure (glum) so grain survives; only the chroma and the
+  //     overall level are re-keyed.
+  //  2. 30–60 m MACRO BREAK-UP (k38 / k57 fields, the 45°-rotated frame kept
+  //     off the other lattices) biasing both the grass↔soil decision and the
+  //     final value, so no dune-carpet read at the mid distance.
+  //  3. SPECULAR KILL: gTSpecK → ~0.05, which zeroes the F0 AND the F90
+  //     grazing lobe of both the sun and the IBL term (see the declaration).
+  //     Round 2 tried a roughness floor alone and the pass-02 frames proved
+  //     it insufficient — grazing fresnel to the sky washed every hillside
+  //     blue-white and bloomed glints through the floor. The roughness floor
+  //     stays (it shapes what little specular remains and the diffuse
+  //     retro-look), and is RE-APPLIED after the wetness block below, which
+  //     used to run later and multiply it away (rough × 0.60 at full soak —
+  //     the rain frame's "crumpled foil" hillsides). The swash band and rain
+  //     puddles keep their gloss; that gloss is water, not ground.
+  // The beach strip above the swash band keeps its sand identity (beachK),
+  // and painted/paved ground keeps its concrete (urb).
+  if ( uTerrainVenue.w > 0.5 ) {
+    float beachK = smoothstep( uTerrainVenue.y + 2.2, uTerrainVenue.y + 7.5, alt );
+    float urb = ( 1.0 - max( anyP, pave ) ) * beachK;
+    float k38 = tFbm3_( wp.xz * ( 1.0 / 38.0 ) + 57.2 );
+    float k57 = tVal_( vec2( wp.x + wp.z, wp.x - wp.z ) * ( 1.0 / 80.6 ) + 13.4 );
+    float rockM = clamp( steep * 0.85 + cliff, 0.0, 1.0 );
+    vec3 grassC = mix( vec3( 0.155, 0.150, 0.070 ), vec3( 0.225, 0.190, 0.085 ), k57 );
+    vec3 soilC  = mix( vec3( 0.205, 0.120, 0.058 ), vec3( 0.165, 0.105, 0.052 ), k38 );
+    // Grass↔soil threshold 0.30→0.36 and the k-field value lift 0.30/0.20 →
+    // 0.24/0.16: the 07 h review read the inland plain as "savanna purple-
+    // brown cracked mud" — half of that is the dawn aerial (Environment's
+    // dial), but the albedo half was the bare-soil share and the pale
+    // patch lift letting the cracked-mud value lattice dominate the mid
+    // distance. More olive scrub, less pale patchwork; same fields, same
+    // cost, still dead on incumbents (inside the venue.w gate).
+    vec3 garC   = mix( grassC, soilC, smoothstep( 0.36, 0.80, k38 * 0.72 + mvn * 0.50 ) );
+    garC = mix( garC, mix( vec3( 0.295, 0.285, 0.255 ), vec3( 0.360, 0.340, 0.300 ), midV ), rockM );
+    float glum = dot( col, vec3( 0.299, 0.587, 0.114 ) );
+    col = mix( col, garC * ( 0.45 + 1.15 * glum ), urb * 0.82 );
+    col *= 1.0 + ( ( k38 - 0.5 ) * 0.24 + ( k57 - 0.5 ) * 0.16 ) * urb;
+    rough = max( rough, 0.85 * ( 1.0 - swashK ) );
+    gTSpecK = mix( 0.05, 1.0, max( swashK, anyP * 0.30 ) );
   }
 
   // ── far patchwork: ground structure beyond the texture fade ─────────────
@@ -1008,6 +1138,9 @@ void terrainShade() {
   if ( abs( bedTilt ) > 1e-4 ) N = normalize( N + vec3( 0.0, bedTilt, 0.0 ) );
 
   // ── wetness & puddles ───────────────────────────────────────────────────
+  // pud is function-scoped: the street venue's post-wetness roughness
+  // re-floor below must exempt puddle pixels (a puddle IS a mirror).
+  float pud = 0.0;
   float wet = uTerrainWet.x;
   if ( wet > 0.002 ) {
     // Porous surfaces (dirt, sand, gravel) darken much more than rock.
@@ -1033,6 +1166,12 @@ void terrainShade() {
     float pmask = smoothstep( 0.60, 0.82, tFbm3_( wp.xz * 0.29 ) + 0.16 * wet );
     float puddle = smoothstep( 0.14, 0.55, bowl ) * ( 1.0 - smoothstep( 0.05, 0.17, slope ) )
                  * smoothstep( uTerrainWet.z, uTerrainWet.z + 0.35, wet ) * pmask;
+    // Street venue: no standing water on a garrigue hillside. The ( 1 − n.y )
+    // slope gate above still passes ground up to ~20°, and a 20° slope full
+    // of sky-mirrors is the rain frame's foil read. tanS gates it off by ~16°.
+    // Exact ×1.0 on every incumbent (uniform branch).
+    if ( uTerrainVenue.w > 0.5 ) puddle *= 1.0 - smoothstep( 0.10, 0.28, tanS );
+    pud = puddle;
     if ( puddle > 0.01 ) {
       col = mix( col, col * 0.30, puddle );
       rough = mix( rough, 0.035, puddle );
@@ -1047,6 +1186,24 @@ void terrainShade() {
                      * ( puddle * ringAmp * uTerrainWet.w ) );
       ao = mix( ao, 1.0, puddle * 0.6 );
     }
+  }
+
+  // ── street venue: final matte enforcement, AFTER wetness ────────────────
+  // Statically dead (and bit-exact: every op below is gated) on incumbents.
+  // 1. Re-floor the roughness the wet block just multiplied down — soaked
+  //    garrigue earth darkens (kept, above) but does not turn to foil.
+  //    Puddle pixels are exempt: a puddle is water and mirrors the sky.
+  // 2. Wet ground earns back a LITTLE specular (damp-soil sheen), puddles
+  //    earn back all of it — so the rain frame reads "wet earth with pools",
+  //    which is exactly what the round-2 critique asked 05 to become.
+  // 3. Specular AA: normal-variance → roughness (a cheap Toksvig), so any
+  //    residual lobe never resolves sub-pixel normal noise as fireflies.
+  if ( uTerrainVenue.w > 0.5 ) {
+    rough = max( rough, 0.82 * ( 1.0 - swashK ) * ( 1.0 - pud ) );
+    gTSpecK = max( gTSpecK, max( pud, 0.22 * wet ) );
+    vec3 dNx = dFdx( N ), dNy = dFdy( N );
+    float nvar = clamp( ( dot( dNx, dNx ) + dot( dNy, dNy ) ) * 2.0, 0.0, 0.30 );
+    rough = min( rough + nvar * ( 1.0 - pud ), 1.0 );
   }
 
   // The tint/grain multipliers stack, so clamp: a >1 albedo is not a thing.
@@ -1092,6 +1249,13 @@ export interface TerrainMaterialParams {
   farBlend0: number;
   farBlend1: number;
   quality: QualitySettings;
+  /**
+   * Present ONLY on the harbour street venue (Terrain passes it when
+   * `getCircuitVenue().street` is true). Re-keys the low/sand altitude band to
+   * the actual sea level, kills the farmland-parcel cue, and arms the swash
+   * band. Absent → every uniform below takes the exact incumbent value.
+   */
+  harbour?: { seaLevel: number };
 }
 
 type UniformMap = Record<string, THREE.IUniform>;
@@ -1193,6 +1357,22 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
           ? new THREE.Vector2(0.065, 0.30)
           : new THREE.Vector2(0.11, 0.40),
       },
+      // Altitude bands. Defaults are the exact literals that shipped in the
+      // shader (low 12→52, high 100→185); the harbour venue keys the sand
+      // band to a beach strip just above its sea level.
+      uTerrainAlt: {
+        value: p.harbour
+          ? new THREE.Vector4(p.harbour.seaLevel + 1.6, p.harbour.seaLevel + 10, 100, 185)
+          : new THREE.Vector4(12, 52, 100, 185),
+      },
+      // x = farmland enable, y = sea level (−1000 sentinel = no sea),
+      // z = swash band height, w = street-venue ground grade (pavement apron
+      // + garrigue regrade + matte roughness floor; 0 = branches dead).
+      uTerrainVenue: {
+        value: p.harbour
+          ? new THREE.Vector4(0, p.harbour.seaLevel, 2.1, 1)
+          : new THREE.Vector4(1, -1000, 2.1, 0),
+      },
     };
 
     const aerial = aerialChunkName();
@@ -1213,7 +1393,19 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
         .replace('#include <map_fragment>', 'terrainShade();\n\tdiffuseColor.rgb *= gTCol;')
         .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = gTRough;')
         .replace('#include <normal_fragment_maps>', 'normal = gTNormalView;')
-        .replace('#include <aomap_fragment>', 'reflectedLight.indirectDiffuse *= gTAO;');
+        .replace('#include <aomap_fragment>', 'reflectedLight.indirectDiffuse *= gTAO;')
+        // Specular energy kill (street venue; ×1.0 exact identity elsewhere).
+        // specularColorBlended is the F0 of BOTH the direct GGX lobe and the
+        // env/IBL term; specularF90 is the grazing lobe — the term a roughness
+        // floor cannot touch and the one that painted the pass-02 hillsides
+        // white at chase-camera angles. Scaling both takes terrain specular
+        // to ~zero at all view angles, as the ground of a matte landscape is.
+        .replace(
+          '#include <lights_physical_fragment>',
+          '#include <lights_physical_fragment>\n' +
+          '\tmaterial.specularColorBlended *= gTSpecK;\n' +
+          '\tmaterial.specularF90 *= gTSpecK;',
+        );
 
       if (aerial) {
         frag = frag
@@ -1295,5 +1487,294 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
     this.normArray.dispose();
     this.depth.dispose();
     super.dispose();
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  HARBOUR WATER — the sea surface material for the street venue
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Built the way the terrain puddles and the road wet-film are built — a
+// `MeshStandardMaterial` patched through `onBeforeCompile` — NOT with three's
+// Water/WaterMesh addons, all of which require an external normals image the
+// no-binary-assets rule forbids. Keeping the standard lighting path is the
+// whole point: the sun-path glitter at 17.6 h comes from the real BRDF against
+// the real IBL and the real directional light, with a low base roughness that
+// climbs with distance so the far glitter resolves as anti-aliased sheen
+// rather than as fresnel sparkle noise.
+//
+// DEPTH TINT. The seabed is the same R32F heightfield (plus the far-field
+// grid) the terrain renders from, read here with a plain bilinear filter —
+// water absorption does not need the C1 bicubic — and blended across the same
+// Chebyshev band the terrain itself uses, so the shoreline colour follows the
+// exact ground the shore is made of. Turquoise over the sandy shallows, deep
+// blue past ~15 m of column, a shoreline foam band keyed to the last metre of
+// depth with an animated ragged edge.
+//
+// NORMALS are analytic: two sun-path-aligned, phase-meandered swell trains
+// plus two octaves of value-noise chop carry the near field (killed outright
+// by ~3 km, before they can alias into moire rows), and two macro octaves
+// (77 / 211 m) fade in with distance to carry the mid and far water. Zero
+// texture bandwidth.
+//
+// REGISTRATION: Terrain calls `ctx.env.registerMaterial(this)` at
+// construction, which chains aerial perspective + cascaded shadows (and the
+// flood variant on `floodAlwaysOn` venues) onto the onBeforeCompile below.
+
+export interface HarbourWaterParams {
+  /** The playfield R32F heightfield — the SAME texture the terrain displaces from. */
+  heightTex: THREE.Texture;
+  /** The far-field R32F grid. */
+  farTex: THREE.Texture;
+  origin: number;
+  cell: number;
+  res: number;
+  farOrigin: number;
+  farCell: number;
+  farRes: number;
+  farBlend0: number;
+  farBlend1: number;
+  /** World Y of the water surface. */
+  seaLevel: number;
+  quality: QualitySettings;
+}
+
+const GLSL_WATER = /* glsl */ `
+uniform sampler2D tWHeight;
+uniform sampler2D tWFar;
+uniform vec4 uWGrid;      // x = origin, y = 1/cell, z = res, w = cell
+uniform vec4 uWFarGrid;
+uniform vec2 uWFarBlend;
+uniform vec4 uWSea;       // x = sea level, y = time, z = chop gain, w = far roughness
+uniform vec3 uWDeep;
+uniform vec3 uWShallow;
+varying vec3 vWWPos;
+
+float wFetchN_( ivec2 c ) {
+  int m = int( uWGrid.z ) - 1;
+  return texelFetch( tWHeight, clamp( c, ivec2( 0 ), ivec2( m ) ), 0 ).r;
+}
+float wFetchF_( ivec2 c ) {
+  int m = int( uWFarGrid.z ) - 1;
+  return texelFetch( tWFar, clamp( c, ivec2( 0 ), ivec2( m ) ), 0 ).r;
+}
+// Bilinear seabed reads — absorption needs no C1 continuity, so this is four
+// fetches where the terrain's own filter pays sixteen.
+float wBedNear_( vec2 w ) {
+  vec2 g = ( w - vec2( uWGrid.x ) ) * uWGrid.y;
+  vec2 fl = floor( g );
+  vec2 f = g - fl;
+  ivec2 b = ivec2( fl );
+  float h00 = wFetchN_( b ), h10 = wFetchN_( b + ivec2( 1, 0 ) );
+  float h01 = wFetchN_( b + ivec2( 0, 1 ) ), h11 = wFetchN_( b + ivec2( 1, 1 ) );
+  return mix( mix( h00, h10, f.x ), mix( h01, h11, f.x ), f.y );
+}
+float wBedFar_( vec2 w ) {
+  vec2 g = ( w - vec2( uWFarGrid.x ) ) * uWFarGrid.y;
+  vec2 fl = floor( g );
+  vec2 f = g - fl;
+  ivec2 b = ivec2( fl );
+  float h00 = wFetchF_( b ), h10 = wFetchF_( b + ivec2( 1, 0 ) );
+  float h01 = wFetchF_( b + ivec2( 0, 1 ) ), h11 = wFetchF_( b + ivec2( 1, 1 ) );
+  return mix( mix( h00, h10, f.x ), mix( h01, h11, f.x ), f.y );
+}
+float wBed_( vec2 w ) {
+  float fw = smoothstep( uWFarBlend.x, uWFarBlend.y, max( abs( w.x ), abs( w.y ) ) );
+  if ( fw >= 1.0 ) return wBedFar_( w );
+  float h = wBedNear_( w );
+  return fw > 0.0 ? mix( h, wBedFar_( w ), fw ) : h;
+}
+// Same all-fract hash/value-noise pair the terrain splat uses (verified flat).
+float wHash_( vec2 p ) {
+  vec2 q = fract( p * vec2( 0.3183099, 0.3678794 ) );
+  q += dot( q, q.yx + 19.19 );
+  return fract( q.x * q.y * 41.7 );
+}
+float wVal_( vec2 p ) {
+  vec2 i = floor( p ), f = p - i;
+  vec2 u = f * f * ( 3.0 - 2.0 * f );
+  return mix( mix( wHash_( i ), wHash_( i + vec2( 1.0, 0.0 ) ), u.x ),
+              mix( wHash_( i + vec2( 0.0, 1.0 ) ), wHash_( i + vec2( 1.0, 1.0 ) ), u.x ), u.y );
+}
+// Central-difference gradient of one chop octave, already amplitude-scaled.
+vec2 wChopGrad_( vec2 p, float inv, float amp ) {
+  float e = 0.35 / inv;
+  vec2 q = p * inv;
+  float dx = wVal_( q + vec2( e * inv, 0.0 ) ) - wVal_( q - vec2( e * inv, 0.0 ) );
+  float dz = wVal_( q + vec2( 0.0, e * inv ) ) - wVal_( q - vec2( 0.0, e * inv ) );
+  return vec2( dx, dz ) * ( amp / ( 2.0 * e ) );
+}
+
+// Outputs consumed by the patched chunks.
+vec3 gWCol = vec3( 0.0 );
+float gWRough = 0.05;
+vec3 gWNormalView = vec3( 0.0, 0.0, 1.0 );
+
+void waterShade() {
+  vec2 wxz = vWWPos.xz;
+  float wDist = length( cameraPosition - vWWPos );
+  float t = uWSea.y;
+
+  // ── seabed / depth ──────────────────────────────────────────────────────
+  float depth = max( uWSea.x - wBed_( wxz ), 0.0 );
+
+  // ── analytic normal ─────────────────────────────────────────────────────
+  // Two swell trains + two chop octaves (5.1 / 1.9 m — a non-integer 2.68
+  // ratio, so their beat never closes into a repeat) carry the near field;
+  // two macro octaves (77 / 211 m, ratio 2.74) fade IN with distance and
+  // carry the mid and far water. The fine group is killed outright by ~3 km:
+  // a 27 m swell is deep sub-pixel there, and two pure cos gratings under
+  // minification interfere as exactly the checkerboard/moire row pattern the
+  // review caught tiling to the horizon in the dawn and noon frames. Its
+  // energy is handed to the distance-roughness ramp below — the honest NDF
+  // prefilter — while the macro group keeps the sheet from ever reading as
+  // one flat pale plane.
+  //
+  // SWELL HEADING = SUN PATH. The venue key at 17.6 h sits ESE over the
+  // south sea: horizontal sun direction ~( +0.75, −0.66 ), solved from
+  // Environment's solar() at timeOfDay 17.6, dayOfYear 84, latitude 36.5,
+  // sunAzimuthOffset −135. Slope variance along the wave vector is what
+  // elongates specular glitter, so both trains run within ~20° of that axis
+  // and the glitter streak stretches along the sun line instead of across it.
+  float f1 = 1.0 - smoothstep( 120.0, 1500.0, wDist );
+  float f2 = 1.0 - smoothstep( 30.0, 300.0, wDist );
+  // Swell shortens and steepens as the column shallows toward the shore.
+  float shoal = mix( 0.62, 1.0, smoothstep( 0.4, 6.0, depth ) );
+  // Crest meander: slow spatial phase warps so neither train is ever a
+  // perfect grating — a slowly-varying phase bends the crest lines without
+  // reading as its own feature.
+  float mea = ( wVal_( wxz * ( 1.0 / 61.0 ) ) - 0.5 ) * 4.6;
+  float mea2 = ( wVal_( wxz * ( 1.0 / 23.0 ) + 7.3 ) - 0.5 ) * 2.6;
+  // Amplitudes re-balanced for pass 3: the old 0.070/0.055 swell + 0.30/0.22
+  // chop slopes made close water read as crackled leather in shadow (12) and
+  // molten glass at grazing; a sheltered Mediterranean harbour at golden hour
+  // is nearly calm. Halving the slope variance also tightens the sun-glitter
+  // streak — glitter length goes as slope variance, and the streak should be
+  // a path, not a field.
+  vec2 gradF = vec2( 0.0 );
+  {
+    vec2 d = vec2( 0.750, -0.662 );
+    float k = 6.2832 / ( 27.0 * shoal );
+    gradF += d * ( cos( dot( wxz, d ) * k + mea + t * 1.30 ) * 0.042 );
+  }
+  {
+    vec2 d = vec2( 0.918, -0.398 );
+    float k = 6.2832 / ( 12.5 * shoal );
+    gradF += d * ( cos( dot( wxz, d ) * k + mea2 + t * 1.85 ) * 0.034 * ( 0.4 + 0.6 * f1 ) );
+  }
+  gradF += wChopGrad_( wxz + vec2( t * 1.1, t * 0.4 ), 1.0 / 5.1, 0.19 * uWSea.z * f1 );
+  gradF += wChopGrad_( wxz + vec2( -t * 0.7, t * 1.3 ), 1.0 / 1.9, 0.13 * uWSea.z * f2 );
+  // Wind envelope: ~140 m cat's-paw patches of ruffled vs glassy water. This
+  // is the macro variation that kills the "same texture to the horizon" read
+  // (01/07): a periodic swell modulated by an aperiodic envelope can never
+  // print as rows. Drifts slowly so calm lanes wander.
+  float wind = 0.55 + 0.90 * wVal_( wxz * ( 1.0 / 140.0 ) + vec2( t * 0.020, -t * 0.015 ) );
+  // Fine-group kill pulled in from 3 km to 1.4 km: past that the 12-27 m
+  // trains are deep sub-pixel and only alias — the roughness ramp below is
+  // the honest NDF prefilter for their energy out there.
+  gradF *= wind * ( 1.0 - smoothstep( 300.0, 1400.0, wDist ) );
+  // Macro relief: engages as the fine group leaves, tails off once even
+  // 200 m features go sub-pixel near the horizon — beyond that the roughness
+  // ramp and the sky's Fresnel reflection own the sheet, which is what makes
+  // the horizon fade INTO the sky instead of ending on a texture.
+  float fMac = smoothstep( 120.0, 600.0, wDist )
+             * ( 1.0 - 0.75 * smoothstep( 2800.0, 7000.0, wDist ) );
+  vec2 grad = gradF
+    + wChopGrad_( wxz + vec2( t * 0.55, -t * 0.34 ), 1.0 / 77.0, 0.085 * fMac )
+    + wChopGrad_( wxz + vec2( -t * 0.42, t * 0.61 ), 1.0 / 211.0, 0.110 * fMac );
+  vec3 wN = normalize( vec3( -grad.x, 1.0, -grad.y ) );
+
+  // ── colour by absorption ────────────────────────────────────────────────
+  float ab = 1.0 - exp( -depth * 0.17 );
+  vec3 col = mix( uWShallow, uWDeep, ab );
+  // The last half-metre reads the sand through the water.
+  col = mix( col * vec3( 1.45, 1.30, 1.02 ), col, smoothstep( 0.0, 1.3, depth ) );
+
+  // ── shoreline foam ──────────────────────────────────────────────────────
+  // A ragged, breathing band in the last metre of depth, plus streaky lace a
+  // little further out. Faded before the band goes sub-pixel.
+  float foamVis = 1.0 - smoothstep( 500.0, 1700.0, wDist );
+  float lace = wVal_( wxz * 0.52 + vec2( t * 0.14, -t * 0.10 ) );
+  // Second, ~9 m break-up octave: gates both the band width and the offshore
+  // streaks so the foam line is ragged at two scales instead of one — the
+  // noon frame's shoreline read as a razor-hard sand/water boundary wherever
+  // the single 2 m lace happened to run thin.
+  float lace2 = wVal_( wxz * 0.11 + vec2( -t * 0.05, t * 0.07 ) );
+  float surge = 0.5 + 0.5 * sin( t * 0.85 + lace * 6.2832 + depth * 3.1 );
+  float foam = ( 1.0 - smoothstep( 0.04, 0.50 + 0.55 * lace + 0.55 * lace * lace2, depth ) )
+             * ( 0.62 + 0.38 * surge );
+  foam += ( 1.0 - smoothstep( 0.9, 2.8, depth ) )
+        * smoothstep( 0.58, 0.86, wVal_( wxz * vec2( 0.34, 0.11 ) + vec2( 3.7, t * 0.21 ) ) )
+        * 0.45 * ( 0.35 + 0.65 * lace2 );
+  foam = clamp( foam, 0.0, 1.0 ) * foamVis;
+  col = mix( col, vec3( 0.86, 0.91, 0.92 ), foam );
+  wN = normalize( mix( wN, vec3( 0.0, 1.0, 0.0 ), foam * 0.55 ) );
+
+  // ── outputs ─────────────────────────────────────────────────────────────
+  // Near roughness down 0.045 → 0.035 (calmer water = crisper sky mirror,
+  // which is what keeps SHADOWED water reading as water — the fresnel-to-sky
+  // reflection needs a coherent mirror to be legible) and the distance ramp
+  // starts at 150 m so the retired chop hands its energy to the NDF sooner.
+  float rough = mix( 0.035, uWSea.w, smoothstep( 150.0, 2600.0, wDist ) );
+  gWRough = mix( rough, 0.62, foam );
+  gWCol = col;
+  gWNormalView = normalize( ( viewMatrix * vec4( wN, 0.0 ) ).xyz );
+}
+`;
+
+export class HarbourWaterMaterial extends THREE.MeshStandardMaterial {
+  private readonly u: UniformMap;
+
+  constructor(p: HarbourWaterParams) {
+    super({ color: 0xffffff, roughness: 0.05, metalness: 0, dithering: true });
+    this.name = 'harbourWater';
+    // The sky is most of what water IS. Boosting the env term keeps shadowed
+    // water (the mountain shadow crosses the basin at 17.6 h) reading as a
+    // sky mirror instead of as dark leather: direct sun is shadowed there but
+    // the fresnel-to-sky reflection must not be.
+    this.envMapIntensity = 1.35;
+
+    const tier = p.quality.tier;
+    this.u = {
+      tWHeight: { value: p.heightTex },
+      tWFar: { value: p.farTex },
+      uWGrid: { value: new THREE.Vector4(p.origin, 1 / p.cell, p.res, p.cell) },
+      uWFarGrid: { value: new THREE.Vector4(p.farOrigin, 1 / p.farCell, p.farRes, p.farCell) },
+      uWFarBlend: { value: new THREE.Vector2(p.farBlend0, p.farBlend1) },
+      // x = sea level, y = time, z = chop gain (halved on low tier — fewer
+      // shaded pixels resolve it anyway), w = distant roughness ceiling
+      // (0.14: high enough that the horizon sheet is anti-aliased sheen, low
+      // enough that the 17.6 h sun still draws one long glitter path on the
+      // south sea instead of a diffuse wash).
+      uWSea: { value: new THREE.Vector4(p.seaLevel, 0, tier === 'low' ? 0.55 : 1.0, 0.14) },
+      // Golden-hour Mediterranean: turquoise shallows to a deep sea blue.
+      // Linear-space; the sun path and the sky do the rest.
+      uWDeep: { value: new THREE.Color(0.012, 0.055, 0.095) },
+      uWShallow: { value: new THREE.Color(0.055, 0.28, 0.26) },
+    };
+    const u = this.u;
+
+    this.onBeforeCompile = (shader: THREE.WebGLProgramParametersWithUniforms) => {
+      for (const k in u) shader.uniforms[k] = u[k];
+
+      shader.vertexShader = shader.vertexShader
+        .replace('void main() {', 'varying vec3 vWWPos;\nvoid main() {')
+        .replace(
+          '#include <begin_vertex>',
+          '#include <begin_vertex>\n\tvWWPos = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;',
+        );
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace('void main() {', `${GLSL_WATER}\nvoid main() {`)
+        .replace('#include <map_fragment>', 'waterShade();\n\tdiffuseColor.rgb *= gWCol;')
+        .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = gWRough;')
+        .replace('#include <normal_fragment_maps>', 'normal = gWNormalView;');
+    };
+    this.customProgramCacheKey = () => 'harbourWater';
+  }
+
+  /** Per-frame clock for the swell/foam animation. Allocation-free. */
+  setTime(t: number) {
+    (this.u.uWSea.value as THREE.Vector4).y = t;
   }
 }
