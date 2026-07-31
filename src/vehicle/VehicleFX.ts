@@ -1692,6 +1692,21 @@ export class VehicleFX implements IVehicleFX {
   private windAmount = 0;
   private rainAmount = 0;
   private moteAmount = 0;
+  /**
+   * 0..1, "the car is under a roof" — the tunnel bore. Sampled from
+   * `road.coveredRanges()` (the same feature-detected seam VehiclePhysics and
+   * Props consume; empty on every circuit without a covered element, so the
+   * whole path is inert everywhere but the street circuit). Motes multiply by
+   * its complement: the field is *sunlit airborne dust*, and inside the bore
+   * there is no sun — but the golden gate reads `sunDir`, which does not know
+   * about the roof, so at 17.6 h the tunnel run was collecting warm additive
+   * bokeh orbs drifting through a sodium-lit bore (round-3, frame 11).
+   */
+  private coveredAmount = 0;
+  private coveredS: Array<{ s0: number; s1: number }> | null = null;
+  /** Starts ≥ the sample period so the first frame samples immediately. */
+  private coveredAcc = 1;
+  private coveredTarget = 0;
   private dropAmount = 0;
   private camVelInit = false;
   private carInit = false;
@@ -3835,6 +3850,46 @@ export class VehicleFX implements IVehicleFX {
 
   // ─────────────────────────────────────────────────── speed cues and motes
 
+  /**
+   * Track `coveredAmount` — how far under a roof the car currently is.
+   *
+   * The station comes from `road.projectPoint`, re-sampled at 4 Hz rather than
+   * per frame: the method returns a fresh object, and this file's contract is
+   * no per-frame heap traffic. A quarter second is 14 m at 200 km/h against
+   * portal fade margins of ~25 m, and `coveredAmount` itself is damped every
+   * frame, so the throttling is invisible. Circuits without a covered element
+   * publish an empty list and pay one cached feature-detect, nothing else.
+   */
+  private updateCovered(dt: number, ctx: GameContext): void {
+    if (this.coveredS === null) {
+      const road = ctx.road as unknown as
+        { coveredRanges?: () => Array<{ s0: number; s1: number }> };
+      this.coveredS =
+        typeof road.coveredRanges === 'function' ? road.coveredRanges() : [];
+    }
+    const c = this.coveredS;
+    if (c.length === 0) return;
+    this.coveredAcc += dt;
+    if (this.coveredAcc >= 0.25) {
+      this.coveredAcc = 0;
+      const p = ctx.physics.position;
+      const L = ctx.road.length;
+      const s = ctx.road.projectPoint(p.x, p.z).s;
+      const sw = L > 1 ? ((s % L) + L) % L : s;
+      let t = 0;
+      for (let i = 0; i < c.length; i++) {
+        // Penetration depth past the nearer portal. The ramp starts 5 m
+        // OUTSIDE the portal (the head wall already shades the mouth) and
+        // saturates 22 m in, where the sky is gone in earnest.
+        const d = Math.min(sw - c[i].s0, c[i].s1 - sw);
+        const f = smoothstep(-5, 22, d);
+        if (f > t) t = f;
+      }
+      this.coveredTarget = t;
+    }
+    this.coveredAmount = damp(this.coveredAmount, this.coveredTarget, 3, dt);
+  }
+
   private updateCameraFX(
     dt: number, ctx: GameContext, env: GameContext['env']['state'],
     speed: number, cam: THREE.PerspectiveCamera,
@@ -3880,9 +3935,18 @@ export class VehicleFX implements IVehicleFX {
       // frame (round-3 finding on the static daytime shots). Fades in between
       // walking pace and ~14 km/h, so a rolling start still gets its dust.
       const stirGate = smoothstep(0.8, 4.0, speed);
+      this.updateCovered(dt, ctx);
       const target = golden * stirGate * clamp(env.daylight * 1.5, 0, 1) *
-        (1 - this.rainAmount) * (1 - 0.55 * clamp(env.cloudCover, 0, 1));
-      this.moteAmount = damp(this.moteAmount, target, 1.5, dt);
+        (1 - this.rainAmount) * (1 - 0.55 * clamp(env.cloudCover, 0, 1)) *
+        (1 - this.coveredAmount);
+      // Fade OUT three times faster than in. The capture rig halts the car and
+      // shoots ~0.7 s later; at the symmetric 1.5 the field was still at
+      // uIntensity 0.13 in that frame (measured) — which is the "stray white
+      // bokeh orbs" in the round-3 static shots. Asymmetry keeps the slow,
+      // unpopping fade-in and makes a halt actually clear the air: ~2 s of
+      // braking plus the settle at λ=4.5 is e^-12 of the driving level.
+      this.moteAmount = damp(
+        this.moteAmount, target, target > this.moteAmount ? 1.5 : 4.5, dt);
       const vis = this.moteAmount > 0.01;
       this.motes.mesh.visible = vis;
       if (vis) {
