@@ -1638,6 +1638,11 @@ export class VehicleFX implements IVehicleFX {
    * enough heat to matter, a held slide saturates it inside half a second.
    */
   private readonly slipHeat = new Float32Array(4);
+  /** Per-wheel MAX slipMagnitude seen by the physics steps since the last
+   *  rendered frame consumed it. See the step wrap in the constructor. */
+  private readonly slipPeak = new Float32Array(4);
+  /** Restores the un-wrapped physics.step on dispose. */
+  private unwrapStep: (() => void) | null = null;
   private readonly dustAcc = new Float32Array(4);
   private readonly chipAcc = new Float32Array(4);
   private readonly sprayAcc = new Float32Array(4);
@@ -1942,6 +1947,48 @@ export class VehicleFX implements IVehicleFX {
     this.unsub.push(ctx.events.on('impact', (p) => this.onImpact(p)));
     this.unsub.push(ctx.events.on('gearShift', (p) => this.onGearShift(p)));
 
+    // ── WAVE 6: tyre heat integrates in the PHYSICS step, not the frame ─────
+    //
+    // `slipHeat` used to integrate in update() off the frame clock. The maths
+    // was dt-correct, but the SAMPLING was not: the capture harness renders at
+    // ~9 fps while physics batches 13 fixed steps per frame, so a 0.5-1 s
+    // handbrake slide was seen by the accumulator as 4-5 point samples of
+    // `slipMagnitude` — and whenever the sampled instants fell between the
+    // slip spikes, the heat never opened and the money shot had no smoke.
+    // Wrapping `physics.step` (the only seam this file owns; main.ts and
+    // VehiclePhysics belong to other owners) integrates the heat at the full
+    // 120 Hz cadence with the same numbers the physics actually produced, and
+    // `slipPeak` carries the between-frames maximum slip into the emission
+    // maths in update() so a brief spike can no longer fall between renders.
+    {
+      const phys = ctx.physics as unknown as {
+        step: (dt: number, input: unknown) => void };
+      const orig = phys.step.bind(ctx.physics);
+      this.unwrapStep = () => { phys.step = orig; };
+      phys.step = (dt: number, input: unknown) => {
+        orig(dt, input);
+        const ws = ctx.physics.telemetry.wheels;
+        for (let i = 0; i < 4 && i < ws.length; i++) {
+          const w = ws[i];
+          if (!w.grounded) {
+            // An airborne tyre stops being scrubbed; cool it so landing from
+            // a jump does not open the smoke gate on residual heat.
+            this.slipHeat[i] = Math.max(0, this.slipHeat[i] - dt * 1.8);
+            continue;
+          }
+          const slip = w.slipMagnitude;
+          // Open at 0.32 with a faster rise (3.4/s against the old 2.4): the
+          // harness's own slides live at slipMax 0.4-0.6 for well under a
+          // second, and the heat must saturate INSIDE that window. Ordinary
+          // cornering (0.15-0.30 of peak) still never crosses the gate, and
+          // the -1.8/s decay below it is unchanged.
+          const scrub = slip > 0.32 ? Math.min((slip - 0.32) / 0.22, 1.5) : -1.8;
+          this.slipHeat[i] = clamp(this.slipHeat[i] + scrub * dt * 3.4, 0, 1);
+          if (slip > this.slipPeak[i]) this.slipPeak[i] = slip;
+        }
+      };
+    }
+
     const life = q.tier === 'low' ? 14 : q.tier === 'medium' ? 22 : 34;
     (this.skid.material.uniforms.uLife.value as THREE.Vector2).set(life * 0.55, life);
   }
@@ -2010,6 +2057,7 @@ export class VehicleFX implements IVehicleFX {
           this.smokeAcc[i] = this.dustAcc[i] = this.chipAcc[i] = 0;
           this.sprayAcc[i] = this.archAcc[i] = 0;
           this.slipHeat[i] = 0;
+          this.slipPeak[i] = 0;
           this.contactA[i] = 0;
         }
         this.wasAirborne = false;
@@ -2437,9 +2485,9 @@ export class VehicleFX implements IVehicleFX {
         this.groundHold[i] = 0;
         this.smokeAcc[i] = this.dustAcc[i] = this.chipAcc[i] = 0;
         this.sprayAcc[i] = this.archAcc[i] = 0;
-        // An airborne tyre stops being scrubbed; cool it so landing from a
-        // jump does not open the smoke gate on residual heat.
-        this.slipHeat[i] = Math.max(0, this.slipHeat[i] - dt * 1.8);
+        // Airborne cooling now happens in the physics-step wrap (constructor);
+        // just drop any stale between-frames peak so landing cannot fire on it.
+        this.slipPeak[i] = 0;
         continue;
       }
       const airFade = w.grounded ? 1 : clamp(this.groundHold[i] / 0.13, 0, 1);
@@ -2505,9 +2553,17 @@ export class VehicleFX implements IVehicleFX {
         // 0.35 heat threshold at all, and a sub-half-second spike above it
         // multiplies the rate by ~0.2 — a wisp, not the pass-03 wall. A HELD
         // slide saturates the heat inside ~0.5 s and pours.
-        const scrub = slip > 0.35 ? clamp((slip - 0.35) / 0.25, 0, 1.5) : -1.8;
-        this.slipHeat[i] = clamp(this.slipHeat[i] + scrub * dt * 2.4, 0, 1);
-        const s = clamp((slip - 0.40) / 0.95, 0, 1) * (0.20 + 0.80 * this.slipHeat[i]);
+        // WAVE 6: the heat itself now integrates inside the 120 Hz physics
+        // step (see the constructor's step wrap) — at the harness's ~9 fps a
+        // frame-clock accumulator only ever point-sampled the slide. Here the
+        // frame consumes the BETWEEN-FRAMES PEAK slip, not this instant's
+        // sample, and the knee comes down from 0.40/0.95 to 0.35/0.80: the
+        // harness's brief slides live at slipMax 0.4-0.6, a band the old
+        // curve turned into a 0-20 % whisper. The anti-cornering duty stays
+        // with `slipHeat` — sub-gate slip still means near-zero heat.
+        const slipPk = Math.max(slip, this.slipPeak[i]);
+        this.slipPeak[i] = 0;
+        const s = clamp((slipPk - 0.35) / 0.80, 0, 1) * (0.25 + 0.75 * this.slipHeat[i]);
         // A standing burnout has no road speed at all, so gating purely on
         // speed silenced the one manoeuvre that is *entirely* tyre smoke —
         // wheelspin therefore opens the gate on its own. Note the sign: only
@@ -3920,6 +3976,7 @@ export class VehicleFX implements IVehicleFX {
   dispose(): void {
     for (let i = 0; i < this.unsub.length; i++) this.unsub[i]();
     this.unsub.length = 0;
+    if (this.unwrapStep) { this.unwrapStep(); this.unwrapStep = null; }
     this.puffs.dispose();
     this.dust.dispose();
     this.streaks.dispose();

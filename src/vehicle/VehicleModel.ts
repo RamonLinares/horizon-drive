@@ -6955,8 +6955,24 @@ export class VehicleModel implements IVehicleModel {
     // stay on the shoulder and keep their shape. This is a few hundred pixels of
     // the frame, deliberately — a specular that clips is what makes the other
     // 99.9 % read as "lit" instead of "milky".
-    this.ledMat.emissiveIntensity = 0.6 + on * 5.6;
-    this.lensMat.emissiveIntensity = on * 1.6;
+    // WAVE 6 — DAYLIGHT CRUSHES SMALL EMISSIVES. The wave-5 brake-gating cut
+    // the dusk STACKING term but left the running-light emissive itself at
+    // full strength under a golden-hour sun, and shot 08 still read as "the
+    // tail strip blooms the rear fascia red in daylight". The physical truth
+    // is simpler than any per-lamp tuning: a scene exposed for sunlight sits
+    // orders of magnitude above any LED, so EVERY car emissive is crushed by
+    // the same daylight factor. `sunUp` is daylight gated by real sun
+    // elevation (so the crush releases through dusk exactly as the sky dims),
+    // and the un-braked rear of a car in sun lands near zero — red paint, not
+    // glow. The brake term below deliberately escapes the crush: a modern
+    // brake LED is specced to read against full sun.
+    // (0.02, 0.12): measured — the 17.6 h golden-hour capture sits at
+    // sunY = 0.119 with daylight still 1.0, so the ramp must be fully closed
+    // there; by 18.2 h the sun is below the horizon and the crush releases.
+    const sunUp = day * smoothstep(0.02, 0.12, sunY);
+    const emCrush = 1 - 0.90 * sunUp;
+    this.ledMat.emissiveIntensity = (0.6 + on * 5.6) * emCrush;
+    this.lensMat.emissiveIntensity = on * 1.6 * emCrush;
     const brakeLamp = clamp(t.brake * 3, 0, 1);
     // ONE state drives every element of both clusters, so tail / brake / reverse
     // can never disagree between the two sides.
@@ -6983,10 +6999,17 @@ export class VehicleModel implements IVehicleModel {
     // the sun contributing, a running light only needs to sit above the paint
     // (the 0.72 floor already does that); full lamp output under sun is
     // reserved for the brake. At night `day` is 0 and nothing here changes.
-    const tailLevel = 0.72 + on * 0.95 * (1 - 0.62 * day * (1 - brakeLamp)) +
+    // WAVE 6: the whole running-light term is scaled by `emCrush` — see the
+    // block above. Un-braked under a properly-up sun the bar sits at ~0.1
+    // (lit red plastic, no bloom); the brake term rides on top uncrushed so a
+    // daylight brake light still separates at distance.
+    const tailLevel = (0.72 + on * 0.95 * (1 - 0.62 * day * (1 - brakeLamp))) * emCrush +
       brakeLamp * (3.4 - on * 1.4);
     this.tailMat.emissiveIntensity = tailLevel;
-    this.reverseMat.emissiveIntensity = t.gear === -1 ? 2.4 + on * 1.6 : 0;
+    // Reverse keeps a 0.55 floor on the crush: a white lens against white
+    // paint vanishes entirely at 0.1 and the reverse state must stay legible.
+    this.reverseMat.emissiveIntensity = t.gear === -1
+      ? (2.4 + on * 1.6) * Math.max(emCrush, 0.55) : 0;
     // Red spill onto the surrounding bodywork, tracking the same state. Scaled
     // hard by darkness: in daylight the bounce is invisible against the sun and
     // paying for it would only wash the valance pink.

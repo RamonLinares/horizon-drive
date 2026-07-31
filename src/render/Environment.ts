@@ -701,16 +701,32 @@ vec3 hdFloodlight(vec3 albedo, vec3 nrmW, float rough, out float hdBoreOcc) {
   // pool of the cadence and die in the gaps — per-fixture streaks, not a
   // painted stripe. The grazing factor keeps it out of top-down framings,
   // where a real streak geometrically cannot exist.
+  vec3 specStreak = vec3(0.0);
   if (hdFloodTune.z > 0.0) {
     vec3 tanW = vec3(-ax.y, 0.0, ax.x);
     vec3 hS = normalize(lA + lB + 2.0 * vdir);
-    hS -= tanW * dot(hS, tanW) * 0.92;
+    hS -= tanW * dot(hS, tanW) * 0.96;
     hS = normalize(hS);
     float grz = 1.0 - max(dot(nrmW, vdir), 0.0);
-    spec += hdFloodTune.z * pow(max(dot(nrmW, hS), 0.0), 24.0)
-          * grz * grz * max(ndl, 0.0);
+    // MEASURED (pass-04 tunnel finding): at chase grazing the grz^2 factor is
+    // ~1 across the whole floor and the pow(24) lobe after the tangent
+    // collapse is broad, so this term read as a full-width tan veil — an
+    // in-page A/B (hdFloodTune.z = 0) took the floor from (129,95,68) to
+    // neutral grey and proved ~80 % of floor luminance was these lobes. Three
+    // disciplines: (1) the smear is CONFINED TO THE POOL CADENCE PEAKS — a
+    // real streak is the fixture's image, so it lives where e peaks and dies
+    // in the gaps; (2) the lobe is twice as tight (pow 48, collapse 0.96) so
+    // it is an elongated smear, not a wash; (3) its chroma is pulled 70 %
+    // toward the tint's LUMINANCE, because a specular highlight of a warm
+    // source on grey asphalt reads white-warm — full tint chroma on an
+    // additive floor term is what painted the carriageway dirt-orange.
+    float streak = hdFloodTune.z * pow(max(dot(nrmW, hS), 0.0), 48.0)
+                 * grz * grz * max(ndl, 0.0)
+                 * smoothstep(0.35, 0.80, e);
+    float tintLum = dot(hdFloodTint, vec3(0.2126, 0.7152, 0.0722));
+    specStreak = streak * mix(vec3(1.0), vec3(tintLum) / max(hdFloodTint, vec3(1e-3)), 0.70);
   }
-  return (albedo * wrapd + vec3(spec)) * e * hdFloodTint;
+  return (albedo * wrapd + vec3(spec) + specStreak) * e * hdFloodTint;
 }
 #endif
 `;
@@ -1062,7 +1078,14 @@ export class Environment implements IEnvironment {
         // blue to read as tinted asphalt rather than re-albedoed clay; the
         // per-fixture pool cadence (see ensureFloodlights) does the rest by
         // letting the true grey surface show in the gaps between pools.
-        blackbody(3300, _col);
+        //
+        // 3300 K -> 3600 K (wave-6 streak fix): linear-light 3300 K is
+        // R/B 4.65 — physically right for the CCT, but every additive floor
+        // term inherits that chroma, and the compounded read stayed dirt-tan.
+        // 3600 K is halogen-warm (R/B ~3.1 linear), the modern tunnel-lamp
+        // norm; roadMaterial's HD_BORE chroma clamp is derived from the live
+        // tint, so it self-neutralises against the cooler lamps.
+        blackbody(3600, _col);
         const tl = lum(_col.r, _col.g, _col.b) || 1;
         this.floodTintRGB = [_col.r / tl, _col.g / tl, _col.b / tl];
         // Anisotropic specular streaking under the fixtures (see the streak

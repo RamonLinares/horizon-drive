@@ -2793,7 +2793,15 @@ export class Terrain implements ITerrain {
     const rain = this.ctx.env ? this.ctx.env.state.rain : 0;
     this.wet = damp(this.wet, rain, rain > this.wet ? 0.65 : 0.075, dt);
     this.material.setWeather(rain, this.wet, this.ctx.time);
-    if (this.waterMat) this.waterMat.setTime(this.ctx.time);
+    if (this.waterMat) {
+      this.waterMat.setTime(this.ctx.time);
+      // Sun feed for the glitter cells — direction, colour and the
+      // cloud/altitude gain all live in EnvironmentState already.
+      if (this.ctx.env) {
+        const s = this.ctx.env.state;
+        this.waterMat.setSun(s.sunDirection, s.sunColor, s.sunIntensity, s.cloudCover);
+      }
+    }
 
     // The camera rig runs after us, so this transform is one frame stale — the
     // tile AABB margin below absorbs that.

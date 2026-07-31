@@ -60,6 +60,25 @@ export interface RoadMaterials {
    * bit-identical to what it was.
    */
   setStreet(on: boolean): void;
+  /**
+   * Arc-length span [s0, s1] of the venue's COVERED element (the Monte Carlo
+   * tunnel bore), in the same built metres the ribbon's v coordinate carries.
+   * Never called on a venue without a covered span, so every shipped circuit
+   * compiles and renders the exact shader it did (the bore block is behind an
+   * `HD_BORE` define that only this call sets).
+   *
+   * What the bore register does, and why it lives in the ROAD shader:
+   * frame 11 of pass 04 ("asphalt becomes dirt") was diagnosed in-page — the
+   * street base albedo IS neutral (R/B 1.07) but the compiled tunnel flood
+   * tint measured R/B = 4.65, and grey times that chroma is clay. The road
+   * cannot move the light, so inside the bore it (a) retires the tan
+   * silt/shoulder/crumble edge bands — a bore has bare concrete-gutter
+   * shoulders, not soil wash — and (b) clamps the light-times-albedo product
+   * by dividing a fraction of the flood tint's own chroma out of the albedo,
+   * read from the live `hdFloodTint` uniform so the clamp weakens
+   * automatically if the lighting side ever cools the lamps.
+   */
+  setBore(s0: number, s1: number): void;
   dispose(): void;
 }
 
@@ -229,8 +248,16 @@ export function createRoadMaterials(ctx: GameContext, length: number): RoadMater
    * pixels they did.
    */
   const uStreet = { value: 0 };
+  /**
+   * (s0, s1, strength, unused) of the covered span in built arc-length metres.
+   * strength stays 0 (and HD_BORE is never defined) unless `setBore` is
+   * called, which only the venue with a 'Tunnel' element does — so the bore
+   * register is provably inert on every incumbent. See `setBore` on the
+   * interface for what it moves and the in-page measurements behind it.
+   */
+  const uBore = { value: new THREE.Vector4(0, 0, 0, 0) };
 
-  const common = { uWet, uTime, uDay, uLength, uDetail, uCircuit, uStreet };
+  const common = { uWet, uTime, uDay, uLength, uDetail, uCircuit, uStreet, uBore };
 
   const road = makeRoad(asphalt, line, common);
   const kerb = makeKerb(kerbTex, common);
@@ -240,6 +267,21 @@ export function createRoadMaterials(ctx: GameContext, length: number): RoadMater
     road, kerb, verge,
     setCircuit(on) { uCircuit.value = on ? 1 : 0; },
     setStreet(on) { uStreet.value = on ? 1 : 0; },
+    setBore(s0, s1) {
+      uBore.value.set(s0, s1, 1, 0);
+      // Compile the bore block in — on the tarmac AND the verge (the verge
+      // ribbon runs through the bore too, and its warm hardcore/soil albedo
+      // was the dark clay band at the armco base in frame 11). The block
+      // reads `hdFloodTint`, which only exists when Environment's floodlight
+      // patch is present — and the one venue with a covered span is the
+      // always-on flood venue, so the declaration is guaranteed on exactly
+      // the programs that define HD_BORE. Called before first render
+      // (RoadNetwork constructor), so this is not a mid-session recompile.
+      (road.defines ??= {}).HD_BORE = 1;
+      road.needsUpdate = true;
+      (verge.defines ??= {}).HD_BORE = 1;
+      verge.needsUpdate = true;
+    },
     setWetness(w) { uWet.value = w; },
     setTime(t) { uTime.value = t; },
     setDaylight(d) { uDay.value = d; },
@@ -258,6 +300,7 @@ type Common = {
   uDetail: { value: THREE.Vector2 };
   uCircuit: { value: number };
   uStreet: { value: number };
+  uBore: { value: THREE.Vector4 };
 };
 
 /** Vertex-shader boilerplate shared by all three ribbons. */
@@ -339,7 +382,9 @@ function makeRoad(
     dithering: false,
   });
   m.name = 'tarmac';
-  m.customProgramCacheKey = () => 'hd-road-tarmac';
+  // The key must fork when HD_BORE is compiled in, or the venue would reuse an
+  // incumbent's cached bore-less program (and vice versa).
+  m.customProgramCacheKey = () => (m.defines?.HD_BORE ? 'hd-road-tarmac|bore' : 'hd-road-tarmac');
 
   const uAlbedo = { value: asphalt.map ?? white() };
   const uOrm = { value: asphalt.ormMap ?? white() };
@@ -448,6 +493,7 @@ function makeRoad(
         uniform vec4 uTile;
         uniform vec2 uDetail;
         uniform float uWet, uTime, uDay, uLength, uCircuit, uStreet;
+        uniform vec4 uBore;
         varying vec2 vRUv;
         varying vec4 vRoad;
         varying vec3 vAlong;
@@ -476,6 +522,16 @@ function makeRoad(
         float wAcross  = fwidth(rdAcross) * 0.8 + 1e-5;
         float wAlong   = fwidth(rdAlong)  * 0.8 + 1e-5;
         float rdDetail = 1.0 - smoothstep(uDetail.x, uDetail.y, vRDist);
+
+        // ── the bore register: 1 inside the covered span, feathered ~12 m
+        //    through each portal so nothing steps. Compiled in only where
+        //    setBore ran (the venue with a 'Tunnel' element); everywhere else
+        //    the constant 0 folds every use below into the shipped expression.
+        float bore = 0.0;
+        #ifdef HD_BORE
+        bore = uBore.z * smoothstep(uBore.x - 14.0, uBore.x + 10.0, rdAlong)
+             * (1.0 - smoothstep(uBore.y - 10.0, uBore.y + 14.0, rdAlong));
+        #endif
 
         // ── the tarmac edge is broken, not sawn. Wobbling the shoulder
         //    threshold in metres is what stops the road from ending on a
@@ -784,6 +840,11 @@ function makeRoad(
                    * (0.35 + 0.65 * edgeN) * onTarmac;
         float crumble = smoothstep(0.26, 0.0, toEdge)
                       * smoothstep(0.35, 0.72, edgeN) * onTarmac;
+        // Inside the bore both retire completely: a tunnel carriageway meets a
+        // swept concrete gutter, not soil wash or a crumbling lip — and under
+        // the warm flood these were the brightest tan bands in frame 11.
+        silt *= 1.0 - bore;
+        crumble *= 1.0 - bore;
         // Toned down with the base level: at 0.118 this silt band was now more
         // than twice the albedo of the road it edges and drew a bright warm
         // line down both sides of the carriageway.
@@ -793,7 +854,7 @@ function makeRoad(
         // carriageway.
         vec3 siltCol = mix(vec3(0.086, 0.076, 0.060), vec3(0.072, 0.070, 0.066), uStreet);
         alb = mix(alb, siltCol, silt * 0.46);
-        alb *= mix(1.0, 0.60, smoothstep(0.16, 0.0, toEdge) * onTarmac);
+        alb *= mix(1.0, 0.60, smoothstep(0.16, 0.0, toEdge) * onTarmac * (1.0 - bore));
         rough = mix(rough, 0.95, max(silt, crumble) * 0.85);
         ao *= mix(1.0, 0.70, smoothstep(0.28, 0.0, toEdge) * onTarmac);
 
@@ -809,9 +870,14 @@ function makeRoad(
         // read. Neutral grey pair on street; shipped pair everywhere else.
         vec3 shLo = mix(vec3(0.052, 0.048, 0.042), vec3(0.057, 0.056, 0.053), uStreet);
         vec3 shHi = mix(vec3(0.104, 0.092, 0.073), vec3(0.110, 0.107, 0.100), uStreet);
-        alb = mix(alb, mix(shLo, shHi, shN), rdShoulder);
-        rough = mix(rough, 0.94, rdShoulder);
-        ao = mix(ao, ao * 0.80, rdShoulder);
+        // Inside the bore the strip beyond the tarmac edge is the same asphalt
+        // pour as the carriageway (the kerb-free bore leaves it very wide, so
+        // in frame 11 it was most of the visible floor): paint it road-grey
+        // with a whisper of the edge grain, not the hardcore/gutter pair.
+        vec3 shCol = mix(mix(shLo, shHi, shN), rdBase * (0.92 + 0.16 * shN), bore);
+        alb = mix(alb, shCol, rdShoulder);
+        rough = mix(rough, mix(0.94, 0.82, bore), rdShoulder);
+        ao = mix(ao, ao * mix(0.80, 0.94, bore), rdShoulder);
 
         // ── fine surface cracking, distance-faded so it cannot alias
         float crack = smoothstep(0.66, 0.80, edgeN)
@@ -993,6 +1059,30 @@ function makeRoad(
         float lostDetail = 1.0 - rdDetail;
         float guard = 0.24 * (1.0 - 0.80 * pool) * (1.0 - 0.95 * damp);
         rough = sqrt(clamp(rough * rough + lostDetail * lostDetail * guard, 0.0008, 1.0));
+
+        // ── the bore chroma clamp. Measured in-page at s=2500: the street
+        //    base is neutral (R/B 1.07) but the compiled tunnel flood tint is
+        //    R/B 4.65, and the diffuse product of the two is the sand-beige
+        //    "asphalt becomes dirt" of pass-04 frame 11. The light is not this
+        //    material's to move, so the PRODUCT is clamped from the albedo
+        //    side: divide out 65 % of the tint's own chroma (read live from
+        //    the flood uniform, luminance-preserving), which lands the
+        //    carriageway at an effective R/B ~1.6 — grey asphalt under warm
+        //    lamps, the exact Monaco reference read. Because the correction is
+        //    derived from hdFloodTint itself, it decays to identity on its own
+        //    if the lighting side ever re-solves the lamp colour, instead of
+        //    over-cooling into a blue road. HD_BORE is only ever defined on
+        //    the covered-span venue, which is the always-on flood venue, so
+        //    hdFloodTint is guaranteed declared wherever this compiles.
+        #ifdef HD_BORE
+        {
+          float ftl = dot(hdFloodTint, vec3(0.2126, 0.7152, 0.0722));
+          if (ftl > 1e-5 && bore > 0.001) {
+            vec3 cc = ftl / max(hdFloodTint, vec3(1e-5));
+            alb *= mix(vec3(1.0), cc, 0.65 * bore);
+          }
+        }
+        #endif
 
         diffuseColor.rgb *= alb;
         `,
@@ -1306,7 +1396,7 @@ function makeVerge(
 ): THREE.MeshStandardMaterial {
   const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95, metalness: 0 });
   m.name = 'verge';
-  m.customProgramCacheKey = () => 'hd-road-verge';
+  m.customProgramCacheKey = () => (m.defines?.HD_BORE ? 'hd-road-verge|bore' : 'hd-road-verge');
 
   const uGravel = { value: gravelTex.map ?? white() };
   const uGravelN = { value: gravelTex.normalMap ?? flatNormal() };
@@ -1338,6 +1428,7 @@ function makeVerge(
         uniform sampler2D uGravel, uGravelN, uGravelO, uGrass, uGrassN, uGrassO;
         uniform vec2 uTile, uDetail;
         uniform float uWet, uTime, uDay;
+        uniform vec4 uBore;
         varying vec2 vRUv;
         varying vec2 vVerge;
         varying float vRDist;
@@ -1445,6 +1536,27 @@ function makeVerge(
         float vLost = 1.0 - vDetail;
         rough = sqrt(clamp(rough * rough
                   + vLost * vLost * 0.30 * (1.0 - 0.55 * uWet), 0.01, 1.0));
+
+        // ── the bore register, same contract as the tarmac (see setBore):
+        //    inside the covered span there is no soil, hardcore or grass —
+        //    the strip against the wall is swept concrete — so the warm
+        //    verge albedo desaturates to its own grey, and the same
+        //    tint-adaptive chroma clamp keeps the sodium-times-albedo
+        //    product from rendering it as clay. Compiled only where setBore
+        //    ran; every incumbent's verge shader is character-identical.
+        #ifdef HD_BORE
+        {
+          float vBore = uBore.z
+              * smoothstep(uBore.x - 14.0, uBore.x + 10.0, vAlongM)
+              * (1.0 - smoothstep(uBore.y - 10.0, uBore.y + 14.0, vAlongM));
+          alb = mix(alb, vec3(dot(alb, vec3(0.3333))) * vec3(1.0, 0.99, 0.965), vBore * 0.85);
+          float ftl = dot(hdFloodTint, vec3(0.2126, 0.7152, 0.0722));
+          if (ftl > 1e-5 && vBore > 0.001) {
+            vec3 cc = ftl / max(hdFloodTint, vec3(1e-5));
+            alb *= mix(vec3(1.0), cc, 0.65 * vBore);
+          }
+        }
+        #endif
 
         diffuseColor.rgb *= alb;
         `,

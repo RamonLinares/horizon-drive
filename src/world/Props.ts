@@ -3201,6 +3201,22 @@ export class Props {
     this.object.name = 'props';
     this.venue = detectVenueStyle();
 
+    // WAVE 6, street venue only — EMISSIVE/AMBIENT DISCIPLINE ON SIGNAGE.
+    // The pass-04 critics read the ORIEL hoardings and the barrier banners as
+    // "self-glowing in daytime shadow" (shots 10/12, 17.6 h). Measured: at
+    // 17.6 h `daylight` is still 1.0, so their emissive terms are already ZERO
+    // — the glow is the ENV/IBL response on near-white print facing the
+    // camera, which in a shadowed cutting is several times the diffuse light
+    // on everything around it. Printed vinyl is matte; it takes almost nothing
+    // from the environment probe. Gated to the street venue so the four
+    // incumbent circuits keep their tuned look to the pixel.
+    if (this.isStreet) {
+      for (const k of ['hoarding', 'banner', 'sign', 'board'] as const) {
+        const m = this.mats.entry(k).mat as THREE.MeshStandardMaterial;
+        m.envMapIntensity = 0.25;
+      }
+    }
+
     this.buildFrames();
     this.buildRoadGrid();
     this.calibrateVerge();
@@ -11252,16 +11268,30 @@ export class Props {
       this.lastDusk = dusk;
       // Retroreflective gain: signs flare only when the camera faces them.
       this.mats.uRetro.value = night * 7.0;
+      // WAVE 6, street venue: the daytime emissive floor on printed signage
+      // is exactly 0 — a hoarding or banner in daytime shadow must be lit by
+      // the scene alone (the shadow-glow read in shots 10/12 was mostly the
+      // env response, cut at construction; the floor goes too so no signage
+      // self-emits by day). Incumbents keep the 0.02 floor they were tuned on.
+      const signFloor = this.isStreet ? 0 : 0.02;
       const sign = this.mats.entry('sign').mat as THREE.MeshStandardMaterial;
-      sign.emissiveIntensity = 0.02 + night * 0.32;
+      sign.emissiveIntensity = signFloor + night * 0.32;
       const banner = this.mats.entry('banner').mat as THREE.MeshStandardMaterial;
-      banner.emissiveIntensity = 0.02 + night * 0.5;
+      banner.emissiveIntensity = signFloor + night * 0.5;
       const board = this.mats.entry('board').mat as THREE.MeshStandardMaterial;
-      board.emissiveIntensity = 0.02 + night * 0.28;
+      board.emissiveIntensity = signFloor + night * 0.28;
       const lamp = this.mats.entry('emissive').mat as THREE.MeshStandardMaterial;
       lamp.emissiveIntensity = 0.15 + night * 9.0;
       const lit = this.mats.entry('lit').mat as THREE.MeshStandardMaterial;
-      lit.emissiveIntensity = 0.04 + dusk * 0.55 + night * 2.6;
+      // WAVE 6, street venue: the night term is capped at fixture scale.
+      // At 2.6 (+0.55 dusk) a lit pane on the Monaco facades sat far enough
+      // past the bloom knee that shot 04 read "building-sized bloom smears" —
+      // dozens of panes per facade, each blooming into its neighbour. 1.05
+      // keeps a pane clearly lit (warm, above every unlit surface near it)
+      // while its halo stays the size of the window. The incumbent circuits
+      // keep 2.6: their cottages carry a handful of panes at long range,
+      // where the old value is what keeps them visible at all.
+      lit.emissiveIntensity = 0.04 + dusk * 0.55 + night * (this.isStreet ? 1.05 : 2.6);
       // Metal-halide projectors, driven far harder than a street lamp's 9.0.
       // They are the only emitter in this world that has to survive being 400 m
       // away and two pixels across, which is what draws the far side of a night

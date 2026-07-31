@@ -2738,13 +2738,32 @@ export class Scatter {
       // pixel footprint or it aliases into a shimmer. Halving the frequency puts
       // the clumps back at roughly 2 px.
       canopyL1: canopyMat(L0, L0f, L1, L1f, 'sc.canopy.l1', 1, 1.15, q.tier !== 'low', [0.32, 0.12, 0.40], 'broad', TREE_WARP, 0.8, 0.5),
-      cardL0: cardMat(-2, -1, L0, L0f, 'sc.card.l0', 1.2, q.tier === 'ultra', 'broad', TREE_WARP),
+      // STREET VENUE: cards must cast on every non-low tier, not just ultra. A
+      // palm crown is cards and NOTHING ELSE (shells: 0 — "the crown is a ring
+      // of cards, not a solid"), so on the harbour circuit the card depth twin
+      // is the palm avenue's entire crown shadow. The round-4 noon blocker —
+      // "a full row of palms lines the right side of the road and not one casts
+      // a shadow on the tarmac" — was this flag: no card twin, no crown caster,
+      // and the only thing left casting was the LOD1 bole, a 30 cm pole whose
+      // noon shadow is a line nobody can read. Venue-gated so the four
+      // incumbent circuits keep their exact caster set, bit for bit.
+      cardL0: cardMat(-2, -1, L0, L0f, 'sc.card.l0', 1.2,
+        q.tier === 'ultra' || (this.street && q.tier !== 'low'), 'broad', TREE_WARP),
       // Mid-distance cards. "An even wall of identical hexagonally-faceted
       // canopy lumps" describes the 80–205 m band exactly, and the reason it
       // looks like that is that LOD1 was solid shells only — every alpha card in
       // the file switched off at 80 m, so the silhouette against the sky went
       // from a broken leafy edge to a hard-edged ball in one hand-off.
-      cardL1: cardMat(L0, L0f, L1, L1f, 'sc.card.l1', 1.2, false, 'broad', TREE_WARP),
+      //
+      // STREET VENUE: the LOD1 cards are also the crown's only caster beyond
+      // the near cascade — LOD0 cards are capped to `castMaxCascadeR = 34` in
+      // placeAll, so without a depth twin here every palm further than ~25 m
+      // of view depth loses its crown shadow entirely (the noon avenue). The
+      // twin's fade is opened to start at zero alongside the other LOD1 depth
+      // materials below, so it carries the crown from the camera out to the
+      // caster band limit exactly as canopy shells already do.
+      cardL1: cardMat(L0, L0f, L1, L1f, 'sc.card.l1', 1.2,
+        this.street && q.tier !== 'low', 'broad', TREE_WARP),
       coniferCardL1: cardMat(L0, L0f, L1, L1f, 'sc.conifercard.l1', 1.2, false, 'conifer', TREE_WARP),
       // Conifers draw from a stock set that contains no autumn colour, and take a
       // much weaker dryness response — a pine does not go tan in August either.
@@ -2939,7 +2958,9 @@ export class Scatter {
     // LOD1 colour material's does, so the distance at which a tree stops casting
     // is unchanged from before this pass — no shadow disappears from any frame,
     // it is only drawn from a cheaper mesh.
-    const l1Depths = [a.barkL1.depthU, a.canopyL1.depthU, a.coniferL1.depthU];
+    // cardL1's twin only exists on the street venue (see its construction); the
+    // null-guard in the loop makes it a no-op everywhere else.
+    const l1Depths = [a.barkL1.depthU, a.canopyL1.depthU, a.coniferL1.depthU, a.cardL1.depthU];
     for (let i = 0; i < l1Depths.length; i++) {
       const du = l1Depths[i];
       if (du) du.uScFade.value.set(-2, -1, L1, L1f);
@@ -3951,7 +3972,10 @@ export class Scatter {
       // opens their depth fade bands down to zero distance.
       b1.add(g.lod1.bark, a.barkL1.mat, a.barkL1.depth, this.object, true, `${sp}.l1.bark`);
       if (g.lod1.foliage) b1.add(g.lod1.foliage, mCan1.mat, mCan1.depth, this.object, mCan1.depth !== null, `${sp}.l1.foliage`);
-      if (g.lod1.cards) b1.add(g.lod1.cards, mCard1.mat, mCard1.depth, this.object, false, `${sp}.l1.cards`);
+      // Cast flag rides the twin's existence: null everywhere but the street
+      // venue, where the LOD1 cards are the crown's caster past the near
+      // cascade (palm crowns are cards only — see cardL1 in buildAssets).
+      if (g.lod1.cards) b1.add(g.lod1.cards, mCard1.mat, mCard1.depth, this.object, mCard1.depth !== null, `${sp}.l1.cards`);
       b1.castBand = this.treeCastBand;
       b1.castHeight = SPECIES[i].height * 1.6;
       this.register(b1, src, a.lod.L1f, true);

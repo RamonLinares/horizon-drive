@@ -395,6 +395,11 @@ uniform vec4 uTerrainAlt;            // x/y = low band ramp, z/w = high band ram
 // non-coastal venues, which keeps the swash branch dead), z = swash band
 // height above sea level, w = unused.
 uniform vec4 uTerrainVenue;
+// Far material resolve ramp (start, end metres). Defaults are the exact
+// literals that shipped (150, 430) so every incumbent compiles to the same
+// pixels; the harbour street venue pulls it in to (70, 200) — see the note
+// at farK below.
+uniform vec2 uTerrainFarFade;
 // Per-layer mean: rgb = linear-space mean albedo, w = mean roughness. What the
 // tile fetch resolves to once its repeat is sub-footprint (see farK below).
 uniform vec4 uTerrainLayerMean[ ${TERRAIN_LAYERS} ];
@@ -730,7 +735,13 @@ void terrainShade() {
   // the parcel system and the far patchwork below carry structure out there.
   // (Any undefined-derivative mip weirdness at the branch edge is invisible:
   // at farK > 0.995 the fetched term contributes < 0.5 %.)
-  float farK = smoothstep( 150.0, 430.0, vTDist );
+  // The band is a venue uniform now. On the harbour street venue it is
+  // (70, 200): the pass-04 materials blocker was the hillside tile lattice
+  // reading as "woven burlap" at 50-200 m, and the single most effective kill
+  // for a lattice is to stop fetching it where it can only alias — the
+  // garrigue macro fields (k38/k57), the scrub-clump masses and the far
+  // patchwork carry that band instead. Incumbents keep (150, 430) exactly.
+  float farK = smoothstep( uTerrainFarFade.x, uTerrainFarFade.y, vTDist );
   bool tFarOnly = farK > 0.995;
   float proxyK = mix( uTerrainAnti.z, uTerrainAnti.w, smoothstep( 30.0, 200.0, vTDist ) );
   vec4 alb[ ${TERRAIN_LAYERS} ];
@@ -1082,8 +1093,30 @@ void terrainShade() {
     vec3 garC   = mix( grassC, soilC, smoothstep( 0.36, 0.80, k38 * 0.72 + mvn * 0.50 ) );
     garC = mix( garC, mix( vec3( 0.295, 0.285, 0.255 ), vec3( 0.360, 0.340, 0.300 ), midV ), rockM );
     float glum = dot( col, vec3( 0.299, 0.587, 0.114 ) );
+    // Steep cut faces: compress the fetched value structure before it drives
+    // the re-key. At full contrast the rock family's Worley jointing prints
+    // as crocodile-leather cells — the 12-station probe showed the shaded
+    // cutting above the quay as exactly that, and it is the last place the
+    // pass-04 "burlap/leather" read survived. 0.45x value spread keeps the
+    // stone grain legible while the cells stop ruling the face.
+    glum = mix( glum, 0.5 + ( glum - 0.5 ) * 0.45, rockM );
     col = mix( col, garC * ( 0.45 + 1.15 * glum ), urb * 0.82 );
     col *= 1.0 + ( ( k38 - 0.5 ) * 0.24 + ( k57 - 0.5 ) * 0.16 ) * urb;
+    // Maquis clump masses: ~6.5 m bushes gathered into ~17 m thickets,
+    // darker and greener than the soil between them. Two jobs: (1) the
+    // "layered scrubland" read the venue promises — discrete vegetation
+    // masses, not a continuous fabric; (2) macro-scale break-up printed OVER
+    // whatever tile signal survives below the far fade, at scales and an
+    // effective orientation the tile lattice does not own, so no woven
+    // lattice reads at 50-200 m. Pure ALU; suppressed on rock faces and
+    // faded before the 6.5 m cells go sub-pixel.
+    float clA = tVal_( wp.xz * ( 1.0 / 6.5 ) + 23.7 );
+    float clB = tVal_( wp.zx * ( 1.0 / 17.0 ) + 3.9 );
+    float clump = smoothstep( 0.54, 0.78, clA * 0.60 + clB * 0.55 )
+                * ( 1.0 - rockM ) * urb
+                * ( 1.0 - smoothstep( 500.0, 1100.0, vTDist ) );
+    col = mix( col, col * vec3( 0.56, 0.70, 0.46 ), clump * 0.72 );
+    rough = min( rough + 0.06 * clump, 1.0 );
     rough = max( rough, 0.85 * ( 1.0 - swashK ) );
     gTSpecK = mix( 0.05, 1.0, max( swashK, anyP * 0.30 ) );
   }
@@ -1131,6 +1164,18 @@ void terrainShade() {
   // by sideW at all.
   vec3 perp = ( nDet - geoN * dot( geoN, nDet ) )
             + ( nDetW - geoN * dot( geoN, nDetW ) ) * 0.70;
+  // Street venue: flatten the texture-normal relief on rock-grade faces.
+  // The glum compression above proved the "crocodile leather" cells on the
+  // quay cutting are carried by the NORMAL (ambient shading of the Worley
+  // jointing) and by AO, not by albedo — in shadow at 17.6 h the cells still
+  // ruled the face at full contrast. Limestone road cuttings are blasted
+  // and rain-washed smooth; 0.4x relief keeps the stone alive without the
+  // reptile-skin read. Exact ×1.0 on every incumbent (uniform branch).
+  if ( uTerrainVenue.w > 0.5 ) {
+    float vRock = clamp( steep * 0.85 + cliff, 0.0, 1.0 );
+    perp *= mix( 1.0, 0.35, vRock );
+    ao = mix( ao, 1.0, vRock * 0.55 );
+  }
   vec3 nSteep = normalize( geoN + perp * 0.90 );
   vec3 N = normalize( mix( nFlat, nSteep, sideW ) );
   // Strata bed relief: tilt about the horizontal so each bed's riser and bench
@@ -1279,7 +1324,14 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
 
     const detailOn = tier === 'low' ? 0 : 1;
     const triOn = tier === 'low' ? 0 : 1;
-    const detailFar = tier === 'ultra' ? 140 : tier === 'high' ? 100 : 55;
+    // Harbour street venue: the 1.7 m detail octave's reach is capped at
+    // 62 m. At 60-140 m under a grazing chase camera that octave is a
+    // constant-frequency lattice — the largest single share of the pass-04
+    // "woven burlap" hillside read. Near-camera grain (where the octave
+    // exists to be seen) is untouched, and every incumbent keeps its full
+    // tier reach.
+    const detailFarTier = tier === 'ultra' ? 140 : tier === 'high' ? 100 : 55;
+    const detailFar = p.harbour ? Math.min(detailFarTier, 62) : detailFarTier;
 
     this.u = {
       tTerrainHeight: { value: p.heightTex },
@@ -1372,6 +1424,11 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
         value: p.harbour
           ? new THREE.Vector4(0, p.harbour.seaLevel, 2.1, 1)
           : new THREE.Vector4(1, -1000, 2.1, 0),
+      },
+      // Far material resolve band. Incumbent default is the exact shipped
+      // literal pair; the harbour venue pulls it in (see the shader note).
+      uTerrainFarFade: {
+        value: p.harbour ? new THREE.Vector2(70, 200) : new THREE.Vector2(150, 430),
       },
     };
 
@@ -1548,6 +1605,8 @@ uniform vec2 uWFarBlend;
 uniform vec4 uWSea;       // x = sea level, y = time, z = chop gain, w = far roughness
 uniform vec3 uWDeep;
 uniform vec3 uWShallow;
+uniform vec4 uWSunDir;    // xyz = unit vector toward the sun (world), w = glitter gain
+uniform vec3 uWSunCol;    // sun colour x intensity, linear
 varying vec3 vWWPos;
 
 float wFetchN_( ivec2 c ) {
@@ -1609,6 +1668,7 @@ vec2 wChopGrad_( vec2 p, float inv, float amp ) {
 vec3 gWCol = vec3( 0.0 );
 float gWRough = 0.05;
 vec3 gWNormalView = vec3( 0.0, 0.0, 1.0 );
+vec3 gWGlint = vec3( 0.0 );
 
 void waterShade() {
   vec2 wxz = vWWPos.xz;
@@ -1710,6 +1770,33 @@ void waterShade() {
   col = mix( col, vec3( 0.86, 0.91, 0.92 ), foam );
   wN = normalize( mix( wN, vec3( 0.0, 1.0, 0.0 ), foam * 0.55 ) );
 
+  // ── sun glitter: discrete sparkle cells along the sun path ──────────────
+  // The review's water blocker was twofold: a uniform near-white wash and NO
+  // discrete sparkle. The wash is fixed by the envMapIntensity drop (see the
+  // constructor); the sparkle is this term. ~0.7 m hash cells, each with its
+  // own normal jitter, so only the cells whose jittered reflection vector
+  // lands on the sun light up — that is what confines the glitter to a lobe
+  // around the sun azimuth instead of a field. Cells twinkle on individual
+  // phases (real glitter pops, it does not shimmer coherently) and the whole
+  // term fades before the cells go sub-pixel and would alias into noise;
+  // past that the low-roughness BRDF's own streak carries the sun path.
+  if ( uWSunDir.w > 0.002 ) {
+    float gVis = ( 1.0 - smoothstep( 250.0, 1500.0, wDist ) ) * ( 1.0 - foam );
+    if ( gVis > 0.004 ) {
+      vec3 gV = normalize( cameraPosition - vWWPos );
+      vec2 cid = floor( wxz * 1.45 );
+      float h1 = wHash_( cid );
+      float h2 = wHash_( cid + 31.7 );
+      float tw = 0.5 + 0.5 * sin( t * ( 2.0 + 2.8 * h2 ) + h1 * 41.0 );
+      float live = smoothstep( 0.55, 0.80, h1 ) * smoothstep( 0.30, 0.85, tw );
+      if ( live > 0.004 ) {
+        vec3 jN = normalize( vec3( wN.x + ( h1 - 0.5 ) * 0.36, wN.y, wN.z + ( h2 - 0.5 ) * 0.36 ) );
+        float ga = clamp( dot( reflect( -gV, jN ), uWSunDir.xyz ), 0.0, 1.0 );
+        gWGlint = uWSunCol * ( pow( ga, 320.0 ) * live * gVis * uWSunDir.w );
+      }
+    }
+  }
+
   // ── outputs ─────────────────────────────────────────────────────────────
   // Near roughness down 0.045 → 0.035 (calmer water = crisper sky mirror,
   // which is what keeps SHADOWED water reading as water — the fresnel-to-sky
@@ -1728,11 +1815,18 @@ export class HarbourWaterMaterial extends THREE.MeshStandardMaterial {
   constructor(p: HarbourWaterParams) {
     super({ color: 0xffffff, roughness: 0.05, metalness: 0, dithering: true });
     this.name = 'harbourWater';
-    // The sky is most of what water IS. Boosting the env term keeps shadowed
-    // water (the mountain shadow crosses the basin at 17.6 h) reading as a
-    // sky mirror instead of as dark leather: direct sun is shadowed there but
-    // the fresnel-to-sky reflection must not be.
-    this.envMapIntensity = 1.35;
+    // The sky is most of what water IS — but it must sit 1-2 stops BELOW the
+    // sky it mirrors, not at parity. The pass-04 review's single worst
+    // surface was this sheet clipping to near-white "ice": at 1.35 the
+    // grazing-angle fresnel handed the tone mapper MORE energy than the sky
+    // peak and the whole basin blew out. 0.42 is ~1.7 stops down; wave-slope
+    // micro-shadowing and multi-bounce on real water eat about that much.
+    // Shadowed water still reads as a sky mirror — dimmer, as photographs of
+    // the real harbour show it. The sun keeps its full-intensity path via the
+    // direct GGX streak and the glitter cells, which envMapIntensity does not
+    // touch — exactly the "dark water, bright sun lobe" split the review
+    // asked for.
+    this.envMapIntensity = 0.42;
 
     const tier = p.quality.tier;
     this.u = {
@@ -1743,14 +1837,24 @@ export class HarbourWaterMaterial extends THREE.MeshStandardMaterial {
       uWFarBlend: { value: new THREE.Vector2(p.farBlend0, p.farBlend1) },
       // x = sea level, y = time, z = chop gain (halved on low tier — fewer
       // shaded pixels resolve it anyway), w = distant roughness ceiling
-      // (0.14: high enough that the horizon sheet is anti-aliased sheen, low
-      // enough that the 17.6 h sun still draws one long glitter path on the
-      // south sea instead of a diffuse wash).
-      uWSea: { value: new THREE.Vector4(p.seaLevel, 0, tier === 'low' ? 0.55 : 1.0, 0.14) },
-      // Golden-hour Mediterranean: turquoise shallows to a deep sea blue.
-      // Linear-space; the sun path and the sky do the rest.
-      uWDeep: { value: new THREE.Color(0.012, 0.055, 0.095) },
+      // (0.19, up from 0.14: at a grazing golden-hour view the whole basin
+      // sits inside the stretched GGX sun lobe, and the wider ceiling drops
+      // the lobe's specular peak ~2x out there so the sheet dims while the
+      // glitter cells — emissive, unaffected — carry the discrete sparkle).
+      uWSea: { value: new THREE.Vector4(p.seaLevel, 0, tier === 'low' ? 0.55 : 1.0, 0.19) },
+      // Golden-hour Mediterranean: turquoise shallows to a deep blue-green.
+      // Linear-space; the sun path and the sky do the rest. Deep channel
+      // nudged green (0.095 → 0.080 blue, +green) — the review asked for
+      // "deep blue-green", and with the env mirror now 1.3 stops down the
+      // absorption colour actually shows through at steep view angles.
+      uWDeep: { value: new THREE.Color(0.012, 0.060, 0.080) },
       uWShallow: { value: new THREE.Color(0.055, 0.28, 0.26) },
+      // xyz = direction toward the sun, w = glitter gain. Terrain.update
+      // feeds this from EnvironmentState every frame; w carries the
+      // sun-above-horizon ramp and the cloud kill, so glitter dies at night
+      // and under overcast without any extra shader work.
+      uWSunDir: { value: new THREE.Vector4(0.4, 0.5, 0.3, 0) },
+      uWSunCol: { value: new THREE.Color(0, 0, 0) },
     };
     const u = this.u;
 
@@ -1768,7 +1872,29 @@ export class HarbourWaterMaterial extends THREE.MeshStandardMaterial {
         .replace('void main() {', `${GLSL_WATER}\nvoid main() {`)
         .replace('#include <map_fragment>', 'waterShade();\n\tdiffuseColor.rgb *= gWCol;')
         .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = gWRough;')
-        .replace('#include <normal_fragment_maps>', 'normal = gWNormalView;');
+        .replace('#include <normal_fragment_maps>', 'normal = gWNormalView;')
+        // Grazing discipline. Schlick's F90 = 1.0 says a flat dielectric
+        // mirrors 100 % of the horizon sky at glancing angles — but a chopped
+        // sea is not flat: wave-slope shadowing and inter-reflection eat
+        // roughly half the grazing energy (Ross et al.'s measured sea-surface
+        // reflectance), and the 12-station probe measured the sheet at p50
+        // luma 220/255 against the envMapIntensity drop alone. Scaling F90
+        // trims exactly the glancing lobe that whites the sheet while F0 —
+        // the steep-angle reflection that was already reading correctly —
+        // stays untouched. The sun's own mirror survives: the direct streak
+        // has the sun's full radiance behind it and the glitter cells are
+        // emissive.
+        .replace(
+          '#include <lights_physical_fragment>',
+          '#include <lights_physical_fragment>\n\tmaterial.specularF90 *= 0.34;',
+        )
+        // Glitter is emitted, not lit: each live cell is a micro-mirror of the
+        // sun itself, so its radiance must not be re-attenuated by the surface
+        // BRDF (which is tuned for the smooth sheet, not the sparkle facets).
+        .replace(
+          '#include <emissivemap_fragment>',
+          '#include <emissivemap_fragment>\n\ttotalEmissiveRadiance += gWGlint;',
+        );
     };
     this.customProgramCacheKey = () => 'harbourWater';
   }
@@ -1776,5 +1902,18 @@ export class HarbourWaterMaterial extends THREE.MeshStandardMaterial {
   /** Per-frame clock for the swell/foam animation. Allocation-free. */
   setTime(t: number) {
     (this.u.uWSea.value as THREE.Vector4).y = t;
+  }
+
+  /**
+   * Per-frame sun feed for the glitter cells. Gain ramps in over the first
+   * ~7° of solar altitude and dies under cloud — glitter is a clear-sky,
+   * sun-up phenomenon and must never print at night or in rain.
+   * Allocation-free.
+   */
+  setSun(dir: THREE.Vector3, color: THREE.Color, intensity: number, cloudCover: number) {
+    const d = this.u.uWSunDir.value as THREE.Vector4;
+    const up = Math.min(1, Math.max(0, (dir.y - 0.02) / 0.10));
+    d.set(dir.x, dir.y, dir.z, up * (1 - 0.85 * Math.min(1, Math.max(0, cloudCover))) * 2.2);
+    (this.u.uWSunCol.value as THREE.Color).copy(color).multiplyScalar(intensity);
   }
 }

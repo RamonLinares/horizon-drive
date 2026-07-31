@@ -1846,6 +1846,16 @@ export class RoadNetwork implements IRoadNetwork {
     // base and Monaco-pitch kerb stripes. False (uniform 0, shader unchanged)
     // on every venue that does not carry the optional `street` flag.
     this.mats.setStreet(this.venue.street === true);
+    // …and hands the tarmac the covered span (the tunnel bore) so the shader
+    // can retire the soil-wash edge bands and clamp the sodium-times-albedo
+    // chroma inside it — see `setBore` in roadMaterial.ts for the in-page
+    // measurements. `coveredS` is non-empty only on a venue with a 'Tunnel'
+    // element, so no shipped circuit ever takes this branch (and the shader
+    // block behind it is not even compiled there).
+    if (this.path.coveredS.length > 0) {
+      const b = this.path.coveredS[0];
+      this.mats.setBore(b.s0, b.s1);
+    }
     this.build();
 
     this.object.name = 'road';
