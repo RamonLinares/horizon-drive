@@ -2286,12 +2286,23 @@ export class RoadNetwork implements IRoadNetwork {
     // ground stays over the bore. `coveredS` is non-empty only on the street
     // venue's 'Tunnel' element, so on every shipped circuit no point gains the
     // field and Terrain's shipped path is untouched expression for expression.
+    // THE TERRAIN WINDOW IS NARROWER THAN THE PUBLISHED SPAN, and the inset is
+    // the portal cut. The corridor carve blends back to natural hillside at
+    // whatever station the skip begins, so with the skip starting exactly at
+    // the element boundary the hillside face crossed the bore INTERIOR ~1 m
+    // behind the portal (measured: terrain +2.8..3.8 m over the road at
+    // ds = −2, +9 m by ds = +2) and the mouth read as a blocked wall — the
+    // user-reported "side of a mountain". Grading PORTAL_CUT metres INTO each
+    // end carves an open notch through the head wall; Props' throat drape
+    // auto-retires via its poke gate, and physics/props still consume the
+    // FULL span through `coveredRanges()`, which is deliberately untouched.
+    const PORTAL_CUT = 10;
     const cov = this.path.coveredS;
     if (cov.length > 0) {
       for (const p of pts) {
         const sv = (p as THREE.Vector3 & Record<string, number>).s;
         for (const r of cov) {
-          if (sv >= r.s0 && sv <= r.s1) {
+          if (sv >= r.s0 + PORTAL_CUT && sv <= r.s1 - PORTAL_CUT) {
             (p as THREE.Vector3 & { covered?: boolean }).covered = true;
             break;
           }

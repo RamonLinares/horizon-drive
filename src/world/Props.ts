@@ -8382,6 +8382,14 @@ export class Props {
     const bs = this.merger.get('render');
     const off = this.streetOff;
     const glowB = new RawBuilder(1);
+    // The threshold battery builds into its OWN builder/material: its fixtures
+    // must read as lit lamps from 40 m outside the portal at daylight exposure,
+    // which needs roughly twice the chain's emissive drive — shared material,
+    // shared intensity, so it is a second mesh.
+    const glowT = new RawBuilder(1);
+    // The throat drape builds UNLIT (see the drape block): world-space
+    // coordinates, so it stays on the builder's identity matrix.
+    const drapeB = new RawBuilder(1);
     const warm = new THREE.Color(1, 1, 1);
 
     for (const rg of this.covered) {
@@ -8428,16 +8436,19 @@ export class Props {
           ? lerp(0.68, 1.12, clamp((pyv - 0.3) / 3.5, 0, 1))
           : lerp(1.12, 0.85, clamp((pyv - 3.8) / 1.7, 0, 1));
       }
-      // the throat: the first metres inside each mouth stay near-black, so
-      // from outside the opening reads as a DARK bore — the strongest
-      // "this is a hole, not a wall" cue on approach (live QA: the entrance
-      // read as "the side of a mountain") — before the pre-lit interior
-      // takes over.
+      // the throat: the first metres inside each mouth are dimmed, so from
+      // outside the opening reads as a bore in shadow rather than a sunlit
+      // wall (live QA: the entrance read as "the side of a mountain").
+      // 0.22-over-14m -> 0.5-over-8m (user report, pixels): with the portal
+      // architecture now reading, the near-black throat made the visible
+      // interior wall a featureless slab and the entry read as BLOCKED. The
+      // wall's panel detail must survive the throat so the mouth shows a
+      // receding surface; the "hole" cue is carried by the drape + soffit.
       sweep(bs, local, 0, local.length - 1, prof, norm, arc, 0, 0,
         (i, out) => {
           const sl = local[i].s;
           const dEnd = Math.min(sl, span - sl);
-          const kT = lerp(0.22, 1, clamp((dEnd - 1.5) / 14, 0, 1));
+          const kT = lerp(0.5, 1, clamp((dEnd - 1.0) / 8, 0, 1));
           return out.setRGB(0.70 * kT, 0.665 * kT, 0.62 * kT);
         }, undefined, false, shade,
         (i) => local[i].p.y, 1.3, 0.38);
@@ -8457,10 +8468,34 @@ export class Props {
       // and emitted double-sided so it stays opaque driven through from
       // either direction.
       {
-        const dark = new THREE.Color(0.10, 0.095, 0.09);
+        // NOT a lit near-black shroud any more. Two findings, both verified
+        // in pixels with colour-coded builds (user report "the interior reads
+        // as a flat murky tan PANEL"):
+        //   1. the drape fills virtually the whole arch — the terrain sheet
+        //      it covers crosses the bore interior from ~1 m behind the
+        //      portal face up past the crown, so the drape IS the mouth; and
+        //   2. the golden-hour sun shines horizontally THROUGH the arch onto
+        //      it, so in the lit 'render' bucket ANY albedo rendered as a
+        //      sunlit textured wall. A sunlit wall can never read as the
+        //      dark of a bore.
+        // So the skin is now an UNLIT dedicated mesh: its vertex colour is
+        // the final radiance — near-black murk at the crown, warming toward
+        // its foot as if the threshold lamps grazed it — immune to the sun,
+        // the flood wash and the bucket's masonry texture alike.
+        // Radiance, not albedo (the mesh is unlit), solved in pixels through
+        // dusk exposure x filmic shoulder x sRGB encode. The paint is a
+        // coarse continuation of the interior the skin occludes: a warm
+        // carriageway-glow wedge at its foot — brightest low and slightly
+        // toward the inside of the bore's right-hand curve, exactly where
+        // the real lamplit road disappears behind the headwall — dying by
+        // ~3.5 m up into near-black murk at the crown. Albedo-like 0.1+
+        // numbers here rendered as a BRIGHT tan sheet; keep these low.
+        const drapeC = new THREE.Color();
         const lim = wIn + 0.45;
-        const nS = 12, nX = 18;
-        bs.identity();
+        // 12x18 -> 20x30: the paint gradient above lives in per-cell colour,
+        // and at the coarse grid its steps read as banding across the mouth.
+        // Boot-time-only cost, ~600 extra quads per walled end.
+        const nS = 20, nX = 30;
         for (const [sEnd, dr] of [[rg.s0, 1], [rg.s1, -1]] as const) {
           // gate per end on a MEASURED intrusion just outside the mouth,
           // where the corridor is supposed to be carved open: the entrance
@@ -8508,15 +8543,29 @@ export class Props {
               const cell = [a, b, c, d];
               if (cell.every((q) => q.ty < q.ry - 0.3)) continue;
               if (cell.every((q) => q.ty > q.ry + crownIn + 0.4)) continue;
+              // height above the road datum drives the lamplight-to-murk
+              // gradient; the small deterministic tone break stops the skin
+              // reading as one continuous surface
+              const hAvg = (a.y + b.y + c.y + d.y - a.ry - b.ry - c.ry - d.ry) * 0.25;
+              const tone = 0.97 + 0.015 * ((iS * 7 + jX * 13) % 5) * 0.5;
+              const lxN = ((jX + 0.5) / nX) * 2 - 1;          // -1..1 across
+              const roadT = clamp(1 - hAvg / 3.4, 0, 1);
+              const lat = Math.exp(-(lxN - 0.18) * (lxN - 0.18) * 2.3);
+              const glow = roadT * roadT * (0.35 + 0.65 * lat);
+              drapeC.setRGB(
+                0.006 + 0.075 * glow,
+                0.0055 + 0.038 * glow,
+                0.005 + 0.011 * glow,
+              ).multiplyScalar(tone);
               // the reversed order (d,c,b,a) is the side seen from OUTSIDE
               // the mouth (verified in pixels: the other one curtained the
               // exit seen from inside) — that side always; the inside-facing
               // one only where the end is genuinely walled and driven through
-              bs.face(d.x, d.y, d.z, c.x, c.y, c.z, b.x, b.y, b.z,
-                a.x, a.y, a.z, 0, 0, 2, 2, dark);
+              drapeB.face(d.x, d.y, d.z, c.x, c.y, c.z, b.x, b.y, b.z,
+                a.x, a.y, a.z, 0, 0, 2, 2, drapeC);
               if (twoSided) {
-                bs.face(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z,
-                  d.x, d.y, d.z, 0, 0, 2, 2, dark);
+                drapeB.face(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z,
+                  d.x, d.y, d.z, 0, 0, 2, 2, drapeC);
               }
             }
           }
@@ -8542,6 +8591,30 @@ export class Props {
           reach: stepL * 1.9, spread: f.hw + 2.6,
           tanX: f.t.x, tanZ: f.t.z, power: 0.85,
         });
+      }
+
+      // ── THE THRESHOLD BATTERY (user report: "the first in-bore luminaires
+      // are two tiny dim dots"). The chain's first pair sits AT the mouth and
+      // the headwall drape hides everything deeper, so the approach saw two
+      // specks. Real portals run a denser, brighter threshold zone; two extra
+      // pairs hang under the arch REVEAL just outside each bore end — in
+      // front of the drape, so they are plainly visible through the arch from
+      // 40 m out — in the separate high-drive glowT material. Visual fixtures
+      // only: they deliberately publish NO flood emitters, because the bake's
+      // peak renormalisation would take overlapping threshold pools as the
+      // new peak and dim the whole in-bore cadence with them (the chain's
+      // first pool already spills its wash onto this stretch of road).
+      for (const [sEnd, dr] of [[rg.s0, 1], [rg.s1, -1]] as const) {
+        for (const dIn of [1.2, 2.4]) {
+          const f3 = this.exactAt(sEnd - dr * dIn);
+          const hy3 = f3.p.y + crownIn - 0.34;
+          for (const sd of [-1.45, 1.45]) {
+            const cx = f3.p.x + f3.r.x * sd, cz = f3.p.z + f3.r.z * sd;
+            this.basis(_m4, cx, hy3, cz, f3.t.x, 0, f3.t.z);
+            glowT.setMatrix(_m4);
+            glowT.box(0, -0.07, 0, 0.34, 0.15, 1.7, warm);
+          }
+        }
       }
 
       // ── BORE-WALL COLLIDERS (live QA). The in-bore armco publishes through
@@ -8582,6 +8655,49 @@ export class Props {
       mesh.receiveShadow = false;
       mesh.matrixAutoUpdate = false;
       mesh.name = 'props.tunnelLuminaires';
+      this.object.add(mesh);
+    }
+
+    if (!glowT.empty) {
+      const geo = glowT.geometry('props.tunnelGlowThreshold');
+      this.geos.push(geo);
+      // Same always-on sodium family as the chain, driven ~2x harder: these
+      // four pairs are what the APPROACH reads as "the tunnel is lit", against
+      // full daylight exposure rather than the bore-adapted one.
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0x141210, emissive: 0xffbe74, emissiveIntensity: 9.0,
+        roughness: 0.4, metalness: 0, vertexColors: true,
+      });
+      const envReg = this.ctx.env as unknown as { registerMaterial?: (m: THREE.Material) => void };
+      if (envReg && typeof envReg.registerMaterial === 'function') envReg.registerMaterial(mat);
+      this.mats.disposables.push(mat);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.matrixAutoUpdate = false;
+      mesh.name = 'props.tunnelThresholdLuminaires';
+      this.object.add(mesh);
+    }
+
+    if (!drapeB.empty) {
+      const geo = drapeB.geometry('props.tunnelDrape');
+      this.geos.push(geo);
+      // Unlit: the vertex colour IS the radiance (a bore's murk is an
+      // emission-free hole in the lighting, not a wall to be lit). NOT given
+      // the aerial-perspective patch, deliberately: the golden-hour marine
+      // haze in-scatters a beige veil per metre of depth, and 15-40 m of it
+      // on the one surface that must stay dark re-created the "murky tan
+      // panel" the user reported (measured: the unlit near-black skin came
+      // back ~(190,160,120) with the patch, night-dark without). The drape
+      // is only ever visible through an arch from well under ~100 m, where
+      // the haze term is negligible anyway.
+      const mat = new THREE.MeshBasicMaterial({ vertexColors: true });
+      this.mats.disposables.push(mat);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.matrixAutoUpdate = false;
+      mesh.name = 'props.tunnelDrape';
       this.object.add(mesh);
     }
   }

@@ -549,6 +549,12 @@ const floodUniforms: Record<string, THREE.IUniform> = {
   // so the streak branch compiles into the flood variant but never executes on
   // a stadium circuit.
   hdFloodTune: { value: new THREE.Vector4(FLOOD_LAT_SPAN, FLOOD_SPEC, 0, 0) },
+  // The CAMERA's own in-bore adaptation state, 0 = fully outside the bore,
+  // 1 = fully inside (always-on venue only; held at exactly 1 everywhere
+  // else, which makes every use below an exact identity). See the write in
+  // updateLights and the USER-REPORT block above hdFloodlight's return for
+  // why the term exists at all.
+  hdBoreView: { value: 1 },
 };
 
 /**
@@ -569,6 +575,7 @@ uniform vec4 hdFloodRect;
 uniform vec4 hdFloodY;
 uniform vec3 hdFloodTint;
 uniform vec4 hdFloodTune;
+uniform float hdBoreView;
 varying vec3 vHdFloodW;
 // In-bore occlusion of the shaded fragment, written by the flood injection at
 // opaque_fragment and read by aerialApply at tonemapping_fragment (Sky.ts,
@@ -600,7 +607,16 @@ vec3 hdFloodlight(vec3 albedo, vec3 nrmW, float rough, out float hdBoreOcc) {
   // while the bake's own spatial falloff fades it out through the portals.
   // hdFloodTune.w is 0 everywhere but the always-on venue, making this line
   // an exact IEEE identity on every incumbent.
-  hdBoreOcc = hdFloodTune.w * smoothstep(0.03, 0.20, e);
+  //
+  // hdBoreView (USER REPORT, measured at the entry portal): the occlusion
+  // was solved against the BORE-ADAPTED exposure, but the same suppressed
+  // fragments are also what an exterior camera sees THROUGH the mouth at
+  // full daylight exposure — where they rendered as a featureless murk and
+  // the tunnel read as blocked. When the camera is outside the bore the
+  // suppression is relaxed ~a stop (0.85 -> ~0.66 net), fading back to the
+  // calibrated value as the camera drives in and the adaptation solve takes
+  // over. hdBoreView is 1 off the always-on venue: exact identity.
+  hdBoreOcc = hdFloodTune.w * smoothstep(0.03, 0.20, e) * mix(0.88, 1.0, hdBoreView);
   // ── A PAIR OF LUMINAIRE LINES, NOT ONE MEAN DIRECTION ────────────────
   //
   // fl.zw is the road's ACROSS axis here (see the FLOOD MAP block). The rigs
@@ -726,7 +742,20 @@ vec3 hdFloodlight(vec3 albedo, vec3 nrmW, float rough, out float hdBoreOcc) {
     float tintLum = dot(hdFloodTint, vec3(0.2126, 0.7152, 0.0722));
     specStreak = streak * mix(vec3(1.0), vec3(tintLum) / max(hdFloodTint, vec3(1e-3)), 0.70);
   }
-  return (albedo * wrapd + vec3(spec) + specStreak) * e * hdFloodTint;
+  // USER REPORT ("no light pools on the visible interior road"): the pools
+  // are calibrated against the bore-adapted exposure, ~1 stop open of the
+  // exterior daylight metering — so seen THROUGH the mouth from outside they
+  // sat under the tone curve's toe and the visible interior road carried no
+  // legible wash at all. The exterior-view boost re-states the same pools at
+  // the unadapted exposure (x1.9 with the camera fully outside), fading to
+  // exactly 1 as the camera enters and the adaptation solve takes over.
+  // hdBoreView is held at 1 off the always-on venue: exact identity there.
+  // x4.2, measured twice: at x1.9 the visible interior road through the
+  // mouth metered rgb(48,28,2) — warm but under the toe, reading as black —
+  // and at x3.2 it reached ~rgb(70,34,2), legible but not yet the brightest
+  // surface in the mouth, which the lamp-lit carriageway must be.
+  return (albedo * wrapd + vec3(spec) + specStreak) * e * hdFloodTint
+       * mix(4.2, 1.0, hdBoreView);
 }
 #endif
 `;
@@ -1010,6 +1039,15 @@ export class Environment implements IEnvironment {
   private floodSize = 1;
   /** Irradiance under the camera this frame, in the same units as SUN_PEAK. */
   private floodHere = 0;
+  /**
+   * Smoothed camera in-bore state feeding `hdBoreView` (always-on venue only;
+   * 1 everywhere else). Smoothed because the raw `floodHere` sample carries
+   * the 12 m pool cadence, and an exterior-view boost that pulsed with every
+   * pool the car drives under would strobe the whole bore.
+   */
+  private boreView = 1;
+  /** dt of the current update(), for the boreView damp in updateLights. */
+  private frameDt = 0;
 
   private patchVisitor: (o: THREE.Object3D) => void;
   /** The exact `renderer.compile` we installed, so dispose only removes its own. */
@@ -1706,6 +1744,7 @@ export class Environment implements IEnvironment {
     this.evaluate(dt);
     const persp = camera as THREE.PerspectiveCamera;
     const cam = persp.isPerspectiveCamera ? persp : this.ctx.camera;
+    this.frameDt = dt;
     this.updateLights(cam);
     // Every atmosphere uniform is now solved, so bake the expensive sky. Runs
     // one subsystem before the camera rig moves; the offscreen frustum is
@@ -2579,6 +2618,23 @@ export class Environment implements IEnvironment {
     const boreDepth = this.floodAlways
       ? clamp(this.floodHere / (FLOOD_PEAK * TUNNEL_LEVEL), 0, 1)
       : 0;
+    // ── hdBoreView: the shader's exterior-view compensation state ────────
+    // (see the two USER-REPORT blocks in GLSL_FLOOD_PARS). The target
+    // saturates well below a pool's peak so the in-bore cadence (pools ~0.68
+    // of normalised depth, gaps ~0.08) reads as "inside" throughout, and the
+    // damp removes what ripple the gaps still leak. Snapped on `dirty` so a
+    // scripted setTimeOfDay probe frame is immediately correct. Held at
+    // exactly 1 on every venue without an always-on installation, keeping
+    // both shader uses exact identities there.
+    if (this.floodAlways) {
+      const bvTarget = smoothstep(0.015, 0.09, boreDepth);
+      this.boreView = this.dirty || this.frameDt <= 0
+        ? bvTarget
+        : damp(this.boreView, bvTarget, 1 / 0.45, this.frameDt);
+    } else {
+      this.boreView = 1;
+    }
+    floodUniforms.hdBoreView.value = this.boreView;
     this.ambientIrr =
       (lum(this.hemi.color.r, this.hemi.color.g, this.hemi.color.b) * dayHemi +
         skyL * 2.0 * this.ctx.scene.environmentIntensity) * (1 - 0.7 * boreDepth) +
