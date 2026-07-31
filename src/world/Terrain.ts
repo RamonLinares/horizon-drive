@@ -2454,6 +2454,353 @@ export class Terrain implements ITerrain {
     return S[j * this.res + i];
   }
 
+  // ═══════════════════════════════════════════════ cut and cover (seam 1b)
+
+  /**
+   * The pre-corridor heightfield, kept only when a covered span exists — i.e.
+   * only on the street venue. Null everywhere else, which is every incumbent.
+   */
+  private natH: Float32Array | null = null;
+  private lidMat: TerrainMaterial | null = null;
+  private lidMesh: THREE.Mesh | null = null;
+  private readonly lidTex: THREE.Texture[] = [];
+
+  /**
+   * Height of the hillside as it stood BEFORE the road corridor was graded.
+   * Falls back to the live surface when no snapshot was taken, so a caller can
+   * use it unconditionally. Same bicubic filter as `sampleHeight`.
+   */
+  naturalHeightAt(x: number, z: number): number {
+    const N = this.natH;
+    if (!N) return this.sampleHeight(x, z);
+    const RES = this.res, m = RES - 1;
+    const at = (i: number, j: number) =>
+      N[(j < 0 ? 0 : j > m ? m : j) * RES + (i < 0 ? 0 : i > m ? m : i)];
+    const gx = (x + EXTENT) * this.invCell, gz = (z + EXTENT) * this.invCell;
+    const ix = Math.floor(gx), iz = Math.floor(gz);
+    const fx = gx - ix, fz = gz - iz;
+    const r0 = cr(at(ix - 1, iz - 1), at(ix, iz - 1), at(ix + 1, iz - 1), at(ix + 2, iz - 1), fx);
+    const r1 = cr(at(ix - 1, iz), at(ix, iz), at(ix + 1, iz), at(ix + 2, iz), fx);
+    const r2 = cr(at(ix - 1, iz + 1), at(ix, iz + 1), at(ix + 1, iz + 1), at(ix + 2, iz + 1), fx);
+    const r3 = cr(at(ix - 1, iz + 2), at(ix, iz + 2), at(ix + 1, iz + 2), at(ix + 2, iz + 2), fx);
+    return cr(r0, r1, r2, r3, fz);
+  }
+
+  /**
+   * THE OVERBURDEN — the hill a cut-and-cover tunnel is buried in.
+   *
+   * ── WHY THIS EXISTS ──────────────────────────────────────────────────────
+   * A heightfield cannot have a hole in it. For four waves the Monte Carlo
+   * bore was covered by simply NOT grading the corridor there, which left the
+   * natural hillside standing over the road — and therefore crossing the road,
+   * because the graded corridor either side has to meet it. The crossing
+   * landed at the mouths and read to the player as a wall across both ends.
+   *
+   * So the corridor is now graded straight through (see `flattenCorridor`):
+   * the ground is below the carriageway from portal to portal and the road can
+   * never be interrupted. This method puts the hill back, as GEOMETRY: a
+   * single mesh, swept over the trench between the two portals, displaced by a
+   * local copy of the pre-grade heightfield and drawn with a second
+   * `TerrainMaterial` bound to that copy. It is not "a lid textured to look
+   * like the hill" — it IS the hill's own surface, through the same splat,
+   * triplanar, detail and aerial-perspective path the tile that used to be
+   * there went through, so it cannot mismatch the ground it grows out of.
+   *
+   * ── THE SHAPE ────────────────────────────────────────────────────────────
+   * Per cell, working from the snapshot:
+   *   1. start at the natural surface, minus a small sink that grows toward
+   *      the lateral edge so the skin dives cleanly UNDER the untouched ground
+   *      instead of grazing it (z-fighting) along the batter toe;
+   *   2. cap it near each portal — the cover thins to just over the arch at the
+   *      portal plane and climbs back to the natural hill over ~13 m, so the
+   *      whole end of the mass hides inside the portal's own face, roof slab
+   *      and wing walls. Without this the mass would end in a 13 m cliff at the
+   *      mouth, which is the artefact we are removing;
+   *   3. never below the graded ground (nothing is gained by burying it deeper,
+   *      and a deep fold would be a shadow-caster for no pixels);
+   *   4. never below the bore: a hard floor over the shell's own envelope, so
+   *      no combination of the above can ever expose the tunnel from above.
+   *
+   * Venue-gated by construction: nothing calls it without a covered span.
+   */
+  buildOverburden(
+    stations: ReadonlyArray<{
+      x: number; z: number; y: number; rx: number; rz: number; cap: number;
+    }>,
+    o: {
+      half: number; capFlat: number; capFall: number;
+      boreHalf: number; boreTop: number; boreTaper: number;
+    },
+  ): void {
+    if (this.lidMesh || stations.length < 4) return;
+    const cell = this.cell;
+
+    // ── 1. a LOCAL grid, aligned to the world heightfield lattice.
+    // TerrainMaterial's grid uniform carries one origin for both axes, so the
+    // patch is square; snapping the origin to a lattice line means the copy
+    // below is a copy, with no resampling and therefore no seam of its own.
+    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+    for (const s of stations) {
+      x0 = Math.min(x0, s.x); x1 = Math.max(x1, s.x);
+      z0 = Math.min(z0, s.z); z1 = Math.max(z1, s.z);
+    }
+    const pad = o.half + 8;
+    const oiRaw = Math.floor((Math.min(x0, z0) - pad + EXTENT) * this.invCell);
+    const oi = Math.max(0, oiRaw);
+    const org = -EXTENT + oi * cell;
+    const need = Math.max(x1, z1) + pad - org;
+    const pres = Math.min(this.res - oi, Math.ceil(need * this.invCell) + 3);
+    if (pres < 8) return;
+
+    const pcells = pres * pres;
+    const PH = new Float32Array(pcells);
+    const src = this.natH ?? this.heights;
+    for (let j = 0; j < pres; j++) {
+      const sRow = (oi + j) * this.res + oi;
+      PH.set(src.subarray(sRow, sRow + pres), j * pres);
+    }
+
+    // ── 2. nearest station per cell, then the four shaping rules.
+    // One pass over the polyline, same nearest-point-on-segment rasteriser the
+    // corridor grade uses; `bestD` keeps the winner so overlapping stations
+    // (the bore is curved) shape from the closest one rather than in turn.
+    const bestD = new Float32Array(pcells).fill(Infinity);
+    const tY = new Float32Array(pcells);
+    const tCap = new Float32Array(pcells);
+    const tLat = new Float32Array(pcells);
+    const reach = o.half;
+    const inv = this.invCell;
+    for (let s = 0; s + 1 < stations.length; s++) {
+      const a = stations[s], b = stations[s + 1];
+      const ex = b.x - a.x, ez = b.z - a.z;
+      const ll = ex * ex + ez * ez;
+      const i0 = Math.max(0, Math.floor((Math.min(a.x, b.x) - reach - org) * inv));
+      const i1 = Math.min(pres - 1, Math.ceil((Math.max(a.x, b.x) + reach - org) * inv));
+      const j0 = Math.max(0, Math.floor((Math.min(a.z, b.z) - reach - org) * inv));
+      const j1 = Math.min(pres - 1, Math.ceil((Math.max(a.z, b.z) + reach - org) * inv));
+      for (let j = j0; j <= j1; j++) {
+        const wz = org + j * cell, row = j * pres;
+        for (let i = i0; i <= i1; i++) {
+          const wx = org + i * cell;
+          let t = ll > 1e-9 ? ((wx - a.x) * ex + (wz - a.z) * ez) / ll : 0;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const dxp = wx - (a.x + ex * t), dzp = wz - (a.z + ez * t);
+          const dd = dxp * dxp + dzp * dzp;
+          const k = row + i;
+          if (dd >= bestD[k]) continue;
+          bestD[k] = dd;
+          tY[k] = a.y + (b.y - a.y) * t;
+          tCap[k] = a.cap + (b.cap - a.cap) * t;
+          // lateral distance from the centreline, unsigned: the shape is
+          // symmetric, so the sign the corridor grade needs is not needed here.
+          const rx = a.rx + (b.rx - a.rx) * t, rz = a.rz + (b.rz - a.rz) * t;
+          const rl = Math.hypot(rx, rz) || 1;
+          tLat[k] = Math.abs(((wx - a.x - ex * t) * rx + (wz - a.z - ez * t) * rz) / rl);
+        }
+      }
+    }
+
+    const sink0 = 0.16, sink1 = 0.86;
+    for (let k = 0; k < pcells; k++) {
+      if (bestD[k] === Infinity) continue;
+      const lat = tLat[k];
+      if (lat > o.half) continue;
+      const j = (k / pres) | 0, i = k - j * pres;
+      const gk = (oi + j) * this.res + (oi + i);
+      const graded = this.heights[gk];
+      const roadY = tY[k];
+      // (1) natural, sunk toward the edge so the skin passes under the
+      //     untouched ground rather than skimming it.
+      const sink = sink0 + (sink1 - sink0)
+        * smoothstep(o.half - 7, o.half - 1, lat);
+      let h = PH[k] - sink;
+      // (2) the portal cap. Flat over the bore, raked down laterally so the
+      //     mass tucks inside the portal's silhouette at the mouth.
+      const capL = tCap[k] - Math.max(0, lat - o.capFlat) * o.capFall;
+      // (4) computed first so the cap can never push the cover below it.
+      const floor = roadY + o.boreTop
+        * clamp((o.boreHalf + o.boreTaper - lat) / o.boreTaper, 0, 1);
+      const cap = Math.max(roadY + capL, floor);
+      if (h > cap) h = cap;
+      // (3) never below the ground it is meant to cover.
+      const under = graded - 0.40;
+      if (h < under) h = under;
+      if (h < floor) h = floor;
+      PH[k] = h;
+    }
+
+    // ── 3. derived channels for the patch: normals and curvature from the
+    // patch itself, corridor mask hard 0 (this is hillside, not graded verge).
+    const PD = new Uint8Array(pcells * 4);
+    const inv2 = 1 / (cell * cell);
+    for (let j = 0; j < pres; j++) {
+      const jm = j > 0 ? j - 1 : 0, jp = j < pres - 1 ? j + 1 : pres - 1;
+      const row = j * pres, rowM = jm * pres, rowP = jp * pres;
+      const invZ = 1 / ((jp - jm) * cell);
+      for (let i = 0; i < pres; i++) {
+        const im = i > 0 ? i - 1 : 0, ip = i < pres - 1 ? i + 1 : pres - 1;
+        const k = row + i, h = PH[k];
+        const gx = (PH[row + ip] - PH[row + im]) / ((ip - im) * cell);
+        const gz = (PH[rowP + i] - PH[rowM + i]) * invZ;
+        const lap = (PH[row + im] + PH[row + ip] + PH[rowM + i] + PH[rowP + i] - 4 * h) * inv2;
+        const k4 = k * 4;
+        const n = 1 / Math.sqrt(gx * gx + gz * gz + 1);
+        PD[k4] = encU(-gx * n, dith(i, j, 5171));
+        PD[k4 + 1] = encU(-gz * n, dith(i, j, 6217));
+        PD[k4 + 2] = encS(lap * cell * 20, dith(i, j, 7433));
+        PD[k4 + 3] = 0;
+      }
+    }
+
+    const hTex = new THREE.DataTexture(PH, pres, pres, THREE.RedFormat, THREE.FloatType);
+    hTex.magFilter = hTex.minFilter = THREE.NearestFilter;
+    hTex.wrapS = hTex.wrapT = THREE.ClampToEdgeWrapping;
+    hTex.generateMipmaps = false;
+    hTex.needsUpdate = true;
+    const dTex = new THREE.DataTexture(PD, pres, pres, THREE.RGBAFormat, THREE.UnsignedByteType);
+    dTex.magFilter = THREE.LinearFilter;
+    dTex.minFilter = THREE.LinearMipmapLinearFilter;
+    dTex.generateMipmaps = true;
+    dTex.wrapS = dTex.wrapT = THREE.ClampToEdgeWrapping;
+    dTex.anisotropy = this.ctx.quality.anisotropy;
+    dTex.needsUpdate = true;
+    // A hillside carries no venue paint. The trench under it is painted
+    // poured concrete so nothing plants there, and sharing the world overlay
+    // would drag that paint up onto the hill.
+    const sTex = new THREE.DataTexture(
+      new Uint8Array([0, 0, 0, 0]), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType,
+    );
+    sTex.needsUpdate = true;
+    this.lidTex.push(hTex, dTex, sTex);
+
+    this.lidMat = new TerrainMaterial({
+      heightTex: hTex, dataTex: dTex, surfTex: sTex,
+      biomeTex: this.biomeTex, farTex: this.farTex, farDataTex: this.farDataTex,
+      origin: org, cell, res: pres, extent: EXTENT,
+      farOrigin: FAR_ORIGIN, farCell: FAR_CELL, farRes: FAR_RES,
+      farBlend0: FAR_BLEND0, farBlend1: FAR_BLEND1,
+      quality: this.ctx.quality,
+      harbour: HARBOUR ? { seaLevel: HARBOUR.seaLevel } : undefined,
+    });
+    this.lidMat.setSkirt(this.skirtMin, this.skirtFrac);
+    this.lidMat.setLod(-ROOT * 0.5, 1);
+    const env = this.ctx.env as unknown as
+      { registerMaterial?: (m: THREE.Material) => void } | null;
+    if (env && typeof env.registerMaterial === 'function') env.registerMaterial(this.lidMat);
+
+    // ── 4. the sheet. Vertices carry world XZ with y = 0 and an identity model
+    // matrix, which is exactly the contract `beginVertex` assumes for a tile
+    // (unit scale ⇒ no geomorph, object space ⇒ world space). Skirt rings on
+    // all four borders: deep at the two ENDS, where the mass is cut off at the
+    // portal plane and a hollow could be seen under it through the arch, and
+    // shallow along the flanks, where it only has to close a hairline.
+    const nS = stations.length - 1;
+    const latStep = 1.6;
+    const nL = Math.max(4, Math.round((o.half * 2) / latStep));
+    const vcount = (nS + 1) * (nL + 1);
+    const pos = new Float32Array(vcount * 3);
+    const uv = new Float32Array(vcount * 2);
+    const skirt = new Float32Array(vcount);
+    for (let i = 0; i <= nS; i++) {
+      const st = stations[Math.min(i, stations.length - 1)];
+      const rl = Math.hypot(st.rx, st.rz) || 1;
+      const ux = st.rx / rl, uz = st.rz / rl;
+      for (let j = 0; j <= nL; j++) {
+        const lat = -o.half + (2 * o.half * j) / nL;
+        const v = (i * (nL + 1) + j) * 3;
+        pos[v] = st.x + ux * lat;
+        pos[v + 1] = 0;
+        pos[v + 2] = st.z + uz * lat;
+        const t = i * (nL + 1) + j;
+        uv[t * 2] = j / nL;
+        uv[t * 2 + 1] = i / nS;
+      }
+    }
+    const idx: number[] = [];
+    // WINDING. The lattice runs (i = along the bore) x (j = along `right`), and
+    // right = cross(tangent, up), so (c−a)x(b−a) = tangent x right = −up: the
+    // naive order faces the sheet at the ground and every triangle of it is
+    // back-face culled (measured — the first build of this showed the bore open
+    // to the sky from an orbit). Swapped, the mass faces the world.
+    for (let i = 0; i < nS; i++) {
+      for (let j = 0; j < nL; j++) {
+        const a = i * (nL + 1) + j, b = a + 1, c = a + nL + 1, d = c + 1;
+        idx.push(a, b, c, b, d, c);
+      }
+    }
+    // border skirts: duplicate the edge ring, hang it, stitch it on.
+    const extraP: number[] = [], extraU: number[] = [], extraS: number[] = [];
+    const dup = (v: number, drop: number) => {
+      const n = vcount + extraS.length;
+      extraP.push(pos[v * 3], 0, pos[v * 3 + 2]);
+      extraU.push(uv[v * 2], uv[v * 2 + 1]);
+      extraS.push(drop);
+      return n;
+    };
+    const SK_SIDE = 5;
+    const edge = (
+      get: (t: number) => number, n: number, drop: (t: number) => number, flip: boolean,
+    ) => {
+      let prev = -1, prevD = -1;
+      for (let t = 0; t <= n; t++) {
+        const v = get(t), d = dup(v, drop(t));
+        if (prev >= 0) {
+          if (flip) idx.push(prev, prevD, v, v, prevD, d);
+          else idx.push(prev, v, prevD, v, d, prevD);
+        }
+        prev = v; prevD = d;
+      }
+    };
+    // THE END SKIRT MUST NOT CROSS THE BORE. It closes the wedge of hollow
+    // between the mass and the ground at the portal plane — but a ring hung
+    // across the full width would hang straight down THROUGH the arch, which
+    // is the wall this whole wave exists to delete. Zero over the shell,
+    // ramping in outside it, where the portal's wing walls are.
+    const endDrop = (t: number) => {
+      const lat = Math.abs(-o.half + (2 * o.half * t) / nL);
+      return 6 * clamp((lat - o.boreHalf - 1.5) / 3, 0, 1);
+    };
+    const side = () => SK_SIDE;
+    edge((t) => t, nL, endDrop, true);                                 // s0 end
+    edge((t) => nS * (nL + 1) + t, nL, endDrop, false);                // s1 end
+    edge((t) => t * (nL + 1), nS, side, false);                        // -lat flank
+    edge((t) => t * (nL + 1) + nL, nS, side, true);                    // +lat flank
+
+    const allP = new Float32Array(pos.length + extraP.length);
+    allP.set(pos); allP.set(extraP, pos.length);
+    const allU = new Float32Array(uv.length + extraU.length);
+    allU.set(uv); allU.set(extraU, uv.length);
+    const allS = new Float32Array(vcount + extraS.length);
+    allS.set(skirt); allS.set(extraS, vcount);
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(allP, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(allU, 2));
+    geo.setAttribute('aSkirt', new THREE.BufferAttribute(allS, 1));
+    // Up, not zero: the splat replaces the shading normal from the data texture
+    // in the fragment shader, but a zero vertex normal still normalizes to NaN
+    // on the way through three's vertex chain.
+    const nrm = new Float32Array(allP.length);
+    for (let v = 1; v < nrm.length; v += 3) nrm[v] = 1;
+    geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+    geo.setIndex(idx);
+    geo.name = 'terrain.overburden';
+
+    const mesh = new THREE.Mesh(geo, this.lidMat);
+    // Y comes from the height texture in the vertex shader, so the geometry's
+    // own bounds are a flat sheet and three would cull the mass the moment the
+    // camera looked up at it. The whole thing is one draw next to the road.
+    mesh.frustumCulled = false;
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    mesh.castShadow = this.castShadows;
+    mesh.receiveShadow = true;
+    mesh.customDepthMaterial = this.lidMat.depth;
+    mesh.name = 'terrain.overburden';
+    this.object.add(mesh);
+    this.lidMesh = mesh;
+  }
+
   /**
    * Grade a smooth corridor along `points` (see the header block).
    * Idempotent-ish and designed to be called exactly once, at boot.
@@ -2533,9 +2880,15 @@ export class Terrain implements ITerrain {
     // (contract seam 1), so on every incumbent layout `hasCov` is false, no
     // extra arrays exist, and every expression below collapses to the shipped
     // one — the same invariance argument, and probe97 is the referee again.
-    // Where a station IS covered, the grade-to-road write and the corridor-mask
-    // write are both SKIPPED (feathered across the portal transition), so
-    // natural ground stays over the bore.
+    //
+    // WHAT THE FLAG MEANS CHANGED IN WAVE 8. It used to SKIP the grade so
+    // natural ground stayed over the bore; that is what put a 2.7 m terrain
+    // cliff across the carriageway at both mouths. The corridor is now graded
+    // through the covered span like any other, and the flag instead (a) takes
+    // a snapshot of the pre-grade surface for `buildOverburden` to rebuild the
+    // hill as geometry, (b) keeps the excavation roughness off the trench
+    // batter so the lid's edge lands exactly on the ground it was copied from,
+    // and (c) marks the trench as authored ground so nothing plants in it.
     let hasCov = false;
     for (const p of points) {
       if ((p as EnvPoint).covered === true) { hasCov = true; break; }
@@ -2677,6 +3030,23 @@ export class Terrain implements ITerrain {
       }
     }
 
+    // ── CUT AND COVER: the natural surface, snapshotted before the grade.
+    //
+    // Wave-8 structural fix. The covered span used to be SKIPPED here so the
+    // hillside stayed over the bore; a heightfield cannot be holed, so the
+    // hillside had to cross the bore envelope somewhere, and it crossed it at
+    // the mouths — a 2.7 m cliff straight across the carriageway that four
+    // dressing passes failed to hide (see RoadNetwork.gradeTerrain). The
+    // corridor is now graded CONTINUOUSLY from portal to portal: the ground is
+    // always below the road, and the road connects to the outside with nothing
+    // in between. What used to be terrain over the bore is rebuilt as an
+    // OVERBURDEN LID (`buildOverburden`) — the same splat material displaced by
+    // this snapshot — so from outside the hill is still there.
+    //
+    // `hasCov` is false on every incumbent layout, so no copy is taken and the
+    // loop below is expression-for-expression the one that shipped.
+    if (hasCov) this.natH = Float32Array.from(H);
+
     /** Bench crossfall, fraction. Run-off drains; a level 55 m apron does not. */
     const RUNOFF_FALL = 0.02;
     const R2 = R * R;
@@ -2685,11 +3055,14 @@ export class Terrain implements ITerrain {
       const Rk = variable ? W + falloff : R;
       const M = variable ? tgtM![k] : halfWidth;
       if (bestD[k] >= (variable ? Rk * Rk : R2)) continue;
-      // Covered station (tunnel bore): natural ground stays. `cov` is exactly
-      // 0 on every layout that never writes the flag, and the two guarded
-      // expressions below then reduce to the shipped ones.
+      // Covered fraction of the winning station. `cov` is exactly 0 on every
+      // layout that never writes the flag, and every guarded expression below
+      // then reduces to the shipped one. It no longer gates the GRADE — see
+      // the cut-and-cover note above — it only keeps the excavation roughness
+      // off the trench batter, so the lid's outer edge lands on ground that is
+      // exactly the surface it was snapshotted from, and marks the trench as
+      // authored ground so nothing plants inside the hill.
       const cov = tgtC ? (tgtC[k] < 0 ? 0 : tgtC[k] > 1 ? 1 : tgtC[k]) : 0;
-      if (cov >= 0.999) continue;
       const d = Math.sqrt(bestD[k]);
       const j = (k / RES) | 0, i = k - j * RES;
       const wx = -EXTENT + i * cell, wz = -EXTENT + j * cell;
@@ -2733,8 +3106,7 @@ export class Terrain implements ITerrain {
       // 2 % over a 55 m apron is 1.1 m. The eye reads that as flat; water does
       // not, and a 55 m dead-level table reads as a car park.
       const fall = variable ? (Math.min(d, W) - halfWidth) * RUNOFF_FALL : 0;
-      const wgc = cov > 0 ? wg * (1 - cov) : wg;
-      H[k] += (tgtY[k] - CORRIDOR_DROP - (fall > 0 ? fall : 0) - H[k]) * wgc;
+      H[k] += (tgtY[k] - CORRIDOR_DROP - (fall > 0 ? fall : 0) - H[k]) * wg;
       // Excavation roughness on the batter only, held well clear of the built
       // ribbon (t > ~0.25 is at least 3 m outside the outer verge edge) so it
       // can never lift terrain into the roadway.
@@ -2751,10 +3123,22 @@ export class Terrain implements ITerrain {
       // mask keeps the road's own verge width while the BENCH goes wide.
       // `M` is `halfWidth` on the scalar path, so this is unchanged there.
       const Mw = variable ? Math.max(M + 2, (M + falloff) * fb) : Rw;
-      const mask = cov > 0
-        ? Math.round(255 * (1 - smoothstep(M * 0.6, Mw * 0.94, d)) * (1 - cov))
-        : Math.round(255 * (1 - smoothstep(M * 0.6, Mw * 0.94, d)));
+      const mask = Math.round(255 * (1 - smoothstep(M * 0.6, Mw * 0.94, d)));
       if (mask > D[ai]) D[ai] = mask;
+      // ── the trench is AUTHORED GROUND, out to the toe.
+      //
+      // Everything the lid covers is inside the hill. Scatter's only gate on
+      // "do not plant here" is `paintedAt` (the venue surface overlay), and the
+      // corridor mask above narrows to nothing well inside the toe — which
+      // would leave a 10 m annulus of trench batter free to grow an 11 m tree
+      // straight out through the hillside. Marking the whole graded footprint
+      // of a covered station as poured concrete (code 4, the family the street
+      // bench already uses) closes it. Never runs on a layout without a
+      // covered span, and everything it paints is under the lid.
+      if (cov > 0.5) {
+        if (!this.surf) this.surf = new Uint8Array(cells);
+        this.surf[k] = 4;
+      }
     }
 
     // ── street venue: the graded bench is CITY pavement, not a dirt verge ──
@@ -2765,8 +3149,8 @@ export class Terrain implements ITerrain {
     // review read it as "bare dirt dunes between road and buildings".
     // Existing paint (the quay band) is respected, RoadNetwork's later
     // `paintSurface` calls overwrite where they overlap (sealed run-off wins
-    // at the tarmac edge), and covered (tunnel) stations already scaled
-    // their mask by (1 − cov), so the bore keeps natural ground. The shader
+    // at the tarmac edge), and the covered span painted its whole graded
+    // footprint above (it is inside the hill, under the lid). The shader
     // side of the same fix (`pave` in terrainShade) feathers the rim below
     // this threshold. Venue-gated: HARBOUR is null on every incumbent
     // circuit, nothing here runs there, and probe97's arrays are untouched.
@@ -2793,6 +3177,10 @@ export class Terrain implements ITerrain {
     const rain = this.ctx.env ? this.ctx.env.state.rain : 0;
     this.wet = damp(this.wet, rain, rain > this.wet ? 0.65 : 0.075, dt);
     this.material.setWeather(rain, this.wet, this.ctx.time);
+    // The overburden is the same surface through the same material; it has to
+    // soak and dry with the hill it grows out of or the tunnel roof would stay
+    // dry in the rain. Null on every layout without a covered span.
+    if (this.lidMat) this.lidMat.setWeather(rain, this.wet, this.ctx.time);
     if (this.waterMat) {
       this.waterMat.setTime(this.ctx.time);
       // Sun feed for the glitter cells — direction, colour and the
@@ -2986,5 +3374,14 @@ export class Terrain implements ITerrain {
     }
     this.waterMeshes.length = 0;
     if (this.waterMat) { this.waterMat.dispose(); this.waterMat = null; }
+    if (this.lidMesh) {
+      this.object.remove(this.lidMesh);
+      this.lidMesh.geometry.dispose();
+      this.lidMesh = null;
+    }
+    if (this.lidMat) { this.lidMat.dispose(); this.lidMat = null; }
+    for (const t of this.lidTex) t.dispose();
+    this.lidTex.length = 0;
+    this.natH = null;
   }
 }

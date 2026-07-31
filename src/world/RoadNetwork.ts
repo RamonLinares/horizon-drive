@@ -2281,23 +2281,33 @@ export class RoadNetwork implements IRoadNetwork {
     //
     // Every corridor point whose station lies inside a covered span is marked
     // `covered: true` before the points are handed to `flattenCorridor`.
-    // Terrain checks the field by PRESENCE, exactly as it checks `envelope`,
-    // and skips the grade-to-road and corridor-mask write there so natural
-    // ground stays over the bore. `coveredS` is non-empty only on the street
-    // venue's 'Tunnel' element, so on every shipped circuit no point gains the
-    // field and Terrain's shipped path is untouched expression for expression.
-    // THE SKIP WINDOW IS THE FULL SPAN, AND A "PORTAL CUT" INSET WAS TRIED
-    // AND REVERTED — read this before re-trying it. A heightfield cannot be
-    // holed, so the natural hillside must cross the bore's interior heights
-    // SOMEWHERE; the only choice is where. With the skip starting at the
-    // element boundary the crossing sits at the mouth, in the bore's own
-    // murk, where Props' unlit throat drape covers it (pixel-verified
-    // reading as an open, lit interior). Insetting the skip by 10 m moved
-    // the crossing 10-26 m INSIDE the bore — past the drape's span, lit by
-    // the low sun straight through the arch — and the user immediately
-    // reported a striped wall "visible from outside, invisible from
-    // inside": sunlit terrain strata, exactly the artefact the drape
-    // exists to hide, now standing where nothing hides it.
+    // Terrain checks the field by PRESENCE, exactly as it checks `envelope`.
+    // `coveredS` is non-empty only on the street venue's 'Tunnel' element, so
+    // on every shipped circuit no point gains the field and Terrain's shipped
+    // path is untouched expression for expression.
+    //
+    // ── WHAT THE FLAG DOES, AND THE THREE THINGS THAT DID NOT WORK ─────────
+    // A heightfield cannot be holed. As long as the grade was SKIPPED here,
+    // natural ground stood over the bore and therefore had to cross the bore
+    // envelope somewhere; the only choice was where, and every choice was a
+    // wall on the player's screen:
+    //   (a) skip the full span → the crossing sits at the two mouths: a
+    //       measured 2.7 m cliff straight across the carriageway. Props hid it
+    //       behind an opaque unlit "throat drape"; four dressing passes later
+    //       the user still reported the entry "blocked" and the exit "not
+    //       connected with the outside".
+    //   (b) inset the skip 10 m ("portal cut") → the crossing moved 10-26 m
+    //       INSIDE the bore where the low sun lit it through the arch, and
+    //       read as a striped wall visible only from outside. Reverted.
+    //   (c) repaint/relight the drape → still a wall, because it IS one.
+    // WAVE 8 STOPPED SKIPPING. The corridor is graded through the covered span
+    // like any other stretch of road, so the ground is below the carriageway
+    // from portal to portal and nothing can ever cross it. The flag now tells
+    // Terrain to snapshot the pre-grade hillside, keep the excavation
+    // roughness off the trench batter and mark the trench as authored ground;
+    // Props then hands `Terrain.buildOverburden` the bore and portal envelope
+    // and the hill is rebuilt over the trench as geometry. Do not reinstate
+    // the skip: it is the bug, not the fix.
     const cov = this.path.coveredS;
     if (cov.length > 0) {
       for (const p of pts) {

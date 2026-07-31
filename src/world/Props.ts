@@ -8387,9 +8387,6 @@ export class Props {
     // which needs roughly twice the chain's emissive drive — shared material,
     // shared intensity, so it is a second mesh.
     const glowT = new RawBuilder(1);
-    // The throat drape builds UNLIT (see the drape block): world-space
-    // coordinates, so it stays on the builder's identity matrix.
-    const drapeB = new RawBuilder(1);
     const warm = new THREE.Color(1, 1, 1);
 
     for (const rg of this.covered) {
@@ -8456,119 +8453,58 @@ export class Props {
       this.tunnelPortal(rg.s0, -1, wIn, spring, crownIn, wOut, glowB, warm);
       this.tunnelPortal(rg.s1, 1, wIn, spring, crownIn, wOut, glowB, warm);
 
-      // ── THE THROAT DRAPE (live QA: "the side of a mountain across the
-      // opening"). The terrain sheet is not carved at the mouth: its surface
-      // crosses the bore interior as a rising ramp through the first metres
-      // of each span, and from the approach that ramp — in terrain's strata
-      // material — is what fills the arch. Terrain is not this file's to cut,
-      // so, the way a real portal's soffit is blackened, an opaque near-black
-      // skin is draped 7 cm OVER the intruding sheet, strictly inside the
-      // arch: the mountainside reads as the dark of the bore. Clamped under
-      // the road where the terrain dips and under the crown where it climbs,
-      // and emitted double-sided so it stays opaque driven through from
-      // either direction.
+      // ── THE OVERBURDEN (wave 8, cut-and-cover). The throat drape that used
+      // to live here is GONE, and so is the reason for it. Terrain no longer
+      // skips the corridor grade over the bore: the trench is cut straight
+      // through, the ground is below the carriageway from portal to portal,
+      // and nothing crosses the road at either mouth. What that removes from
+      // the world — the hillside the tunnel passes through — is put back as
+      // geometry by `Terrain.buildOverburden`, which sweeps a skin over the
+      // trench displaced by a snapshot of the pre-grade heightfield and draws
+      // it with a second TerrainMaterial. This file owns the SHAPE of it,
+      // because this file owns the bore and the portals it has to fit:
+      //
+      //   boreHalf/boreTop  the shell's own envelope — a hard floor the skin
+      //                     can never sink below, so the bore cannot surface;
+      //   cap               how thin the cover is allowed to be. At the portal
+      //                     plane it is just over the arch and RAKED DOWN
+      //                     laterally (capFall), so the whole end of the mass
+      //                     stands inside the portal face's silhouette
+      //                     (half-width `W = wOut + 5`, height `H = crA + 3`)
+      //                     and behind its roof slab; it then climbs at
+      //                     `capSlope` back to the natural hill over ~13 m.
+      //   half              out to undisturbed ground, well past the corridor
+      //                     batter's toe, so the skin's edge dies under
+      //                     terrain that was never touched.
       {
-        // NOT a lit near-black shroud any more. Two findings, both verified
-        // in pixels with colour-coded builds (user report "the interior reads
-        // as a flat murky tan PANEL"):
-        //   1. the drape fills virtually the whole arch — the terrain sheet
-        //      it covers crosses the bore interior from ~1 m behind the
-        //      portal face up past the crown, so the drape IS the mouth; and
-        //   2. the golden-hour sun shines horizontally THROUGH the arch onto
-        //      it, so in the lit 'render' bucket ANY albedo rendered as a
-        //      sunlit textured wall. A sunlit wall can never read as the
-        //      dark of a bore.
-        // So the skin is now an UNLIT dedicated mesh: its vertex colour is
-        // the final radiance — near-black murk at the crown, warming toward
-        // its foot as if the threshold lamps grazed it — immune to the sun,
-        // the flood wash and the bucket's masonry texture alike.
-        // Radiance, not albedo (the mesh is unlit), solved in pixels through
-        // dusk exposure x filmic shoulder x sRGB encode. The paint is a
-        // coarse continuation of the interior the skin occludes: a warm
-        // carriageway-glow wedge at its foot — brightest low and slightly
-        // toward the inside of the bore's right-hand curve, exactly where
-        // the real lamplit road disappears behind the headwall — dying by
-        // ~3.5 m up into near-black murk at the crown. Albedo-like 0.1+
-        // numbers here rendered as a BRIGHT tan sheet; keep these low.
-        const drapeC = new THREE.Color();
-        const lim = wIn + 0.45;
-        // 12x18 -> 20x30: the paint gradient above lives in per-cell colour,
-        // and at the coarse grid its steps read as banding across the mouth.
-        // Boot-time-only cost, ~600 extra quads per walled end.
-        const nS = 20, nX = 30;
-        for (const [sEnd, dr] of [[rg.s0, 1], [rg.s1, -1]] as const) {
-          // gate per end on a MEASURED intrusion just outside the mouth,
-          // where the corridor is supposed to be carved open: the entrance
-          // headwall trips this, an end whose ground truly falls away (the
-          // harbour-side exit) must not get a curtain it never had
-          const fG = this.exactAt(sEnd - dr * 2);
-          let poke = -1e9;
-          for (const lx of [-4, 0, 4]) {
-            const tG = this.terrainAt(fG.p.x + fG.r.x * lx, fG.p.z + fG.r.z * lx);
-            poke = Math.max(poke, tG - fG.p.y);
+        const terr = this.ctx.terrain as unknown as {
+          buildOverburden?: (
+            st: Array<{ x: number; z: number; y: number; rx: number; rz: number; cap: number }>,
+            o: { half: number; capFlat: number; capFall: number;
+                 boreHalf: number; boreTop: number; boreTaper: number },
+          ) => void;
+        };
+        if (typeof terr.buildOverburden === 'function') {
+          const capBase = crownOut + 1.7, capSlope = 0.6;
+          const nOB = Math.max(8, Math.ceil(span / 2));
+          const st: Array<{ x: number; z: number; y: number; rx: number; rz: number; cap: number }> = [];
+          for (let k = 0; k <= nOB; k++) {
+            const sv = rg.s0 + (span * k) / nOB;
+            const f = this.exactAt(sv);
+            const dIn = Math.min(sv - rg.s0, rg.s1 - sv);
+            st.push({
+              x: f.p.x, z: f.p.z, y: f.p.y, rx: f.r.x, rz: f.r.z,
+              cap: Math.min(400, capBase + Math.max(0, dIn) * capSlope),
+            });
           }
-          // the terrain sheet is single-sided: its top face is what intrudes.
-          // An end with a real headwall OUTSIDE the mouth (the entrance ramp)
-          // gets a two-sided drape — it is driven through. An end open at the
-          // threshold still shows the sheet's sunlit top INSIDE the bore from
-          // outside, so it gets the top-facing winding only; adding the
-          // underside there curtained an exit that was visually open.
-          const twoSided = poke >= 1.2;
-          const sA = sEnd - dr * 4.8, sB = sEnd + dr * 5.0;
-          // grid rows share frames: precompute one frame per row, then plain
-          // number triples per corner (exactAt reuses scratch state, so
-          // nothing may be held across calls by reference)
-          const rows: { x: number; y: number; z: number; ty: number; ry: number }[][] = [];
-          for (let iS = 0; iS <= nS; iS++) {
-            const fD = this.exactAt(sA + ((sB - sA) * iS) / nS);
-            const row: { x: number; y: number; z: number; ty: number; ry: number }[] = [];
-            for (let jX = 0; jX <= nX; jX++) {
-              const lx = -lim + (2 * lim * jX) / nX;
-              const px = fD.p.x + fD.r.x * lx, pz = fD.p.z + fD.r.z * lx;
-              const ty = this.terrainAt(px, pz) + 0.28;
-              row.push({ x: px,
-                y: clamp(ty, fD.p.y - 0.35, fD.p.y + crownIn - 0.15),
-                z: pz, ty, ry: fD.p.y });
-            }
-            rows.push(row);
-          }
-          for (let iS = 0; iS < nS; iS++) {
-            for (let jX = 0; jX < nX; jX++) {
-              const a = rows[iS][jX], b = rows[iS][jX + 1];
-              const c = rows[iS + 1][jX + 1], d = rows[iS + 1][jX];
-              // only where the sheet truly crosses the visible bore: cells
-              // wholly below the road are buried, cells wholly above the
-              // crown are behind the shell — draping either would wall the
-              // opening (the exit read as a black curtain from inside)
-              const cell = [a, b, c, d];
-              if (cell.every((q) => q.ty < q.ry - 0.3)) continue;
-              if (cell.every((q) => q.ty > q.ry + crownIn + 0.4)) continue;
-              // height above the road datum drives the lamplight-to-murk
-              // gradient; the small deterministic tone break stops the skin
-              // reading as one continuous surface
-              const hAvg = (a.y + b.y + c.y + d.y - a.ry - b.ry - c.ry - d.ry) * 0.25;
-              const tone = 0.97 + 0.015 * ((iS * 7 + jX * 13) % 5) * 0.5;
-              const lxN = ((jX + 0.5) / nX) * 2 - 1;          // -1..1 across
-              const roadT = clamp(1 - hAvg / 3.4, 0, 1);
-              const lat = Math.exp(-(lxN - 0.18) * (lxN - 0.18) * 2.3);
-              const glow = roadT * roadT * (0.35 + 0.65 * lat);
-              drapeC.setRGB(
-                0.006 + 0.075 * glow,
-                0.0055 + 0.038 * glow,
-                0.005 + 0.011 * glow,
-              ).multiplyScalar(tone);
-              // the reversed order (d,c,b,a) is the side seen from OUTSIDE
-              // the mouth (verified in pixels: the other one curtained the
-              // exit seen from inside) — that side always; the inside-facing
-              // one only where the end is genuinely walled and driven through
-              drapeB.face(d.x, d.y, d.z, c.x, c.y, c.z, b.x, b.y, b.z,
-                a.x, a.y, a.z, 0, 0, 2, 2, drapeC);
-              if (twoSided) {
-                drapeB.face(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z,
-                  d.x, d.y, d.z, 0, 0, 2, 2, drapeC);
-              }
-            }
-          }
+          terr.buildOverburden(st, {
+            half: 40,
+            capFlat: wOut + 1.2,
+            capFall: 1.3,
+            boreHalf: wOut + 0.6,
+            boreTop: crownOut + 0.9,
+            boreTaper: 4,
+          });
         }
       }
 
@@ -8679,27 +8615,6 @@ export class Props {
       this.object.add(mesh);
     }
 
-    if (!drapeB.empty) {
-      const geo = drapeB.geometry('props.tunnelDrape');
-      this.geos.push(geo);
-      // Unlit: the vertex colour IS the radiance (a bore's murk is an
-      // emission-free hole in the lighting, not a wall to be lit). NOT given
-      // the aerial-perspective patch, deliberately: the golden-hour marine
-      // haze in-scatters a beige veil per metre of depth, and 15-40 m of it
-      // on the one surface that must stay dark re-created the "murky tan
-      // panel" the user reported (measured: the unlit near-black skin came
-      // back ~(190,160,120) with the patch, night-dark without). The drape
-      // is only ever visible through an arch from well under ~100 m, where
-      // the haze term is negligible anyway.
-      const mat = new THREE.MeshBasicMaterial({ vertexColors: true });
-      this.mats.disposables.push(mat);
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.castShadow = false;
-      mesh.receiveShadow = false;
-      mesh.matrixAutoUpdate = false;
-      mesh.name = 'props.tunnelDrape';
-      this.object.add(mesh);
-    }
   }
 
   /**

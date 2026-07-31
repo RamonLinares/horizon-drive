@@ -1629,7 +1629,21 @@ export class Environment implements IEnvironment {
     let headAbove = 0;
     for (const m of masts) headAbove += m.headY - m.roadY;
     headAbove /= masts.length;
-    (floodUniforms.hdFloodY.value as THREE.Vector4).set(minY, ySpan, headAbove, headAbove * 0.9);
+    // ── AND A TUNNEL HAS A ROOF ON IT (always-on venue only).
+    //
+    // A stadium's rigs light everything under them and then some, so the fade
+    // above the heads is generously wide. A bore's luminaires hang a few
+    // centimetres under the soffit and light NOTHING above it — there is rock
+    // up there. With the stadium fade the pools reached ~2 x headAbove, i.e.
+    // ~10 m over the carriageway, which is the hillside: measured in pixels
+    // from an orbit over the Monte Carlo bore, the lamp cadence printed itself
+    // on the hill as a row of glowing lozenges, before and after the
+    // overburden replaced the terrain up there. 1.6 m past the heads clears
+    // the crown (the soffit is ~0.3 m over them) and stops at the rock.
+    // `floodAlways` is false on every incumbent and on the floodlit stadium
+    // venue, which keep `headAbove * 0.9` bit for bit.
+    const topFade = this.floodAlways ? 1.6 : headAbove * 0.9;
+    (floodUniforms.hdFloodY.value as THREE.Vector4).set(minY, ySpan, headAbove, topFade);
     // The reconstructed luminaire pair's lateral stand-off. FLOOD_LAT_SPAN is
     // the STADIUM geometry — masts 12-13 m out on the verge — and is plainly
     // wrong for a tunnel, whose luminaire lines run along the bore's haunches a
