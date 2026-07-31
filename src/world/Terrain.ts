@@ -2457,34 +2457,16 @@ export class Terrain implements ITerrain {
   // ═══════════════════════════════════════════════ cut and cover (seam 1b)
 
   /**
-   * The pre-corridor heightfield, kept only when a covered span exists — i.e.
-   * only on the street venue. Null everywhere else, which is every incumbent.
+   * The pre-corridor heightfield, taken only when a covered span exists — i.e.
+   * only on the street venue, and released again the moment the overburden has
+   * been cut from it (it is a full-resolution copy: 16 MB at res 2048, which is
+   * not worth holding for the rest of the session). Null everywhere else, which
+   * is every incumbent circuit.
    */
   private natH: Float32Array | null = null;
   private lidMat: TerrainMaterial | null = null;
   private lidMesh: THREE.Mesh | null = null;
   private readonly lidTex: THREE.Texture[] = [];
-
-  /**
-   * Height of the hillside as it stood BEFORE the road corridor was graded.
-   * Falls back to the live surface when no snapshot was taken, so a caller can
-   * use it unconditionally. Same bicubic filter as `sampleHeight`.
-   */
-  naturalHeightAt(x: number, z: number): number {
-    const N = this.natH;
-    if (!N) return this.sampleHeight(x, z);
-    const RES = this.res, m = RES - 1;
-    const at = (i: number, j: number) =>
-      N[(j < 0 ? 0 : j > m ? m : j) * RES + (i < 0 ? 0 : i > m ? m : i)];
-    const gx = (x + EXTENT) * this.invCell, gz = (z + EXTENT) * this.invCell;
-    const ix = Math.floor(gx), iz = Math.floor(gz);
-    const fx = gx - ix, fz = gz - iz;
-    const r0 = cr(at(ix - 1, iz - 1), at(ix, iz - 1), at(ix + 1, iz - 1), at(ix + 2, iz - 1), fx);
-    const r1 = cr(at(ix - 1, iz), at(ix, iz), at(ix + 1, iz), at(ix + 2, iz), fx);
-    const r2 = cr(at(ix - 1, iz + 1), at(ix, iz + 1), at(ix + 1, iz + 1), at(ix + 2, iz + 1), fx);
-    const r3 = cr(at(ix - 1, iz + 2), at(ix, iz + 2), at(ix + 1, iz + 2), at(ix + 2, iz + 2), fx);
-    return cr(r0, r1, r2, r3, fz);
-  }
 
   /**
    * THE OVERBURDEN — the hill a cut-and-cover tunnel is buried in.
@@ -2567,7 +2549,6 @@ export class Terrain implements ITerrain {
     const bestD = new Float32Array(pcells).fill(Infinity);
     const tY = new Float32Array(pcells);
     const tCap = new Float32Array(pcells);
-    const tLat = new Float32Array(pcells);
     const reach = o.half;
     const inv = this.invCell;
     for (let s = 0; s + 1 < stations.length; s++) {
@@ -2591,11 +2572,6 @@ export class Terrain implements ITerrain {
           bestD[k] = dd;
           tY[k] = a.y + (b.y - a.y) * t;
           tCap[k] = a.cap + (b.cap - a.cap) * t;
-          // lateral distance from the centreline, unsigned: the shape is
-          // symmetric, so the sign the corridor grade needs is not needed here.
-          const rx = a.rx + (b.rx - a.rx) * t, rz = a.rz + (b.rz - a.rz) * t;
-          const rl = Math.hypot(rx, rz) || 1;
-          tLat[k] = Math.abs(((wx - a.x - ex * t) * rx + (wz - a.z - ez * t) * rz) / rl);
         }
       }
     }
@@ -2603,7 +2579,10 @@ export class Terrain implements ITerrain {
     const sink0 = 0.16, sink1 = 0.86;
     for (let k = 0; k < pcells; k++) {
       if (bestD[k] === Infinity) continue;
-      const lat = tLat[k];
+      // Distance to the POLYLINE, which is the perpendicular offset inside the
+      // span and grows past the portal planes — so the cap and the bore floor
+      // both fade out beyond the ends instead of running on down the approach.
+      const lat = Math.sqrt(bestD[k]);
       if (lat > o.half) continue;
       const j = (k / pres) | 0, i = k - j * pres;
       const gk = (oi + j) * this.res + (oi + i);
@@ -2799,6 +2778,8 @@ export class Terrain implements ITerrain {
     mesh.name = 'terrain.overburden';
     this.object.add(mesh);
     this.lidMesh = mesh;
+    // The snapshot has been cut into the patch above and nothing else reads it.
+    this.natH = null;
   }
 
   /**

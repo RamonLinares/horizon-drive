@@ -7048,6 +7048,8 @@ export class Props {
   //  is therefore provably inert on the four incumbent circuits. Cross-
   //  subsystem inputs are duck-typed to the frozen contract seams:
   //    seam 2  road.coveredRanges()          → tunnel bore / portals / lamps
+  //    seam 2b terrain.buildOverburden(...)   → the hill the bore runs under
+  //                                            (cut-and-cover; see buildTunnel)
   //    seam 3  terrain.seaLevelY / isHarbourWater → quay, moorings
   //    seam 4  this.floodlights              → Environment bakes the tunnel
   //                                            luminaires (floodAlwaysOn)
@@ -8440,7 +8442,8 @@ export class Props {
       // architecture now reading, the near-black throat made the visible
       // interior wall a featureless slab and the entry read as BLOCKED. The
       // wall's panel detail must survive the throat so the mouth shows a
-      // receding surface; the "hole" cue is carried by the drape + soffit.
+      // receding surface; the "hole" cue is carried by the soffit and by the
+      // open bore itself, now that the terrain no longer crosses the mouth.
       sweep(bs, local, 0, local.length - 1, prof, norm, arc, 0, 0,
         (i, out) => {
           const sl = local[i].s;
@@ -8531,11 +8534,10 @@ export class Props {
 
       // ── THE THRESHOLD BATTERY (user report: "the first in-bore luminaires
       // are two tiny dim dots"). The chain's first pair sits AT the mouth and
-      // the headwall drape hides everything deeper, so the approach saw two
+      // the headwall hid everything deeper, so the approach saw two
       // specks. Real portals run a denser, brighter threshold zone; two extra
-      // pairs hang under the arch REVEAL just outside each bore end — in
-      // front of the drape, so they are plainly visible through the arch from
-      // 40 m out — in the separate high-drive glowT material. Visual fixtures
+      // pairs hang under the arch REVEAL just outside each bore end, so they
+      // are plainly visible through the arch from 40 m out — in the separate high-drive glowT material. Visual fixtures
       // only: they deliberately publish NO flood emitters, because the bake's
       // peak renormalisation would take overlapping threshold pools as the
       // new peak and dim the whole in-bore cadence with them (the chain's
