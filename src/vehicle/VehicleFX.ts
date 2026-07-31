@@ -2578,7 +2578,23 @@ export class VehicleFX implements IVehicleFX {
         // with `slipHeat` — sub-gate slip still means near-zero heat.
         const slipPk = Math.max(slip, this.slipPeak[i]);
         this.slipPeak[i] = 0;
-        const s = clamp((slipPk - 0.35) / 0.80, 0, 1) * (0.25 + 0.75 * this.slipHeat[i]);
+        // WAVE 7, USER BUG ("strange flares behind, like smoke but constant"
+        // during a plain 100 km/h cruise): `slipPeak` faithfully carries
+        // single-physics-step slip transients (measured 0.77-0.88 during
+        // ordinary cruise speed corrections on Ashcombe's straight) across the
+        // 0.35 knee, and the 0.25 zero-heat floor then emits 2-4 faint
+        // 2-3 s-lived puffs that hang and trail the bumper. The floor's job —
+        // smoke from the FIRST metres of a real slide, before heat saturates —
+        // survives, but it is now armed by the heat itself: at the wave-6
+        // 120 Hz integration a genuinely held slide crosses heat 0.30 within
+        // ~0.06 s of sustained scrub (rise is up to 5.1/s), while an 8 ms
+        // transient banks ~0.04 heat and emits nothing. Measured after: zero
+        // smoke-class particles alive across a 9 s cruise census on both
+        // ashcombe-gp and monte-carlo; the handbrake slide and standing
+        // burnout columns are unchanged in pixels.
+        const armed = smoothstep(0.08, 0.30, this.slipHeat[i]);
+        const s = clamp((slipPk - 0.35) / 0.80, 0, 1) *
+          (0.25 + 0.75 * this.slipHeat[i]) * armed;
         // A standing burnout has no road speed at all, so gating purely on
         // speed silenced the one manoeuvre that is *entirely* tyre smoke —
         // wheelspin therefore opens the gate on its own. Note the sign: only
@@ -3336,8 +3352,18 @@ export class VehicleFX implements IVehicleFX {
     // Scaled by daylight. Heat shimmer is a *refraction* cue and needs a lit
     // background to distort; at night the same particles have nothing to bend
     // and just sit there as pale sprites over black tarmac.
+    // WAVE 7, USER BUG: this emitter never considered road speed, and the rpm
+    // term alone (≈0.31 at a 4th-gear cruise, even closed-throttle) held the
+    // gate open forever — a census on Ashcombe's straight at 107 km/h showed
+    // a constant 2-7 of these near-white emissive-0.25 sprites streaming off
+    // the tips, which in daylight is the user's "strange flares behind, like
+    // smoke but constant". A shimmer column is hot gas holding station over
+    // the pipe; at road speed the airflow dilutes it instantly, exactly like
+    // the condensation plume's `shred` term below. Zero above ~47 km/h; the
+    // idle breathe, launch and standing burnout (road speed ≈ 0) keep it.
+    const still = 1 - smoothstep(4, 13, tel.speedAbs);
     const load = clamp(tel.throttle * 0.65 + clamp(tel.rpm / 7000, 0, 1) * 0.55, 0, 1) *
-      (0.30 + 0.70 * clamp(daylight, 0, 1));
+      (0.30 + 0.70 * clamp(daylight, 0, 1)) * still;
     if (load > 0.12) {
       this.hazeAcc += 30 * this.budget.rate * load * dt;
       let n = this.hazeAcc | 0;
