@@ -1,10 +1,13 @@
-# Bespoke visual verification probe (wave-4 agents)
+# Minimal visual verification probe — current contributor procedure
 
-You may verify your own pixels with a MINIMAL headless probe. Do NOT run
-capture.mjs or tools/probe*.mjs. Write your probe to the scratchpad (NOT
-tools/), run it, read the PNG with the Read tool, iterate, and DELETE nothing
-in the repo. One browser launch per probe run (a second launch in the same
-process comes up software-only). The dev server runs on 127.0.0.1:5199.
+Use this procedure when several contributors share the development server and an
+integrator has reserved the full capture/probe suite. Verify your own pixels with
+a minimal headless probe; do not run `capture.mjs` or `tools/probe*.mjs` against
+that shared server. Write the temporary probe outside `tools/`, run it, inspect
+the PNG with the available image viewer, and leave repository files untouched.
+Launch Chromium once per probe process; later launches in the same process may
+fall back to software rendering. The repository's development script currently
+serves `127.0.0.1:5199`; `package.json` is authoritative if that changes.
 
 Pattern (adapt freely — station, camera, time of day):
 
@@ -33,9 +36,8 @@ await page.screenshot({ path: process.env.OUT || '/tmp/probe.png' });
 await browser.close();
 ```
 
-Run it from the repo root (`node <path-to-your-probe>.mjs`) so playwright
-resolves. Note the race controller may re-seat the car during countdown —
-waiting ~8 s after boot before reset avoids it, and `g.race.state.phase` tells
-you what is happening. Screenshot into the scratchpad directory and Read it.
-The point: your report's "fixed" claims must be statements about pixels you
-have seen, not about code you believe.
+Run it from the repository root (`node <path-to-your-probe>.mjs`) so Playwright
+resolves. The race controller may re-seat the car during countdown; wait until
+`g.race.state.phase` has advanced before applying a diagnostic reset. Save the
+screenshot outside the repository and inspect it. A report's “fixed” claim must
+describe pixels actually observed, not only code that appears correct.

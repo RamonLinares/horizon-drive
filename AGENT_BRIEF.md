@@ -1,93 +1,148 @@
-# Horizon Drive — engineering brief
+# Horizon Drive — current engineering brief
 
-An open-world arcade-sim driving game in Three.js, targeting the visual and
-tactile quality bar of a modern AAA racer (Forza Horizon-class art direction)
-inside a browser. Read this fully before writing code.
+This document describes the current engineering rules and architecture. Historical
+decisions, measurements, review scores, and resolved defects live in the explicitly
+historical documents linked from `HANDOFF.md`.
+
+Horizon Drive is a browser-based arcade-sim circuit racer built with Three.js. The
+current circuit catalogue is defined by `CIRCUITS` in `src/world/circuits.ts`; do
+not duplicate its count, lengths, lap counts, or conditions in code or tooling.
 
 ## Hard rules
 
-1. **You own only the files listed in your task. Never edit another file.**
-   If you need something from another subsystem, use the interfaces in
-   `src/core/types.ts`. That file is the frozen contract — do not modify it.
-   `src/main.ts` is owned by the integrator — do not modify it.
-2. **No binary assets, no network fetches, no CDN URLs.** Everything is
-   generated procedurally at boot. Use `src/core/Textures.ts` (`textures`
-   singleton) for maps; do not roll your own texture generator.
-3. **TypeScript strict mode.** Your work is done only when
-   `npx tsc --noEmit` passes clean. Run it before you finish.
-4. **Allocation-free hot paths.** `update()` / `step()` / `sync()` run 60–120×
-   per second. Pre-allocate every Vector3/Quaternion/Matrix4 as a module-level
-   or instance scratch value. A `new THREE.Vector3()` inside an update loop is a
-   defect.
-5. **Performance budget: 60 fps at 1920×1080 on an Apple M-series GPU.**
-   Whole-frame budget is ~1600 draw calls and ~4M triangles. Use
-   `InstancedMesh` / `BatchedMesh` for anything repeated. Respect
-   `ctx.quality` (see `QualitySettings`) — every expensive feature must scale
-   down on lower tiers.
-6. **Dispose properly** in `dispose()`.
-7. Do not add npm dependencies. Available: `three@0.185`, `postprocessing@6.39`,
-   `n8ao@2`. Nothing else.
+1. Respect task ownership. If work is deliberately split between contributors,
+   edit only the files assigned to you. Cross-subsystem features must explicitly
+   assign their integration files instead of working around the ownership boundary.
+2. Treat `src/core/types.ts` as the shared contract and `src/main.ts` as the
+   composition root. Changes to either require integration-level review.
+3. Runtime content is procedural. Do not add runtime binary art/audio assets,
+   network fetches, or CDN dependencies. Documentation evidence under
+   `docs/evidence/` is not runtime content.
+4. Reuse the `textures` singleton in `src/core/Textures.ts` for shared procedural
+   maps. A subsystem-local `CanvasTexture` is acceptable only when the texture is
+   genuinely local and follows an established lifecycle pattern.
+5. TypeScript runs in strict mode. `npm run typecheck` must pass before handoff;
+   `npm run build` is the release-level check.
+6. Keep render and simulation hot paths allocation-free. Preallocate scratch
+   vectors, quaternions, matrices, and arrays used by `update()`, `step()`, or
+   `sync()`.
+7. Respect the quality tiers in `ctx.quality`, dispose owned GPU/DOM/audio
+   resources, and instance repeated geometry.
+8. Do not add dependencies casually. `package.json` is the authoritative list of
+   runtime and development dependencies.
 
-## Layout
+The performance target remains 60 fps at 1920×1080 on an Apple M-series GPU. It
+is a target, not a statement of the current measured frame rate. Performance
+claims must name the commit, hardware, resolution, drawing-buffer size, governor
+state, warm-up, and measurement tool.
 
+## Current source layout
+
+```text
+src/main.ts                    composition root, boot sequence, interpolation, loop
+src/core/types.ts              shared interfaces, enums, handedness, math helpers
+src/core/Engine.ts             fixed-step loop, event bus, quality/perf governor
+src/core/Textures.ts           shared procedural texture library
+src/core/Input.ts              keyboard and gamepad input
+
+src/render/Renderer.ts         renderer, tone mapping, colour management
+src/render/Environment.ts      sun, weather, IBL, exposure, material patching
+src/render/Sky.ts              sky, clouds, stars, aerial perspective
+src/render/CascadedShadows.ts  cascaded shadow maps and filtering
+src/render/PostFX.ts           post-processing chain
+
+src/world/circuits.ts          circuit catalogue, authored elements, venue profiles
+src/world/Terrain.ts           heightfield, LOD, grading, harbour and overburden
+src/world/terrainMaterial.ts   terrain splat/material shader
+src/world/RoadNetwork.ts       circuit spline, sampling, ribbons, corridor contract
+src/world/roadMaterial.ts      road, kerb, verge and venue surface shaders
+src/world/Scatter.ts           instanced vegetation, grass, rocks and wind
+src/world/Props.ts             buildings, barriers, signs, venues and colliders
+
+src/vehicle/VehiclePhysics.ts  tyres, suspension, drivetrain, assists and collisions
+src/vehicle/VehicleModel.ts    procedural hero/rival car builder
+src/vehicle/VehicleFX.ts       smoke, spray, skid marks, sparks and vehicle lights
+src/vehicle/CameraRig.ts       chase, cockpit, detail and orbit cameras
+
+src/gameplay/Race.ts           race phases, checkpoints, laps and standings
+src/gameplay/Traffic.ts        seven rivals and their collision proxies
+src/audio/Audio.ts             synthesised WebAudio
+
+src/ui/MainScreen.ts           circuit selection and procedural menu hero
+src/ui/mainScreenStyles.ts     main-screen styles
+src/ui/HUD.ts                  HUD, settings, assists and touch controls
+src/ui/hudStyles.ts            HUD styles
 ```
-src/core/types.ts        frozen contract: all interfaces, enums, math helpers
-src/core/Engine.ts       fixed-step loop, event bus, quality detection, perf governor
-src/core/Textures.ts     procedural texture library (shared)
-src/core/Input.ts        keyboard / gamepad / touch
-src/render/Renderer.ts   WebGLRenderer setup, tone mapping, colour management
-src/render/Environment.ts sky, sun, time of day, weather, IBL, cascaded shadows
-src/render/PostFX.ts     the post-processing chain
-src/world/Terrain.ts     heightfield, LOD, splat material
-src/world/RoadNetwork.ts road spline, tarmac mesh, markings, kerbs
-src/world/Scatter.ts     instanced vegetation, grass, rocks, wind
-src/world/Props.ts       buildings, guardrails, signs, poles, bridges
-src/vehicle/VehiclePhysics.ts  tyre model, suspension, drivetrain, aero
-src/vehicle/VehicleModel.ts    procedural car mesh, paint, glass, interior
-src/vehicle/VehicleFX.ts       smoke, skid marks, dust, sparks, lights
-src/vehicle/CameraRig.ts       chase/cockpit/cinematic cameras
-src/gameplay/Race.ts     checkpoints, laps, timing, standings
-src/gameplay/Traffic.ts  AI rivals
-src/ui/HUD.ts            speedo, tacho, timing, minimap, notifications
-src/audio/Audio.ts       fully synthesised engine + tyre + wind audio
+
+`GameContext` is handed to subsystems and carries the scene, renderer, active
+camera, time, quality settings, event bus, and subsystem references. Read from it
+freely; mutate only state owned by the current subsystem or a documented seam.
+
+## Frame order
+
+Physics runs at 120 Hz:
+
+```text
+input.update -> physics.step
 ```
 
-`GameContext` (`ctx`) is handed to every subsystem and holds `scene`,
-`renderer`, `camera`, `time`, `dt`, `quality`, `events`, and references to every
-other subsystem. Read from it freely; only mutate what you own.
+On an unpaused rendered frame, `src/main.ts` runs:
 
-## Frame order (set by main.ts, don't fight it)
+```text
+environment -> terrain -> road -> scatter -> props -> vehicle model
+-> traffic -> race -> vehicle FX -> camera -> audio
+-> HUD -> post update -> post render
+```
 
-Fixed step at 120 Hz: `input.update` → `physics.step`.
-Per rendered frame: `env` → `terrain` → `road` → `scatter` → `props` →
-`vehicleModel.sync` → `traffic` → `race` → `vehicleFX` → `cameraRig` →
-`audio` → `hud` → `postFX.render`.
+HUD and post-processing continue to update/render while gameplay is paused. Read
+`src/main.ts` before changing lifecycle assumptions; it is the source of truth.
 
-## Coordinate conventions
+## Coordinate and handedness conventions
 
-- Y is up. Metres and seconds throughout. Radians for angles.
-- The car's local forward is **+Z**, right is **+X**, up is **+Y**.
-- Heading 0 faces +Z. `Math.atan2(tangent.x, tangent.z)` gives the heading that
-  aligns the car with a road tangent.
-- Speeds are m/s in code; convert only at the HUD boundary (× 3.6 for km/h).
+- Three.js is right-handed, with `+Y` up. Units are metres, seconds, and radians.
+- The car's local forward is `+Z`; its local visual right is **`-X`**.
+- Derive right as `normalize(cross(forward, up))`.
+- Heading zero faces `+Z`.
+- `Math.atan2(tangent.x, tangent.z)` aligns a car with a road tangent.
+- `RoadSample.right` and positive `projectPoint().lateral` mean the driver's
+  visual right.
+- Positive `InputState.steer` must yaw toward that same visual right.
+- Speeds remain m/s in simulation and convert to km/h only at presentation
+  boundaries.
 
-## Visual verification
+Do not replace these rules with a memorised world-axis sign. Banking, props,
+traffic offsets, steering, camera basis, and text orientation must derive from
+the shared handedness convention.
 
-The integrator runs `node tools/capture.mjs --out shots/<pass>` which boots the
-game in GPU-backed headless Chromium and writes ten scripted beauty shots
-(golden hour chase, cockpit, noon, night, rain, drift, dawn vista, car detail,
-roadside detail, HUD). **Do not run the capture harness yourself** — many agents
-share one dev server and would collide. Verify with `npx tsc --noEmit`.
+## Verification
 
-The camera rig must support `ctx.cameraRig.orbitParams = { distance, height,
-azimuth, pitch }` in `CameraMode.Orbit` (mode 5), because the harness uses it to
-frame static detail shots.
+Run:
 
-## What "AAA" means for this project
+```bash
+npm run typecheck
+npm run build
+```
 
-Not "more effects". It means: correct physically-based shading with a real
-BRDF response; believable light transport (bounce, occlusion, aerial
-perspective); silhouettes and proportions that read as designed rather than
-generated; surfaces that tell a story of wear at every distance; and motion that
-communicates mass. A single perfectly lit, well-composed frame beats a pile of
-bloom.
+The main capture harness is `tools/capture.mjs`. It produces the standard ten
+review frames on ordinary venues and three additional venue-specific frames on
+the Monte Carlo street circuit. Use its report validity gate; a generated PNG is
+not automatically a valid gameplay frame.
+
+When several contributors share one development server, only the integrator runs
+the full capture/probe suite. A contributor may use the minimal procedure in
+`docs/agent-visual-probe.md` when explicitly allowed.
+
+The orbit/detail harness contract is:
+
+```ts
+ctx.cameraRig.mode = 5;
+ctx.cameraRig.orbitParams = { distance, height, azimuth, pitch };
+```
+
+## Quality bar
+
+“AAA-inspired” means physically coherent shading, believable silhouettes and
+proportions, readable material identity, surfaces with wear and structure, and
+motion that communicates mass. It is an art-direction target, not a claim of
+parity with a native studio racer. A coherent frame is more valuable than piling
+on effects.

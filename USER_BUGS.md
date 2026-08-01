@@ -1,4 +1,14 @@
-# User-reported playability bugs (highest priority)
+# Horizon Drive — historical user-bug investigation ledger
+
+> **Historical record — investigations recorded through 2026-07-28.** This is a
+> chronological incident ledger, not the current issue tracker. Symptoms,
+> ownership notes, proposed fixes, words such as “currently”, and unqualified
+> BLOCKER/MAJOR labels below describe the build when each report was written.
+> Most items 1–11 and item 13 subsequently shipped fixes; their original text is
+> retained because it documents the evidence and reasoning. Item 12 was the only
+> entry left explicitly OPEN in this ledger, but later terrain work means it must
+> be reproduced on current `main` before being called either open or fixed. See
+> `HANDOFF.md` for current state.
 
 Reported by the user while actually playing the build, with a screenshot of the
 race start. These are playability defects, not art-direction findings, and they

@@ -1,8 +1,27 @@
-Original prompt: In mobile I cannot click on play, the screen doesn't scroll...
+# Historical change record — mobile circuit-selector scrolling
 
-- Root cause: the four-card circuit selector exceeded the portrait viewport, but `.ms-col` grew with its contents, so `.ms-scroll` never became an actual scroll container.
-- Fixed: constrain `.ms-col` to its grid row and allow `.ms-list` to shrink/grow so the card list scrolls while Start remains pinned in view.
-- Regression coverage: updated the main-screen probe for the four-circuit catalogue and added portrait-phone checks for a visible, pinned Start button plus the list's scroll affordance.
-- Verified: production build passes; a 390x844 real-touch Chromium context scrolled the list through its full 162px range while Start remained visible; tapping Start removed the menu and began the existing boot flow.
-- Screenshot reviewed: `output/web-game-mobile-fix/touch-scrolled.png` shows all four circuits reachable with the Start button fixed above the touch legend.
-- Note: the generic game client ran and entered the boot scene; its headless WebGL capture did not expose `render_game_to_text`, which this project does not currently implement. Existing `window.__menu` / `window.__game` probe handles remain the project's automation surface.
+> **Historical snapshot: 2026-07-30, commit `be3cdfe`.** The catalogue contained
+> four cards when this fix and its verification were recorded. Monte Carlo was
+> added afterward, so references to four cards and the contemporary probe results
+> are intentionally historical, not current full-catalogue coverage.
+
+Original report: on mobile, Play could not be tapped and the screen would not
+scroll.
+
+- Root cause: the four-card selector exceeded the portrait viewport, but
+  `.ms-col` grew with its contents, so `.ms-scroll` never became a real scroll
+  container.
+- Fix: constrain `.ms-col` to its grid row and allow `.ms-list` to shrink/grow so
+  the card list scrolls while Start remains pinned in view.
+- Contemporary verification: the production build passed. In a 390×844
+  touch-enabled Chromium context, the list scrolled through its available range,
+  Start remained visible, and tapping Start entered the boot flow.
+- Contemporary visual evidence: a local screenshot named
+  `output/web-game-mobile-fix/touch-scrolled.png` was reviewed during the task.
+  That local artifact was not committed and is not a repository reference.
+- The project did not expose `render_game_to_text`; `window.__menu` and
+  `window.__game` were the automation handles.
+
+Current coverage note: `tools/probe72.mjs` still contains hard-coded four-card
+assertions and is not a valid current catalogue gate without updating those checks
+to derive their expectations from `CIRCUITS`.

@@ -1,107 +1,151 @@
-# Monte Carlo venue — cross-subsystem contract (frozen by the integrator)
+# Monte Carlo venue — current cross-subsystem contract
 
-The fifth circuit `monte-carlo` (src/world/circuits.ts: `CIRCUIT_MONTE_CARLO`,
-`VENUE_STREET`, conditions with `sunAzimuthOffset/hazeBoost/seaMix/floodAlwaysOn`)
-is a harbour STREET circuit. Five subsystem owners build its dressing in
-parallel. This file freezes every seam between them. Ducks, not imports —
-follow the existing publish/consume patterns (Props barriers → physics;
-Traffic CarBody[] → physics).
+This document describes the current Monte Carlo street-venue seams. It supersedes
+the original 2026-07-31 contract, whose first tunnel rule told Terrain to skip
+grading under covered stations. That design was retired by the cut-and-cover
+implementation because an unholed heightfield necessarily crossed the road at a
+portal.
 
-## Who owns what
+The authoritative circuit definition is `CIRCUIT_MONTE_CARLO` and its
+`VENUE_STREET` profile in `src/world/circuits.ts`. The stable id is
+`monte-carlo`; the element name `Tunnel` is load-bearing.
 
-- **RoadNetwork**: src/world/RoadNetwork.ts, src/world/roadMaterial.ts
-- **Terrain**: src/world/Terrain.ts, src/world/terrainMaterial.ts
-- **Props**: src/world/Props.ts
-- **Scatter**: src/world/Scatter.ts
-- **Environment**: src/render/Environment.ts, src/render/Sky.ts, src/render/PostFX.ts
-- Integrator: circuits.ts (done), main.ts, tools/. Nobody else touches these,
-  and nobody touches src/core/types.ts or another owner's files. Shared
-  texture needs go through the existing `textures` singleton generators only
-  (coordinate via existing generic maps — do NOT edit src/core/Textures.ts;
-  if a bespoke map is unavoidable, build it locally with a CanvasTexture in
-  your own file following Props' local-canvas precedents).
+## Ownership
 
-## The seams
+- Road and tunnel ranges: `src/world/RoadNetwork.ts`,
+  `src/world/roadMaterial.ts`
+- Terrain, harbour water, grading, and overburden:
+  `src/world/Terrain.ts`, `src/world/terrainMaterial.ts`
+- Bore, portals, buildings, harbour dressing, barriers, and luminaires:
+  `src/world/Props.ts`
+- Vegetation and planting suppression: `src/world/Scatter.ts`
+- Light, atmosphere, exposure, and post effects: `src/render/Environment.ts`,
+  `src/render/Sky.ts`, `src/render/PostFX.ts`
+- Catalogue/integration/tooling: `src/world/circuits.ts`, `src/main.ts`, `tools/`
 
-1. **Tunnel corridor flag** (RoadNetwork → Terrain). RoadNetwork marks every
-   corridor point whose station lies inside the element NAMED `'Tunnel'`
-   (match `name === 'Tunnel'` exactly on the monte-carlo layout only) with
-   `covered: true`. Terrain presence-checks it exactly the way it checks
-   `envelope` today (Terrain.ts:1798-1809) and SKIPS the grade-to-road and
-   corridor-mask write for covered stations, so natural ground stays over the
-   bore. Both sides must be inert when the field is absent (probe97
-   bit-identity on ashcombe-gp / ashcombe-club).
+`src/core/types.ts` remains the shared contract. Venue-specific optional seams
+may use structural presence checks where promoting them into that contract would
+unnecessarily affect every layout.
 
-2. **Covered ranges** (RoadNetwork → Props, Environment). RoadNetwork
-   publishes `coveredRanges(): Array<{ s0: number; s1: number }>` (built
-   arc-length metres, empty array on every other circuit). Props duck-types
-   it (`typeof road.coveredRanges === 'function'`) to place the tunnel bore,
-   portals and luminaires. Environment may use it for exposure hinting but
-   must degrade safely without it.
+## Current seams
 
-3. **Sea** (Terrain → Props, Environment). Terrain owns the harbour landform,
-   the water surface mesh and its material. It publishes on the terrain
-   instance:
-   - `seaLevelY: number | undefined` — undefined on non-street venues.
-   - `isHarbourWater(x: number, z: number): boolean` — true where the water
-     surface exists at (x,z) (basin + open sea).
-   Props uses these to place the quay edge, moored yachts (hulls sit AT
-   seaLevelY) and harbour furniture. All consumers presence-check.
+### 1. Covered tunnel stations: RoadNetwork to Terrain and Props
 
-4. **Tunnel lamps** (Props → Environment). Props publishes tunnel luminaires
-   through the SAME seam floodlight masts use today (the flood emitter list
-   Environment bakes from). On `monte-carlo` (floodlit: false,
-   floodAlwaysOn: true) Props builds NO stadium masts — only the tunnel
-   luminaire chain along `coveredRanges()`. Environment compiles the flood
-   term when `floodlit || floodAlwaysOn` and, when `floodAlwaysOn`, does not
-   gate its contribution on night. Warm tint (sodium ~3000K) for the tunnel.
+On the street venue only, RoadNetwork identifies the element whose name is exactly
+`Tunnel`. It marks corridor points within the built span with `covered: true` and
+publishes built arc-length ranges through:
 
-5. **Venue detection**. Everyone gates street behaviour on
-   `getCircuitVenue().street === true` (a new OPTIONAL field), read
-   defensively (`(venue as {street?: boolean}).street` if typed narrowly —
-   but the real `VenueProfile` type now declares it, so import the type).
-   NOTHING keyed on `style === 'circuit'` changes meaning: street venues KEEP
-   circuit tarmac, kerbs-on-corners, continuous barriers, suppression of
-   hedgerow/telegraph/villages.
+```ts
+coveredRanges(): Array<{ s0: number; s1: number }>
+```
 
-6. **Barrier offset**. `VenueProfile.barrierOffset` (1.6 m on monte-carlo) is
-   the stand-off from tarmac edge to barrier face. Props uses it instead of
-   the 4 m `V_BARRIER_MIN` floor when `venue.street`; RoadNetwork's graded
-   bench floor may narrow for street only.
+The array is empty on layouts without a covered element. Consumers must presence-
+check the method and handle an empty result.
 
-7. **World orientation facts** (measured): the plan starts at heading +Z; T1
-   turns the lap toward −X (the hill side). The tunnel and the open sea lie
-   on the −X side of the recentred plan; the harbour basin sits INSIDE the
-   loop. Do not hard-code coordinates: derive harbour geometry from the road
-   spline at boot (quai stations = elements between 'Quai des Etats-Unis' and
-   'T15 Rascasse'; tunnel stations from coveredRanges; basin ≈ region
-   enclosed between pit straight and the quai run). Terrain decides the final
-   sea level; nominal target: quay deck ~4 m above water.
+`covered` no longer means “skip terrain grading.” It means that Terrain must:
 
-## Hard rules (from AGENT_BRIEF.md — read it first, it is short)
+1. snapshot the natural heightfield before corridor grading;
+2. grade the road corridor continuously through the entire covered span;
+3. keep excavation roughness from disturbing the overburden join;
+4. mark the trench as authored ground so planting cannot occur inside the hill;
+5. use the snapshot to build the separate overburden mesh described below.
 
-- `npx tsc --noEmit` clean before you finish. No new npm deps, no binary
-  assets, no network. Allocation-free hot paths. Dispose properly.
-- 60 fps @1920×1080 M-series: whole-frame ~1600 draws / ~4M tris. Instance
-  everything repeated; respect ctx.quality tiers.
-- The four incumbent circuits MUST NOT MOVE: tools/probe97.mjs hashes the
-  heightfield, corridor mask and every road vertex on the two Ashcombe
-  layouts bit-for-bit. Every street/harbour branch must be provably inert
-  off monte-carlo (presence-gated, venue-gated at construction time).
-- Do NOT run tools/capture.mjs or the probes — the integrator runs them on
-  the shared dev server. Verify with tsc and, if you need live checks, ask
-  the integrator in your final report.
-- New materials must call `ctx.env.registerMaterial(mat)` at construction.
-- Register new update()/dispose() work in your existing subsystem lifecycle.
+### 2. Cut-and-cover overburden: Props to Terrain
 
-## Art direction (the bar is Forza Horizon)
+The terrain heightfield cannot represent both a road trench and a hill above it.
+The road therefore stays continuously clear in the heightfield, while Terrain
+reconstructs the natural hill as a separate mesh over the bore.
 
-Golden hour (17.6 h, sun swung over the sea by sunAzimuthOffset −135°),
-azure-to-amber gradient sky with marine haze, glittering sun path on water.
-Belle-époque Monte Carlo: cream/ochre/terracotta facades with white reliefs,
-balustraded balconies, arched windows, mansard roofs, striped awnings;
-a casino landmark on the Casino plateau; superyachts and sailboats moored in
-the basin; palm avenue along the quay; red-white armco tight to the tarmac
-with sponsor-free hoardings; the tunnel bore with warm luminaire wash.
-Surfaces must tell wear stories at every distance (AGENT_BRIEF "what AAA
-means"). A single perfectly lit, well-composed frame beats a pile of bloom.
+Props owns the bore and portal envelope and supplies the sampled station sequence
+and bore dimensions to Terrain's `buildOverburden(...)`. Terrain owns the mesh,
+its material, natural-height snapshot, scene lifecycle, and disposal.
+
+The overburden must:
+
+- use the copied natural surface and Terrain material path so it joins the
+  surrounding land coherently;
+- remain above the bore envelope;
+- taper and sink into the surrounding heightfield at its lateral edge;
+- cap near the portal planes without forming a cliff or exposing the bore;
+- exist only when a covered span exists.
+
+### 3. Harbour water: Terrain to Props and Environment
+
+Terrain owns the harbour landform, water meshes, and water material. It publishes:
+
+```ts
+seaLevelY: number | undefined
+isHarbourWater(x: number, z: number): boolean
+```
+
+`seaLevelY` is undefined and `isHarbourWater` returns false away from a street
+harbour venue. Props uses these values for quay edges, yachts, and harbour
+furniture. Environment may use the sea level for atmospheric/exposure decisions.
+All consumers must degrade safely when the seam is absent.
+
+### 4. Tunnel luminaires: Props to Environment
+
+Props publishes tunnel luminaires through the same emitter seam used by venue
+floodlights. Monte Carlo has `floodAlwaysOn: true` but is not a night-floodlit
+venue: it builds the tunnel luminaire chain rather than stadium masts.
+
+Environment compiles the flood term when `floodlit || floodAlwaysOn`. When
+`floodAlwaysOn` is set, the tunnel contribution is not gated off during daylight.
+The luminaires use a warm tunnel-light tint and remain spatially bounded to the
+bore/portal region.
+
+### 5. Street-venue detection
+
+Street-specific behaviour gates on:
+
+```ts
+getCircuitVenue().street === true
+```
+
+The field is optional and must be read defensively. `VenueProfile.style` remains
+`circuit` intentionally, so existing circuit semantics—tarmac, corner kerbs,
+continuous barriers, and suppression of rural dressing—still apply. Do not add a
+new style meaning for street venues.
+
+### 6. Barrier and bench offset
+
+`VenueProfile.barrierOffset` is the distance from the tarmac edge to the barrier
+face on a street venue. Props uses it for the wall line, and RoadNetwork uses the
+street profile when choosing the minimum graded bench. Non-street expressions
+must remain unchanged when the optional field is absent.
+
+### 7. Geometry derivation
+
+Do not hard-code world coordinates or a remembered `+X`/`-X` side for the sea,
+hill, tunnel, quay, or harbour basin. The plan is recentered and may be reauthored.
+Derive venue geometry from:
+
+- the built road spline and `RoadSample.right`;
+- named circuit elements and their built arc-length ranges;
+- `coveredRanges()`;
+- Terrain's harbour program and published sea level/water query.
+
+The shared handedness rule is `right = cross(forward, up)`, which is local `-X`
+when forward is local `+Z`.
+
+## Invariance and lifecycle requirements
+
+- All street/harbour branches must be inert when `venue.street !== true`.
+- Covered-range and overburden work must be inert when no covered span exists.
+- The incumbent non-street layouts must retain their established heightfield,
+  corridor, road, and venue behaviour; use the relevant probe baselines when
+  changing shared code.
+- New materials must be registered with Environment and disposed by their owner.
+- Repeated venue geometry must be instanced or batched where appropriate.
+- Construction-time allocations are acceptable; per-frame hot paths remain
+  allocation-free.
+- `npm run typecheck` and `npm run build` must pass before handoff.
+
+## Art direction
+
+Monte Carlo is a golden-hour harbour street venue: marine haze and sea bounce,
+cream/ochre/terracotta façades, balconies and awnings, a casino landmark, yachts,
+palm-lined quay, tight sponsor-free barriers, and a warm tunnel wash. These are
+directional goals, not geometry contracts. Physical continuity, clear portals,
+readable driving space, and coherent material response take precedence over
+adding more dressing.

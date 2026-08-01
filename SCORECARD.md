@@ -1,4 +1,12 @@
-# Horizon Drive — review loop scorecard
+# Horizon Drive — historical review-loop scorecard
+
+> **Historical record — snapshot through 2026-07-28.** This document preserves
+> the review scores, measurements, diagnoses, and terminology used by passes
+> 01–10. Present-tense statements below describe the build at the time and are
+> not claims about current `main`. In particular, later work changed the circuit
+> catalogue, default assist, menu, vehicles, venues, rendering, and capture set.
+> Use `HANDOFF.md` for current status and rerun the relevant harness for a current
+> measurement.
 
 Six independent art directors review ten captured 1080p beauty shots each pass.
 Each is asked, blind: *would a viewer with no labels pick these frames, or real
