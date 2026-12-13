@@ -605,13 +605,13 @@ const DRIVERS: {
   name: string; color: number; rim: number; seed: number; pace: number; grip: number;
   aggro: number; consistency: number; reaction: number;
 }[] = [
-  { name: 'V. KOSTA',  color: 0xd8dde3, rim: 0x2e3136, seed: 1301, pace: 1.021, grip: 1.020, aggro: 0.78, consistency: 0.93, reaction: 0.17 },
-  { name: 'R. MAEDA',  color: 0x1b6fd6, rim: 0xffffff, seed:  277, pace: 1.012, grip: 1.008, aggro: 0.55, consistency: 0.97, reaction: 0.21 },
-  { name: 'L. FERRAN', color: 0xc21f2c, rim: 0x26262a, seed: 5849, pace: 1.004, grip: 1.002, aggro: 0.90, consistency: 0.80, reaction: 0.15 },
-  { name: 'T. BLOM',   color: 0x18a05a, rim: 0xf2c377, seed:  914, pace: 0.997, grip: 0.996, aggro: 0.42, consistency: 0.95, reaction: 0.26 },
-  { name: 'A. SILVA',  color: 0xe4a412, rim: 0x303034, seed: 3163, pace: 0.991, grip: 0.990, aggro: 0.70, consistency: 0.84, reaction: 0.19 },
-  { name: 'D. NOVAK',  color: 0x6a35b8, rim: 0xe8e8ec, seed: 4402, pace: 0.985, grip: 0.986, aggro: 0.61, consistency: 0.88, reaction: 0.24 },
-  { name: 'K. OYELE',  color: 0x18b6c4, rim: 0x5b5e66, seed: 2088, pace: 0.980, grip: 0.982, aggro: 0.34, consistency: 0.90, reaction: 0.30 },
+  { name: 'V. KOSTA',  color: 0xe3e3da, rim: 0x2e3136, seed: 1301, pace: 1.021, grip: 1.020, aggro: 0.78, consistency: 0.93, reaction: 0.17 },
+  { name: 'R. MAEDA',  color: 0x244bb5, rim: 0xffffff, seed:  277, pace: 1.012, grip: 1.008, aggro: 0.55, consistency: 0.97, reaction: 0.21 },
+  { name: 'L. FERRAN', color: 0x7e1826, rim: 0x26262a, seed: 5849, pace: 1.004, grip: 1.002, aggro: 0.90, consistency: 0.80, reaction: 0.15 },
+  { name: 'T. BLOM',   color: 0x0d5549, rim: 0xf2c377, seed:  914, pace: 0.997, grip: 0.996, aggro: 0.42, consistency: 0.95, reaction: 0.26 },
+  { name: 'A. SILVA',  color: 0xf69c18, rim: 0x303034, seed: 3163, pace: 0.991, grip: 0.990, aggro: 0.70, consistency: 0.84, reaction: 0.19 },
+  { name: 'D. NOVAK',  color: 0x4b5364, rim: 0xe8e8ec, seed: 4402, pace: 0.985, grip: 0.986, aggro: 0.61, consistency: 0.88, reaction: 0.24 },
+  { name: 'K. OYELE',  color: 0x057c85, rim: 0xe9c99c, seed: 2088, pace: 0.980, grip: 0.982, aggro: 0.34, consistency: 0.90, reaction: 0.30 },
 ];
 
 // ─────────────────────────────────────────────────────────── module scratch
@@ -3165,7 +3165,7 @@ export class Traffic implements ITraffic {
       // function of daylight alone, identical for the whole field, so it stays a
       // plain uniform and is driven once below the loop.
       const brake = r.brake;
-      const tailLevel = 0.16 + nightLamp * 0.55 + brake * 2.6;
+      const tailLevel = 0.46 + nightLamp * 0.25 + brake * 2.6;
       if (this.tailBatch >= 0) {
         const tb = this.bodyBatches[this.tailBatch];
         const id = tb.inst[i];

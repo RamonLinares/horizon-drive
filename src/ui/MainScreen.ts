@@ -76,7 +76,7 @@ import {
   type CircuitInfo,
   type CircuitOutline,
 } from '../world/circuits';
-import { buildCarBody, type CarBuild } from '../vehicle/VehicleModel';
+import { buildCarBody, HERO_PAINT, type CarBuild } from '../vehicle/VehicleModel';
 // One constant, and it is the point: the hero is graded on the SAME tone curve
 // the game's renderer is configured with, so the paint the player picks a
 // circuit next to is the paint they then drive.
@@ -1101,8 +1101,7 @@ class Backdrop {
  *    hero is `lod: 'rival', profileSeed: 0` — and seed 0 is `PROFILE_HERO`,
  *    i.e. THE HERO'S EXACT PROPORTIONS, with the builder's texture-free
  *    material set: paint carrying the indirect-specular knee, glass carrying
- *    the Fresnel patch, chrome, alloys, tyres, head and tail lamps. 17.6 k
- *    triangles across 3 geometries.
+ *    the Fresnel patch, chrome, alloys, tyres, head and tail lamps.
  *
  *    `lod: 'hero'` was the obvious choice and is the wrong one. Without a
  *    material pool it falls back to `heroFallbackPool`, whose wheels, lamps,
@@ -1136,13 +1135,7 @@ class Backdrop {
  * holds two WebGL contexts at once.
  */
 
-/** The player's own car. `VehicleModel`'s paint is `0xa8121f`; a menu that
- *  showed a different colour from the car you then drive would be a lie, and
- *  `__menu.hero.paint` is published so a probe can hold the two together. */
-const HERO_PAINT = 0xa8121f;
-
-/** Backing-store cap. A menu has no business allocating a 5K G-buffer, and the
- *  car is 17.6 k triangles — this is never the thing that is slow. */
+/** Limit the menu render target on high-density displays. */
 const HERO_MAX_PIXELS = 2.6e6;
 const HERO_MAX_DPR = 1.75;
 

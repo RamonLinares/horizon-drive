@@ -89,3 +89,27 @@ no console errors. The pre-existing prop setback warnings remain.
   floor, steady state and recovery. Inspected local screenshots in
   `shots/m4/paired-final` and `shots/m4/retina-final`. Some aliasing remains
   on thin edges at reduced resolution.
+
+## 2026-12-13 — GT car redesign
+
+- Reworked the player car and menu preview with a red 08 livery, wider
+  shoulders, shaped bumpers, LED lights, machined rims, a diffuser and a
+  raised active wing with fixed deck mounts. The seven rivals share three
+  variations with different rooflines, lamps, graphics and spoilers.
+- Kept the physics, wheel positions and external assets unchanged. Clipping
+  the body against each wheel opening removed stepped edges on rival cars
+  and reduced player geometry. No new textures or dependencies.
+- Compared production builds from `8eebf98` and the local redesign in
+  headless Chrome on Apple M4 with ANGLE Metal. Ashcombe GP, Ultra, fixed
+  starting grid, 1280×770 CSS pixels, DPR 1, resolution changes frozen after
+  startup. Draw calls went from 268 to 265 and submitted triangles from
+  873,809 to 867,405. Both used 127 textures and 98 programs. These counts
+  describe the same camera view and do not measure frame rate.
+- Checked all four quality tiers for finite geometry, valid indices and
+  materials on the player, menu and seven rival builds. Tested the menu,
+  acceleration and braking at Ashcombe GP and Thornbury Night, switched
+  cameras, paused and restarted. Also checked a 412×820 portrait simulation.
+  No browser errors. Existing track placement warnings and a night shadow
+  warning remain. Thin edges can shimmer at lower adaptive resolutions.
+- Local comparison captures and checks are under `shots/coach/before` and
+  `shots/coach/gt`. Typecheck, production build and diff whitespace passed.

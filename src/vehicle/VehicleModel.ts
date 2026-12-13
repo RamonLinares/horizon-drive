@@ -9,56 +9,14 @@
  *     lod: 'hero' | 'rival'; profileSeed?: number; paint: ColorRepresentation;
  *   }): { group; wheels; triangles; dispose() }
  *
- * USER BUG 7 — "the 'enemy' car are really awful, nothing like our car or a
- * sports car that I have ever seen." The original brief told the traffic owner to
- * build its own cheap car mesh and NOT to import this file. Three passes of art
- * direction then went into the hero — 21 lofted station profiles, crease rails,
- * real shut lines, modelled lamp assemblies, alloys with a static caliper — while
- * the rivals kept their first-draft blockout at 3,260 triangles, and the rivals
- * are on screen in every start-grid frame. A player does not grade them on a
- * different curve. So the pipeline is now shared: `VehicleModel`'s constructor
- * owns the hero's material pool and calls `buildCarBody({ lod: 'hero' })` for the
- * geometry, and Traffic calls `buildCarBody({ lod: 'rival', profileSeed })`.
+ * VehicleModel supplies materials and animated controls for the player.
+ * Traffic uses the same body builder at lower detail, then batches the field
+ * by material. The menu uses the low-detail version of the player's profile.
  *
- * `profileSeed` perturbs ten station scalars — front and rear overhang, roof
- * height, greenhouse width, beltline, tail taper, nose droop, boot-deck height and
- * both arch flares — inside bounds chosen so every seed is still a designed sports
- * car. Seed 0 is the hero and is bit-identical to what this file produced before
- * the extraction (verified: per-mesh vertex counts and bounding boxes unchanged,
- * and unchanged again after two rival builds, so the module state is restored).
- *
- * MEASURED, tier `high`:
- *   hero    226,214 triangles, 12 geometries, 5 shell + 5 glass + 8 interior +
- *           9 lamp material slots, two spotlights and two point lights
- *   rival    19,022 triangles, 6 geometries, 6 distinct materials (paint, dark,
- *           bright, tail lamp, head lamp, glass) plus 2 wheel materials, of which
- *           only THREE are per-car — paint, and the two lamps Traffic animates.
- *           The other five are one instance for the whole field
- *           (`rivalSharedMaterials`): 7 x 8 = 56 material instances became 26.
- *   seven driver seeds: length 4.21–4.30 m, height 1.22–1.26 m, daylight opening
- *           0.36–0.41 m, arch lip clearing the tyre by 3–13 mm on every corner
- *
- * DESIGN
- *   Front-engine GT. 4.14 m long, 1.92 m across the arches, 1.24 m tall, 2.75 m
- *   wheelbase (the wheelbase, track and wheel radii are dictated by
- *   VehiclePhysics — AXLE_F_Z +1.32 / AXLE_R_Z −1.43, half-track 0.81 / 0.80 —
- *   so the wheels land in the arches without fudging).
- *
- *   Stance is therefore the *body's* job, not the suspension's. Four numbers do
- *   it, all applied to the station table at boot:
- *     NOSE_K     front overhang 0.60 m ≈ 0.88 wheel diameters (wheelbase is
- *                66 % of overall length, which is a GT number);
- *     BEAM_K     waist pulled 5.5 % inboard of the track;
- *     FLARE_F/R  arch flare given back locally over the axles — cut this pass
- *                so the flare lands ~10 mm INSIDE the tyre's widest point
- *                rather than 3 mm outside it, because at 3 mm outside a
- *                straight-on elevation showed no rubber at all;
- *     BELT_DROP  belt rail dropped 58 mm through the cabin. The daylight
- *                opening measured 23 % of overall height against the 32–35 % a
- *                designer draws, which is what made the flank read as a wall
- *                with a canopy tacked on top.
- *   The tyre is now the widest point of the car in both arch regions
- *   (0.961 m half-width rear, 0.945 front); only the mirrors reach further.
+ * The profile seed selects the roof, deck, livery, wing and lamp treatment.
+ * Seed zero is the player's track car. Driver seeds also vary the overhangs,
+ * greenhouse, beltline, taper and flares. Every profile keeps the axles,
+ * track and tyre radii aligned with VehiclePhysics.
  *
  * LOCAL SPACE
  *   The origin is the CoG, which VehiclePhysics places 0.45 m above the contact
@@ -103,7 +61,7 @@
  *     • the cabin interior is the same grid offset 30 mm inwards with reversed
  *       winding, which gives door cards, headliner and pillar trims that match
  *       the outer skin exactly. Aperture edges are bridged by a swept seal.
- *   Normals are then computed once over the whole shell with a 38° crease angle,
+ *   Normals are then computed once over the whole shell with a 32° crease angle,
  *   across material boundaries, so nothing shades discontinuously.
  *
  *   Two shaping passes run on top of the loft, both of them functions the whole
@@ -121,43 +79,14 @@
  *       the arch liners are built from raw loft z and would otherwise poke
  *       through the fender.
  *
- * WHAT IT COSTS
- *   226,214 triangles measured, 62 colour-pass draw calls, two spotlights and two
- *   point lights. Everything scales with ctx.quality.tier: 190,714 unique
- *   triangles at `high`, 126,054 at `medium`, 90,200 at `low`. (245 k before the
- *   aperture clip replaced the subdivided cut: an exact clip does not need a fine
- *   grid to hide its own quantisation, so it removed 21 k triangles rather than
- *   adding any.)
+ * RENDERING
+ *   The player uses a separate shadow proxy to avoid drawing all the shell,
+ *   wheel and wing materials again in each shadow cascade. The other cars
+ *   share dark trim, glass, bright trim and the two wheel materials.
  *
- *   AND, UNTIL THE PERFORMANCE PASS, IT COST THAT AGAIN AND A HALF IN THE SHADOW
- *   PASS. The ablation that opened the pass had hiding the car worth +10 fps —
- *   more than hiding all 312 prop meshes — for one object, and this is why:
- *   the shell, the wing and four wheels all cast, three renders one shadow draw
- *   call PER MATERIAL GROUP exactly as it does in the colour pass, and
- *   CascadedShadows runs four cascades. 26 groups x 4 = 104 shadow draw calls and
- *   680,352 submitted triangles, for a shadow that is a blob with a roof line.
- *   Measured, hero, tier `high`:
- *
- *                       before      after
- *     colour draw calls     62      62 (+1 empty — see `buildShadowProxy`)
- *     shadow draw calls    104       4
- *     shadow triangles 680,352   6,384
- *     shader programs       21      14
- *
- *   The replacement casts the same shadow, measured rather than asserted: both
- *   silhouettes rasterised orthographically along five sun directions give an IoU
- *   of 95.3–98.2 %, with 0.03–0.88 % of the proxy falling outside the old
- *   silhouette (it is an inner hull by construction, so it cannot grow) — well
- *   inside one PCF kernel of a cascade.
- *
- *   The programs are the other half. `customProgramCacheKey` is part of three's
- *   program lookup key, and the two shader patches in this file used to return a
- *   per-material label for identical GLSL — see `KNEE_KEY`. The visible model is
- *   unchanged: no geometry was removed and no material parameter was retuned.
- *
- *   The `rival` LOD is the same pipeline at 19,022 triangles — 8.4 % of the hero —
- *   and it gets there by coarsening the sampling rather than by simplifying the
- *   form. See `buildCarBody` for exactly what it keeps and what it drops.
+ *   The rival model samples the same rails more coarsely, uses simpler
+ *   projectors and wheels, and skips the interior. Its lamps, profile and
+ *   livery still follow the same panel surfaces as the player car.
  *
  * DELIBERATE OMISSION
  *   The glass does not use MeshPhysicalMaterial.transmission. Enabling it makes
@@ -403,15 +332,6 @@ const ML_REVERSE = 6;
 const ML_BEZEL = 7;
 /** Tail reflector — a fluted red-tinted cup, NOT the headlamp's mirror. */
 const ML_TAIL_REFL = 8;
-/**
- * Headlamp OUTER cover pane — same glass as ML_LENS by day, but it never goes
- * emissive. The night frame used to drive the whole cover quad at
- * emissiveIntensity 1.6, which is exactly the "giant flat glowing quad" read:
- * a real lamp glows from the projector elements behind a clear cover, so the
- * emissive night state now lives on the projector lenses and LED ring only.
- */
-const ML_COVER = 9;
-
 // ═══════════════════════════════════════════════════════ tiny helpers
 
 const DEG = Math.PI / 180;
@@ -692,8 +612,8 @@ const STATIONS_RAW: readonly Station[] = [
   { z: -0.560, yBot: -0.334, wBot: 0.555, yRock: -0.303, wRock: 0.744, yHip: 0.266, wHip: 0.940, yBelt: 0.448, wBelt: 0.861, yCant: 0.748, wCant: 0.578, yTop: 0.784, bLo: 0.018, bMid: 0.009, bUp: 0.013 },
   { z: -0.350, yBot: -0.333, wBot: 0.555, yRock: -0.303, wRock: 0.741, yHip: 0.257, wHip: 0.935, yBelt: 0.435, wBelt: 0.854, yCant: 0.742, wCant: 0.560, yTop: 0.778, bLo: 0.018, bMid: 0.009, bUp: 0.012, hard: true },
   { z: -0.060, yBot: -0.333, wBot: 0.555, yRock: -0.303, wRock: 0.741, yHip: 0.251, wHip: 0.934, yBelt: 0.425, wBelt: 0.853, yCant: 0.700, wCant: 0.600, yTop: 0.736, bLo: 0.018, bMid: 0.009, bUp: 0.010 },
-  { z:  0.180, yBot: -0.333, wBot: 0.555, yRock: -0.304, wRock: 0.744, yHip: 0.249, wHip: 0.937, yBelt: 0.418, wBelt: 0.857, yCant: 0.630, wCant: 0.632, yTop: 0.664, bLo: 0.018, bMid: 0.009, bUp: 0.008 },
-  { z:  0.380, yBot: -0.332, wBot: 0.555, yRock: -0.305, wRock: 0.748, yHip: 0.251, wHip: 0.942, yBelt: 0.410, wBelt: 0.864, yCant: 0.390, wCant: 0.670, yTop: 0.384, bLo: 0.018, bMid: 0.010, bUp: 0.006, hard: true },
+  { z:  0.180, yBot: -0.333, wBot: 0.555, yRock: -0.304, wRock: 0.744, yHip: 0.249, wHip: 0.937, yBelt: 0.418, wBelt: 0.857, yCant: 0.540, wCant: 0.632, yTop: 0.566, bLo: 0.018, bMid: 0.009, bUp: 0.008 },
+  { z:  0.380, yBot: -0.332, wBot: 0.555, yRock: -0.305, wRock: 0.748, yHip: 0.251, wHip: 0.942, yBelt: 0.410, wBelt: 0.864, yCant: 0.402, wCant: 0.670, yTop: 0.414, bLo: 0.018, bMid: 0.010, bUp: 0.006, hard: true },
   { z:  0.660, yBot: -0.330, wBot: 0.550, yRock: -0.307, wRock: 0.753, yHip: 0.257, wHip: 0.949, yBelt: 0.404, wBelt: 0.872, yCant: 0.388, wCant: 0.672, yTop: 0.380, bLo: 0.018, bMid: 0.010, bUp: 0.006 },
   { z:  0.950, yBot: -0.329, wBot: 0.545, yRock: -0.309, wRock: 0.759, yHip: 0.270, wHip: 0.962, yBelt: 0.396, wBelt: 0.884, yCant: 0.380, wCant: 0.664, yTop: 0.372, bLo: 0.018, bMid: 0.010, bUp: 0.006 },
   { z:  1.320, yBot: -0.335, wBot: 0.535, yRock: -0.311, wRock: 0.764, yHip: 0.286, wHip: 0.968, yBelt: 0.382, wBelt: 0.888, yCant: 0.366, wCant: 0.648, yTop: 0.358, bLo: 0.019, bMid: 0.010, bUp: 0.006 },
@@ -775,8 +695,6 @@ interface Profile {
    */
   noseDY: number;
   tailDY: number;
-  /** Rear plan-taper scale at the tail — sizes a rival's rear lamp mass. */
-  tailW: number;
   seed: number;
 }
 
@@ -859,6 +777,7 @@ const wDeck = (z: number) => smoothstep(-1.05, -1.88, z);
 
 function makeProfile(seed: number): Profile {
   const J = jitterFor(seed);
+  const style = bodyStyle(seed);
   // ── restance: the corrections that used to mutate the module table ─────────
   const st: Station[] = [];
   for (const R of STATIONS_RAW) {
@@ -874,15 +793,34 @@ function makeProfile(seed: number): Profile {
     S.yBelt -= bd;
     // the hip follows a third of the way so the flank keeps its section
     S.yHip -= bd * 0.34;
+    // Fill out the corners of the bumpers, pull the waist in under the
+    // shoulders and soften the step from windscreen into bonnet.
+    const nose = wNose(S.z);
+    const rear = wTail(S.z);
+    S.wRock = Math.max(S.wRock, 0.788 - 0.074 * nose - 0.055 * rear);
+    S.wBot = Math.max(S.wBot, 0.608 - 0.045 * (rear + nose));
+    S.wBelt += 0.041 * rear;
+    S.wHip += 0.031 * rear;
+    S.yTop += 0.041 * nose;
+    S.yCant += 0.034 * nose;
+    S.yBelt += 0.03 * nose;
+    const cabin = wCabin(S.z);
+    const fastback = smoothstep(-1.97, -1.23, S.z) * smoothstep(-0.4, -1.23, S.z);
+    const deck = wDeck(S.z);
+    const rise = style === 'touring' ? 0.054 * cabin + 0.064 * fastback :
+      style === 'sprint' ? -0.028 * cabin - 0.055 * fastback : -0.019 * cabin;
+    S.yTop += rise + deck * 0.036;
+    S.yCant += rise * 0.92 + deck * 0.035;
+    S.wCant *= 1 - cabin * (style === 'touring' ? 0.012 : 0.064);
+    S.yBelt += deck * 0.027 + (style === 'track' ? 0.024 : 0.012) * cabin;
+    S.yHip += 0.026 * deck;
     st.push(S);
   }
-  // Nose taper in plan. The front fascia was only 10 % narrower than the front
-  // track, which is what made the nose read as the square end of a crate. A GT
-  // noses in 15–20 %; the last two stations are pulled to 18 %.
+  // Draw the last two sections in toward the nose.
   const n = st.length;
   for (let i = n - 2; i < n; i++) {
     const S = st[i];
-    const k = i === n - 1 ? 0.905 : 0.955;
+    const k = i === n - 1 ? 0.962 : 0.986;
     S.wHip *= k;
     S.wBelt *= k;
     S.wRock *= k;
@@ -939,7 +877,6 @@ function makeProfile(seed: number): Profile {
     faceR: zTail - 0.0285,
     noseDY: J.nose * wNose(zNose),
     tailDY: J.deck * wDeck(zTail),
-    tailW: 1 + (J.tail - 1) * wTail(zTail),
     seed,
   };
 }
@@ -1158,24 +1095,6 @@ const H_RS = 3;
 const H_ARCH = 4;
 
 /**
- * Fender vent, an ellipse in (z, v) on the flank behind the front wheel.
- *
- * PASS 09: at 0.088 × 0.050 the opening was nearly round at door height and a
- * critic read it as "a circular fuel-filler door with hex bolts … at roughly
- * twice plausible scale" (the real filler is the 106 mm recessed cup on the
- * rear quarter, where it belongs). A fender extractor is a horizontal GILL —
- * the aspect is now ~3:1 in metres (0.116 z-half against 0.030 · V_METRES
- * vertical), which nothing on a fuel flap looks like. The aperture cut in
- * `holeAt` and the cavity in `addIntakes` both read these constants, so the
- * cut and its filler move together.
- */
-const VENT_Z = 0.790;
-const VENT_V = 0.525;
-const VENT_HZ = 0.116;
-const VENT_HV = 0.030;
-const VENT_CY = 0.10;
-
-/**
  * Which glazed apertures a boundary cell touches, written into `_apPair`.
  * Returns the count, or 0 to mean "not clippable — use the plain classification
  * path": the cell touches an arch, vent or fascia cut (those are not (z, v)
@@ -1262,28 +1181,25 @@ function clipQuad(
   return n;
 }
 
+// Restrict the circular opening to the outward-facing rails of the flank.
+// Positive distances keep the skin. Use the same boundary for classification
+// and clipping, especially on the wider cells of the rival cars.
+function archDistance(z: number, va: number, y: number): number {
+  const edge = Math.max(0.325 - va, va - 0.66);
+  if (edge >= 0) return edge;
+  const radius = z > 0 ? ARCH_R_F : ARCH_R_R;
+  const dz = z - (z > 0 ? AXLE_F_Z : AXLE_R_Z);
+  const dy = y - (z > 0 ? WHEEL_Y_F : WHEEL_Y_R);
+  return Math.max(edge, Math.sqrt(dz * dz + dy * dy) - radius);
+}
+
 function holeAt(z: number, va: number, y: number): number {
-  // The fender vent is a real aperture in the flank, so the cut and the cavity that
-  // fills it are one feature: a rival drops both together or it gets a hole.
-  if (LOD.detailed) {
-    const dz = (z - VENT_Z) / VENT_HZ;
-    const dv = (va - VENT_V) / VENT_HV;
-    if (dz * dz + dv * dv < 1) return H_ARCH;
-  }
   if (va >= 0.75) {
     if (z <= 0.366 && z >= AP_WS_Z0 && pointInPoly(AP_WINDSCREEN, z, va)) return H_WS;
     if (z <= -1.059 && z >= -1.586 && pointInPoly(AP_REARSCREEN, z, va)) return H_RS;
     if (z <= 0.323 && z >= -1.283 && pointInPoly(AP_DLO, z, va)) return H_DLO;
   }
-  if (va > 0.325 && va < 0.66) {
-    const dzf = z - AXLE_F_Z;
-    const dyf = y - WHEEL_Y_F;
-    if (dzf * dzf + dyf * dyf < ARCH_R_F * ARCH_R_F) return H_ARCH;
-    const dzr = z - AXLE_R_Z;
-    const dyr = y - WHEEL_Y_R;
-    if (dzr * dzr + dyr * dyr < ARCH_R_R * ARCH_R_R) return H_ARCH;
-  }
-  return H_NONE;
+  return archDistance(z, va, y) < 0 ? H_ARCH : H_NONE;
 }
 
 // Shut lines. 7 mm wide and 5.5 mm deep is a correct panel gap on a real car
@@ -1378,7 +1294,7 @@ function shellMat(z: number, va: number): number {
   if (va <= 0.408) {
     if (z > Z_NOSECAP_HI) return MS_CARBON;
     if (z < -1.80) return MS_CARBON;
-    if (z > -1.16 && z < 0.44) return MS_CARBON; // side skirt
+    if (z > -1.16 && z < 0.91) return MS_CARBON; // side skirt
     return MS_PAINT;
   }
   return MS_PAINT;
@@ -1477,7 +1393,7 @@ function buildZSamples(): number[] {
     }
   }
   // material boundaries + aperture extremes + arch extremes
-  for (const z of [Z_NOSECAP_LO, Z_NOSECAP_HI, -1.74, -1.80, -1.16, 0.44, 0.366, AP_WS_Z0, -1.059, -1.586, 0.323, -1.283]) pushUnique(list, z);
+  for (const z of [Z_NOSECAP_LO, Z_NOSECAP_HI, -1.74, -1.80, -1.16, 0.91, 0.366, AP_WS_Z0, -1.059, -1.586, 0.323, -1.283]) pushUnique(list, z);
   for (const a of [AXLE_F_Z, AXLE_R_Z]) {
     const r = a === AXLE_F_Z ? ARCH_R_F : ARCH_R_R;
     add(a - r - 0.02, a + r + 0.02, 0.030);
@@ -1547,11 +1463,11 @@ function faceZF(x: number, y: number): number {
   let e: number;
   if (d >= 0) {
     // bonnet leading edge tucks back above the lamps
-    e = -smoothstep(0, 0.16, d) * 0.062;
+    e = -smoothstep(0, 0.16, d) * 0.035;
   } else {
     // bumper crown leads at the grille, then the valance undercuts to the splitter
     const t = -d;
-    e = smoothstep(0, 0.11, t) * 0.036 - smoothstep(0.20, 0.42, t) * 0.086;
+    e = smoothstep(0, 0.11, t) * 0.018 - smoothstep(0.20, 0.42, t) * 0.060;
   }
   return FACE_Z_F + e + fasciaWrapF(x);
 }
@@ -1560,7 +1476,7 @@ function faceZF(x: number, y: number): number {
 function faceZR(x: number, y: number): number {
   const d = y - 0.185 - ACT.tailDY;
   let e: number;
-  if (d >= 0) e = -smoothstep(0, 0.15, d) * 0.030;
+  if (d >= 0) e = -smoothstep(0, 0.15, d) * 0.018;
   else {
     const t = -d;
     e = smoothstep(0, 0.10, t) * 0.014 - smoothstep(0.16, 0.40, t) * 0.070;
@@ -1603,25 +1519,9 @@ function inRRect(x: number, y: number, a: RRect): boolean {
   return Math.hypot(ax, ay) + Math.min(Math.max(qx, qy), 0) - a.r < 0;
 }
 
-// Every opening has to fit inside the *cap face*, which is narrower than the
-// last body ring: the fillet rolls 28 mm inboard and the first face ring is
-// lerped 9 % toward the centroid on top of that. The lamps, corner intakes and
-// exhausts used to be laid out against the body ring instead, so their outer
-// ends hung off the edge of the fascia with nothing cut behind them — detached
-// assemblies floating in front of the bumper.
-//
-/** Openings cut into the front fascia. */
-const AP_FRONT: RRect[] = [
-  { cx: 0, cy: -0.150, hx: 0.440, hy: 0.132, r: 0.034 },       // grille
-  { cx: -0.480, cy: 0.185, hx: 0.145, hy: 0.050, r: 0.030 },   // headlight L
-  { cx: 0.480, cy: 0.185, hx: 0.145, hy: 0.050, r: 0.030 },    // headlight R
-  { cx: -0.440, cy: -0.240, hx: 0.072, hy: 0.056, r: 0.024 },  // corner intake L
-  { cx: 0.440, cy: -0.240, hx: 0.072, hy: 0.056, r: 0.024 },   // corner intake R
-];
-/** Openings cut into the rear fascia. */
+// Only the pipes pass through the painted shell. Flush light housings
+// have their own surface following the bumper instead of cut-out edges.
 const AP_REAR: RRect[] = [
-  { cx: -0.470, cy: 0.185, hx: 0.234, hy: 0.042, r: 0.026 },
-  { cx: 0.470, cy: 0.185, hx: 0.234, hy: 0.042, r: 0.026 },
   { cx: -0.440, cy: -0.185, hx: 0.044, hy: 0.044, r: 0.044 },
   { cx: -0.318, cy: -0.185, hx: 0.044, hy: 0.044, r: 0.044 },
   { cx: 0.318, cy: -0.185, hx: 0.044, hy: 0.044, r: 0.044 },
@@ -1629,12 +1529,9 @@ const AP_REAR: RRect[] = [
 ];
 
 function capHole(x: number, y: number, front: boolean): boolean {
-  const list = front ? AP_FRONT : AP_REAR;
-  // The openings are authored in absolute (x, y) against the fascia, so a seed
-  // that shifts the panel vertically has to shift the test with it — otherwise a
-  // perturbed nose slides its lamp cut-outs off the panel.
-  const yy = y - (front ? ACT.noseDY : ACT.tailDY);
-  for (let i = 0; i < list.length; i++) if (inRRect(x, yy, list[i])) return true;
+  if (front) return false;
+  const yy = y - ACT.tailDY;
+  for (const hole of AP_REAR) if (inRRect(x, yy, hole)) return true;
   return false;
 }
 
@@ -1851,11 +1748,9 @@ function setLOD(tier: 'low' | 'medium' | 'high' | 'ultra', rival = false): void 
     LOD.detail = 0.7; LOD.sub = 3; LOD.wheelSeg = 40; LOD.spokeSteps = 8; LOD.spokes = 10;
     LOD.discAng = 72; LOD.discRad = 8; LOD.drilled = true; LOD.seatRings = 10; LOD.dashRings = 15;
   } else {
-    // sub stays at 4, and it no longer has an aperture staircase to fight: the
-    // glazed apertures are clipped exactly (see `apertureCut` in `emitShell`) at
-    // HALF this density. What `sub` still buys is the arch, vent and fascia cuts,
-    // which are not (z, v) polygons and are still classified per sub-cell.
-    LOD.detail = 1; LOD.sub = 4; LOD.wheelSeg = 56; LOD.spokeSteps = 12; LOD.spokes = 10;
+    // Extra subdivisions around the exhaust openings. The window and
+    // wheel boundaries use the clipped lattice in emitShell.
+    LOD.detail = 1; LOD.sub = 4; LOD.wheelSeg = 56; LOD.spokeSteps = 7; LOD.spokes = 10;
     LOD.discAng = 108; LOD.discRad = 11; LOD.drilled = true; LOD.seatRings = 13; LOD.dashRings = 22;
   }
   LOD.gaps = !rival;
@@ -1864,16 +1759,13 @@ function setLOD(tier: 'low' | 'medium' | 'high' | 'ultra', rival = false): void 
   LOD.detailed = !rival;
   LOD.vBase = rival ? V_BASE_RIVAL : V_BASE_HERO;
   LOD.zStep = rival ? 4.3 : 1;
-  LOD.archRings = rival ? 13 : 34;
+  LOD.archRings = rival ? 18 : 34;
   LOD.archSteps = rival ? 6 : 9;
   CAP_FILLET = rival ? CAP_FILLET_RIVAL : CAP_FILLET_HERO;
   CAP_FILLET_DZ = rival ? CAP_FILLET_DZ_RIVAL : CAP_FILLET_DZ_HERO;
   CAP_SHRINK = rival ? CAP_SHRINK_RIVAL : CAP_SHRINK_HERO;
   NCAP = CAP_FILLET.length + CAP_SHRINK.length;
   if (rival) {
-    // The rival's own sampling already fixes the cut density; `sub` only drives
-    // the arch / vent / fascia classification, which at 2 is plenty for a body
-    // whose cells are 140 mm long.
     LOD.sub = 2;
     LOD.wheelSeg = 18;
     LOD.spokeSteps = 3;
@@ -1888,10 +1780,7 @@ function setLOD(tier: 'low' | 'medium' | 'high' | 'ultra', rival = false): void 
  * Boundary-cell clip scratch: the signed-distance lattice for one cell, the quad
  * being clipped, and the clipped result. A clipped quad has at most 5 vertices.
  *
- * Lattice size: SUBA is `max(2, LOD.sub >> 1)`, tripled on cells containing an
- * authored outline corner, so at LOD.sub = 4 the worst case is SUBA = 6 and the
- * lattice is 7 × 7 = 49. 100 leaves headroom for a coarser `sub` being raised
- * later without this silently overflowing.
+ * Each cell needs (SUBA + 1) squared distances. Leave room for finer tiers.
  */
 const _apSD = new Float64Array(100);
 const _cq = new Float64Array(4);
@@ -1914,7 +1803,7 @@ function emitShell(sh: Shell, body: Surf, glass: Surf, inner: Surf): void {
       if (ringBody[i]) {
         code[idx] = holeAt(z, Math.abs(ringV[j]), P[idx * 3 + 1]);
       } else if (ringFace[i] && capHole(P[idx * 3], P[idx * 3 + 1], z > 0)) {
-        // grille / lamp / intake / exhaust openings in the fascias
+        // Exhaust openings in the tail cap
         code[idx] = H_ARCH;
       }
     }
@@ -1982,7 +1871,10 @@ function emitShell(sh: Shell, body: Surf, glass: Surf, inner: Surf): void {
           // reduction and every shut that was already modelled — bonnet, both
           // clamshell edges, both doors, boot lid, both bumper splits — actually
           // draws.
-          const m = sunkAt(zc, vc) ? MS_GAP : shellMat(zc, vc);
+          // v is a radial coordinate across a cap. Carrying the floor
+          // material along it paints a triangle all the way up the bumper.
+          const m = !ringBody[i] || !ringBody[i + 1] ? MS_PAINT :
+            sunkAt(zc, vc) ? MS_GAP : shellMat(zc, vc);
           load(a, ia, 0); load(b, ib, 0); load(c, ic, 0); load(d, id, 0);
           body.quad(a, b, c, d, m);
           if (cabin) {
@@ -2043,92 +1935,17 @@ function emitShell(sh: Shell, body: Surf, glass: Surf, inner: Surf): void {
         }
       };
 
-      // ══ APERTURE EDGE: CLIPPED, NOT STAIRCASED ════════════════════════════
-      //
-      // THE A-PILLAR "SAWTOOTH" IS THIS CUT. The render owner refuted it as an AA
-      // problem with measurements that prove the point better than the original
-      // complaint did: perfectly regular ~14 px isoceles teeth, each carrying a
-      // clean 2–3 px anti-aliased ramp. That is AA working correctly on a serrated
-      // edge loop. The serration is generated here — a boundary cell used to be
-      // subdivided SUB×SUB and each sub-cell kept or dropped whole according to
-      // its CENTRE, so every aperture edge in the model was a staircase with teeth
-      // one sub-cell across: 8 mm in z by ~10 mm of section arc at LOD.sub = 4,
-      // which is ~14 px at cockpit framing, and regular because the grid is.
-      //
-      // Two previous passes buried it instead of removing it — a 48 mm swept seal
-      // outside, a 98 mm garnish inside — which is exactly why it kept reappearing
-      // from a new camera angle. So: remove it. A cell that straddles a glazed
-      // aperture is CLIPPED against the outline instead of quantised to it:
-      //
-      //   • signed distance to the aperture outline (negative inside) is evaluated
-      //     at every sub-cell corner — `polyClosest` for magnitude, `pointInPoly`
-      //     for sign, taking the min over the (at most two) apertures the cell
-      //     touches, which is the signed distance to their union;
-      //   • each sub-cell is then split by the zero level with Sutherland–Hodgman,
-      //     giving a 3–5 sided solid polygon and its glass complement, emitted as
-      //     fans. The cut edge is a polyline ON the outline, one segment per
-      //     sub-cell, with NO axis-aligned steps anywhere. There is nothing left to
-      //     serrate.
-      //
-      // Watertight by construction, which is the part that has to be right — a
-      // crack in the skin would be worse than a tooth. A crossing on a sub-cell
-      // edge is `t = d0 / (d0 − d1)` from the two corner distances, so:
-      //   • the solid and glass halves of one sub-cell use the same t (scaling both
-      //     d by −1 leaves it unchanged), hence share the vertex exactly;
-      //   • two sub-cells sharing that edge derive it from the same two distances;
-      //   • two GRID cells sharing a border see the same (z, v) at every sub-corner
-      //     on it, hence the same distances, hence the same t — and a point on a
-      //     shared border is a linear interpolation of the same two grid corners in
-      //     both cells, because bilinear restricted to an edge IS that lerp.
-      // Every one of those is arithmetic, not convention, so none of it can be
-      // wrong-handed or drift out of agreement.
-      //
-      // Arch, vent and fascia cuts are deliberately NOT routed here (they are not
-      // (z, v) polygons — the arches are circles in (z, y) and the fascia openings
-      // are rounded rects in (x, y) on the cap rings), so they keep the old path.
-      // Their edges are covered by the swept arch lip and the lamp/grille surrounds
-      // and were never the reported defect.
-      const nap = ringBody[i] && ringBody[i + 1] ? apertureCut(ka, kb, kc, kd) : 0;
-      if (nap > 0) {
-        const p0 = _apPair[0] as number[];
-        const p1 = nap > 1 ? (_apPair[1] as number[]) : null;
-        // HALF the classification path's density, and that is not a compromise:
-        // the old subdivision existed to APPROXIMATE the cut, so it wanted to be
-        // as fine as affordable, whereas the clip is exact and the subdivision now
-        // only has to follow the outline's own curvature and corners. The tightest
-        // radius in any outline is ~0.2 m at the DLO corners, where a 16 mm chord
-        // deviates 0.16 mm. It also pays for the clip: a straddling sub-cell emits
-        // both its solid and its glazed part, so at equal density this would have
-        // cost ~9 k triangles instead of saving 21 k.
-        //
-        // PASS 06 — THE FLOOR IS 2. THIS IS THE REMAINING APERTURE SERRATION.
-        //
-        // The art panel's "perfectly regular ~14 px isoceles teeth with a clean
-        // 2–3 px AA ramp" down the A-pillar was this cut, quantised. Pass 05
-        // replaced the quantisation with the exact clip above, and a census over
-        // the whole shell confirms it landed: of 9,420 cells touching a glazed
-        // aperture, ZERO now take the quantised path, 538 are clipped, and no cell
-        // has the outline passing through it undetected. At the high/ultra tier the
-        // clipped cut vertices sit a maximum of 1.22 mm off the authored outline
-        // (8 of 2,172 over 1 mm) — sub-pixel at any framing the game uses.
-        //
-        // What had NOT landed was the low and medium tiers. `max(1, SUB >> 1)`
-        // collapses to ONE sub-cell there, and one sub-cell means the entire cut
-        // through a cell is a single chord between two cell-edge crossings. Two
-        // things break, both measured: the cut deviates from the authored outline by
-        // up to 6.43 mm (medium) and 4.67 mm (low), which is a visible tooth; and
-        // `clipQuad` resolves at most one crossing per edge, so an outline that
-        // enters and leaves through the SAME cell edge — reachable at a whole-cell
-        // lattice, not at a 2×2 one — is missed entirely, which is a hole in the
-        // skin rather than a tooth.
-        //
-        // A floor of 2 takes those to 2.21 mm / 2.03 mm and 20 / 16 vertices over
-        // 1 mm, for +5.5 k triangles at low and +6.6 k at medium. It costs NOTHING
-        // at high/ultra, where `SUB >> 1` is already 2 — that path is bit-identical,
-        // deliberately, because the hero is the thing the panel finally scored.
-        // (Refining the ~53 cells that contain an authored outline corner would take
-        // the high-tier residual from 1.22 mm to 0.82 mm, and was measured at
-        // +10,240 triangles on the hero. Not worth 0.4 mm; not done.)
+      // Clip mixed cells against the actual edge. Glass and paint share the
+      // intersection vertices. Wheel arches keep only the outside polygon.
+      // Cap rings use H_ARCH for the exhausts and are handled separately.
+      const flank = ringBody[i] && ringBody[i + 1];
+      const arch = flank && (ka === H_ARCH || kb === H_ARCH || kc === H_ARCH || kd === H_ARCH);
+      const nap = flank && !arch ? apertureCut(ka, kb, kc, kd) : 0;
+      if (arch || nap > 0) {
+        const p0 = arch ? null : _apPair[0];
+        const p1 = nap > 1 ? _apPair[1] : null;
+        // Two samples per axis keep curved edges from crossing the same
+        // cell edge twice on the coarser quality levels.
         const SUBA = Math.max(2, SUB >> 1);
         const S1 = SUBA + 1;
         for (let sa = 0; sa < S1; sa++) {
@@ -2136,7 +1953,12 @@ function emitShell(sh: Shell, body: Surf, glass: Surf, inner: Surf): void {
           const zq = zA + (zB - zA) * fu;
           for (let sb = 0; sb < S1; sb++) {
             const vq = vA + (vB - vA) * (sb / SUBA);
-            _apSD[sa * S1 + sb] = apUnionSD(p0, p1, zq, vq);
+            if (p0) {
+              _apSD[sa * S1 + sb] = apUnionSD(p0, p1, zq, vq);
+            } else {
+              bl(PA, fu, sb / SUBA, 0);
+              _apSD[sa * S1 + sb] = archDistance(zq, vq, PA[1]);
+            }
           }
         }
         for (let su = 0; su < SUBA; su++) {
@@ -2150,7 +1972,8 @@ function emitShell(sh: Shell, body: Surf, glass: Surf, inner: Surf): void {
             _cd[1] = _apSD[su * S1 + sv + 1];
             _cd[2] = _apSD[(su + 1) * S1 + sv + 1];
             _cd[3] = _apSD[(su + 1) * S1 + sv];
-            for (const solid of [true, false]) {
+            for (let pass = 0; pass < (arch ? 1 : 2); pass++) {
+              const solid = pass === 0;
               const n = clipQuad(_cq, _cr, _cd, solid ? 1 : -1, _clipF, _clipG);
               if (n < 3) continue;
               // centroid, for the material / glass-slot lookup
@@ -2223,7 +2046,7 @@ function emitShell(sh: Shell, body: Surf, glass: Surf, inner: Surf): void {
             bl(PA, u0, v0, 0); bl(PB, u0, v1, 0); bl(PC, u1, v1, 0); bl(PD, u1, v0, 0);
             // Sub-cells were the one place a shut line silently vanished: a groove
             // crossing an aperture or arch boundary cell had no gap slot at all.
-            body.quad(PA, PB, PC, PD, sunkAt(zm, vm) ? MS_GAP : shellMat(zm, vm));
+            body.quad(PA, PB, PC, PD, isCap ? MS_PAINT : sunkAt(zm, vm) ? MS_GAP : shellMat(zm, vm));
             if (cabin) {
               bl(PA, u0, v0, TUB); bl(PB, u0, v1, TUB); bl(PC, u1, v1, TUB); bl(PD, u1, v0, TUB);
               inner.flip = true;
@@ -2266,8 +2089,7 @@ function emitShell(sh: Shell, body: Surf, glass: Surf, inner: Surf): void {
       const mx = (a[0] + b[0] + cx) / 3;
       const my = (a[1] + b[1] + cy) / 3;
       if (ringFace[ring] && capHole(mx, my, dir > 0)) continue;
-      const va = Math.abs(ringV[j]);
-      const m = shellMat(cz, va);
+      const m = MS_PAINT;
       if (dir > 0) body.tri(a, b, centre, m);
       else body.tri(b, a, centre, m);
     }
@@ -2912,7 +2734,7 @@ function addSideSkirts(S: Surf): void {
     const ys: number[] = [];
     const zs: number[] = [];
     for (let i = 0; i <= N; i++) {
-      const z = lerp(-1.12, 0.44, i / N);
+      const z = lerp(-1.07, 0.92, i / N);
       surfPoint(z, 0.33, _sp2);
       xs.push(_sp2.x);
       ys.push(_sp2.y);
@@ -2961,134 +2783,319 @@ function addSideSkirts(S: Surf): void {
   }
 }
 
-function addGrille(S: Surf): void {
-  // Satin surround overlapping the cut edge of the fascia aperture, then a real
-  // vaned cavity behind it. Every ring point takes its z from `faceZF` at its
-  // own (x, y), so the surround wraps around the bumper crown instead of
-  // standing on a plane in front of it.
-  //
-  // `noseDY` is the seed's vertical shift of the front panel — every fascia
-  // detail adds it so the whole front stays one assembly on a perturbed nose.
-  const cy = -0.150 + ACT.noseDY;
-  const w = 0.474;   // 12 mm proud of the aperture on every side
-  const h = 0.148;
-  const zAt = (x: number, y: number) => faceZF(x, y) + 0.0055;
-  const zc = zAt(0, cy);
-  const outer = roundRect(w + 0.024, h + 0.024, 0.050, 4);
-  const inner = roundRect(w - 0.014, h - 0.014, 0.036, 4);
-  for (let i = 0; i < outer.length; i++) {
-    const j = (i + 1) % outer.length;
-    const zoi = zAt(outer[i][0], cy + outer[i][1]) - 0.006;
-    const zoj = zAt(outer[j][0], cy + outer[j][1]) - 0.006;
-    const zii = zAt(inner[i][0], cy + inner[i][1]) - 0.034;
-    const zij = zAt(inner[j][0], cy + inner[j][1]) - 0.034;
-    const A = [outer[i][0], cy + outer[i][1], zoi, 0, 0];
-    const B = [outer[j][0], cy + outer[j][1], zoj, 1, 0];
-    const C = [inner[j][0], cy + inner[j][1], zij, 1, 1];
-    const D = [inner[i][0], cy + inner[i][1], zii, 0, 1];
-    S.quad(A, B, C, D, MS_BRIGHT);
+// Each section gives the lower and upper edges of a strip along a body panel.
+// Sample the panel between them so even long strips follow the sheet metal.
+type BandSection = [u: number, low: number, high: number];
+function panelBand(
+  S: Surf, material: number, sections: BandSection[], stepU: number, stepV: number,
+  sample: (u: number, v: number) => number[], inner?: (vertex: number[]) => number[],
+): void {
+  const height = Math.max(...sections.map(([, lo, hi]) => hi - lo));
+  const rows = Math.max(1, Math.ceil(height / stepV));
+  let previous: number[][] = [];
+  for (let i = 1; i < sections.length; i++) {
+    const a = sections[i - 1], b = sections[i];
+    const steps = Math.ceil((b[0] - a[0]) / stepU);
+    for (let j = i === 1 ? 0 : 1; j <= steps; j++) {
+      const t = j / steps;
+      const u = lerp(a[0], b[0], t);
+      const lo = lerp(a[1], b[1], t), hi = lerp(a[2], b[2], t);
+      const strip: number[][] = [];
+      for (let r = 0; r <= rows; r++) {
+        strip.push(sample(u, lerp(lo, hi, r / rows)));
+        if (previous.length && r) S.quad(previous[r - 1], strip[r - 1], strip[r], previous[r], material);
+      }
+      // Close raised edges back into the panel, leaving the mirror seam open.
+      if (inner) {
+        if (previous.length) {
+          S.quad(previous[0], inner(previous[0]), inner(strip[0]), strip[0], material);
+          S.quad(strip[rows], inner(strip[rows]), inner(previous[rows]), previous[rows], material);
+        }
+        const end = i === sections.length - 1 && j === steps;
+        if (end || (!previous.length && u !== 0)) {
+          for (let r = 1; r <= rows; r++) {
+            const p = strip[end ? r - 1 : r], q = strip[end ? r : r - 1];
+            S.quad(p, inner(p), inner(q), q, material);
+          }
+        }
+      }
+      previous = strip;
+    }
   }
-  // cavity walls + back panel
-  for (let i = 0; i < inner.length; i++) {
-    const j = (i + 1) % inner.length;
-    const zii = zAt(inner[i][0], cy + inner[i][1]) - 0.034;
-    const zij = zAt(inner[j][0], cy + inner[j][1]) - 0.034;
-    const A = [inner[i][0], cy + inner[i][1], zii, 0, 0];
-    const B = [inner[j][0], cy + inner[j][1], zij, 1, 0];
-    const C = [inner[j][0] * 0.94, cy + inner[j][1] * 0.94, zc - 0.20, 1, 1];
-    const D = [inner[i][0] * 0.94, cy + inner[i][1] * 0.94, zc - 0.20, 0, 1];
-    S.quad(A, B, C, D, MS_TRIM);
-  }
-  addBox(S, 0, cy, zc - 0.215, w * 0.94, h * 0.94, 0.012, MS_TRIM, 6);
-  // Honeycomb mesh plane set 70 mm back inside the aperture: two crossed lattices
-  // read as a real mesh insert at any distance, where bare vanes read as slots.
-  // Hero only — at 8 m the lattice is below one pixel and costs ~700 triangles.
-  for (let r = 0; LOD.detailed && r < 9; r++) {
-    const y = cy + lerp(h - 0.012, -(h - 0.012), (r + 0.5) / 9);
-    const half = w * Math.sqrt(Math.max(0.06, 1 - Math.pow((y - cy) / h, 6))) - 0.014;
-    addBox(S, 0, y, zc - 0.070, half, 0.0042, 0.007, MS_TRIM, 8);
-  }
-  for (let i = -13; LOD.detailed && i <= 13; i++) {
-    addBox(S, i * 0.0355, cy, zc - 0.070, 0.0038, h * 0.90, 0.007, MS_TRIM, 8);
-  }
-  // horizontal blades in front of the mesh, following the rounded outline. These
-  // stay on a rival: they are what stops the grille reading as a black rectangle,
-  // and two of them cost 24 triangles.
-  const rows = LOD.detailed ? 4 : 2;
-  for (let r = 0; r < rows; r++) {
-    const t = (r + 0.5) / rows;
-    const y = cy + lerp(h - 0.020, -(h - 0.020), t);
-    const half = w * Math.sqrt(Math.max(0.06, 1 - Math.pow((y - cy) / h, 6))) - 0.016;
-    addBox(S, 0, y, zc - 0.030 - Math.abs(y - cy) * 0.14, half, 0.0115, 0.020, MS_BRIGHT, 8);
-  }
-  // badge on the surround — hero only, it is a 55 mm part
-  if (LOD.detailed) addBox(S, 0, cy + 0.106, zAt(0, cy + 0.106) + 0.002, 0.055, 0.026, 0.010, MS_BRIGHT, 2);
 }
 
-function addIntakes(S: Surf): void {
-  // lower corner intakes in the front fascia
+function fasciaBand(
+  S: Surf, front: boolean, material: number, depth: number, sections: BandSection[],
+  back?: number,
+): void {
+  const face = front ? faceZF : faceZR;
+  const dy = front ? ACT.noseDY : ACT.tailDY;
+  const dir = front ? 1 : -1;
+  const fine = LOD.detailed;
+  const point = (x: number, y: number, offset: number) =>
+    [x, y + dy, face(x, y + dy) + dir * offset, x, y];
+  const inner = back === undefined ? undefined : (v: number[]) => point(v[0], v[1] - dy, back);
   for (const sx of [-1, 1]) {
-    const cx = sx * 0.440;
-    const cy = -0.240 + ACT.noseDY;
-    const z0 = faceZF(cx, cy) + 0.002;
-    const rr = roundRect(0.086, 0.070, 0.026, 3);
-    for (let i = 0; i < rr.length; i++) {
-      const j = (i + 1) % rr.length;
-      const zi = faceZF(cx + rr[i][0], cy + rr[i][1]) + 0.002;
-      const zj = faceZF(cx + rr[j][0], cy + rr[j][1]) + 0.002;
-      const A = [cx + rr[i][0], cy + rr[i][1], zi, 0, 0];
-      const B = [cx + rr[j][0], cy + rr[j][1], zj, 1, 0];
-      const C = [cx + rr[j][0] * 0.86, cy + rr[j][1] * 0.86, z0 - 0.130, 1, 1];
-      const D = [cx + rr[i][0] * 0.86, cy + rr[i][1] * 0.86, z0 - 0.130, 0, 1];
-      S.quad(A, B, C, D, MS_TRIM);
-    }
-    addBox(S, cx, cy, z0 - 0.142, 0.074, 0.060, 0.010, MS_TRIM, 6);
-    if (!LOD.detailed) continue;
-    for (let k = -1; k <= 1; k++) addBox(S, cx + k * 0.034, cy, z0 - 0.060, 0.005, 0.050, 0.020, MS_CARBON, 4);
-    // carbon canard, protruding from the bumper corner
-    const cnY = -0.160 + ACT.noseDY;
-    addBox(S, cx + sx * 0.078, cnY, faceZF(cx + sx * 0.078, cnY) - 0.020, 0.050, 0.006, 0.042, MS_CARBON, 4);
+    S.flip = sx !== dir;
+    panelBand(S, material, sections, fine ? 0.080 : 0.20, fine ? 0.045 : 0.12,
+      (u, v) => point(sx * u, v, depth), inner);
   }
-  if (!LOD.detailed) return;
-  // fender vents behind the front wheels — a real aperture in the flank, so the
-  // cavity and fins actually read
+  S.flip = false;
+}
+
+// Three related coachwork profiles. Keep wheel centres, glass cut lines,
+// light emitters and the physics envelope common to all of them.
+type BodyStyle = 'sprint' | 'touring' | 'track';
+function bodyStyle(seed: number): BodyStyle {
+  return seed === 0 || seed % 3 === 1 ? 'track' : seed % 3 === 2 ? 'touring' : 'sprint';
+}
+
+function addBumpers(S: Surf): void {
+  const front = (m: number, d: number, s: BandSection[], b?: number) => fasciaBand(S, true, m, d, s, b);
+  const rear = (m: number, d: number, s: BandSection[], b?: number) => fasciaBand(S, false, m, d, s, b);
+
+  // The tip of each painted blade curls down between the main radiator
+  // opening and its brake duct. Leave a slim painted bridge above the lip.
+  front(MS_TRIM, 0.018, [
+    [0, -0.309, 0.031], [0.263, -0.309, 0.019], [0.36, -0.304, -0.012],
+    [0.429, -0.292, -0.250],
+  ], -0.013);
+  front(MS_GAP, 0.023, [[0, -0.282, 0.001], [0.250, -0.282, -0.010], [0.331, -0.275, -0.039], [0.390, -0.265, -0.243]]);
+  front(MS_CARBON, 0.038, [
+    [0, -0.330, -0.290], [0.356, -0.330, -0.290], [0.510, -0.316, -0.282],
+    [0.616, -0.287, -0.257],
+  ], -0.020);
+  front(MS_TRIM, 0.018, [
+    [0.405, -0.046, -0.016], [0.470, -0.269, 0.012], [0.57, -0.264, 0.065],
+    [0.648, -0.131, 0.076], [0.673, 0.034, 0.077],
+  ], -0.017);
+  front(MS_GAP, 0.026, [
+    [0.447, -0.062, -0.023], [0.490, -0.234, -0.007], [0.56, -0.224, 0.035],
+    [0.622, -0.107, 0.046], [0.641, 0.014, 0.047],
+  ]);
+  if (LOD.detailed) {
+    for (let k = 0; k < 5; k++) {
+      const y = -0.249 + k * 0.050;
+      front(MS_TRIM, 0.032, [[0, y, y + 0.009], [0.382 - k * 0.015, y + 0.010, y + 0.019]], 0.020);
+    }
+    for (let i = 0; i < 3; i++) {
+      const y = -0.192 + i * 0.063;
+      front(MS_CARBON, 0.043, [[0.476 - i * 0.008, y, y + 0.014], [0.579 + i * 0.021, y + 0.037, y + 0.057]], 0.020);
+    }
+  }
+  // Slim split chevron, repeated between the rear lamps.
+  front(MS_BRIGHT, 0.017, [[0, 0.078, 0.099], [0.024, 0.084, 0.103], [0.09, 0.115, 0.118]], 0.004);
+
+  // Floating rear light shelf with a rolled black edge and inset face.
+  rear(MS_CARBON, 0.014, [
+    [0, 0.102, 0.267], [0.37, 0.102, 0.278], [0.596, 0.116, 0.309],
+    [0.742, 0.155, 0.323], [0.785, 0.268, 0.319],
+  ], -0.012);
+  rear(MS_GAP, 0.020, [
+    [0, 0.119, 0.248], [0.37, 0.119, 0.259], [0.605, 0.133, 0.289],
+    [0.726, 0.170, 0.302], [0.759, 0.263, 0.300],
+  ]);
+  rear(MS_BRIGHT, 0.031, [[0, 0.159, 0.190], [0.023, 0.166, 0.196], [0.112, 0.215, 0.217]], 0.020);
+  rear(MS_BRIGHT, 0.030, [[0, 0.133, 0.145], [0.018, 0.136, 0.149], [0.067, 0.166, 0.168]]);
+
+  // Outboard hot-air exits and a full-width lower valance around the pipes.
+  rear(MS_TRIM, 0.016, [
+    [0.494, -0.054, -0.032], [0.572, -0.141, 0.023], [0.697, -0.095, 0.075],
+    [0.765, 0.037, 0.090],
+  ], -0.012);
+  if (LOD.detailed) {
+    for (let k = 0; k < 3; k++) {
+      const y = -0.095 + k * 0.036;
+      rear(MS_CARBON, 0.025, [[0.554, y, y + 0.012], [0.706, y + 0.074, y + 0.086]], 0.012);
+    }
+  }
+  rear(MS_CARBON, 0.020, [
+    [0, -0.262, -0.060], [0.224, -0.262, -0.055], [0.306, -0.263, -0.076],
+    [0.52, -0.264, -0.09], [0.645, -0.19, -0.069], [0.711, -0.090, -0.038],
+  ], -0.015);
+  rear(MS_GAP, 0.028, [[0, -0.258, -0.117], [0.178, -0.258, -0.105], [0.228, -0.252, -0.136], [0.253, -0.250, -0.225]]);
   for (const sx of [-1, 1]) {
-    const ring: number[][] = [];
-    const back: number[][] = [];
-    const NV = 26;
-    for (let i = 0; i < NV; i++) {
-      const a = (i / NV) * TAU;
-      const zz = VENT_Z + Math.cos(a) * (VENT_HZ + 0.010);
-      const vv = VENT_V + Math.sin(a) * (VENT_HV + 0.004);
-      surfPoint(zz, vv * sx, _sp1);
-      surfNormal(zz, vv * sx, _snv);
-      ring.push([_sp1.x + _snv.x * 0.001, _sp1.y + _snv.y * 0.001, _sp1.z, i / NV, 0]);
-      back.push([
-        _sp1.x - _snv.x * 0.085 - (_sp1.x) * 0.0,
-        _sp1.y * 0.6 + VENT_CY * 0.4 - _snv.y * 0.085,
-        _sp1.z * 0.75 + VENT_Z * 0.25,
-        i / NV, 1,
+    for (const x of [0.056, 0.175]) {
+      const z = faceZR(x, -0.202 + ACT.tailDY);
+      addBox(S, sx * x, -0.218 + ACT.tailDY, z - 0.017, 0.007, 0.081, 0.048, MS_CARBON);
+    }
+  }
+}
+
+function addLampSignatures(S: Surf): void {
+  const hero = LOD.detailed;
+  const style = bodyStyle(ACT.seed);
+  const head = hero ? ML_LED : RS_HEAD;
+  const tail = hero ? ML_TAIL : RS_TAIL;
+  const front = (m: number, d: number, s: BandSection[], b?: number) => fasciaBand(S, true, m, d, s, b);
+  const rear = (m: number, d: number, s: BandSection[], b?: number) => fasciaBand(S, false, m, d, s, b);
+
+  front(hero ? ML_HOUSING : RS_DARK, 0.015, [
+    [0.203, 0.107, 0.116], [0.302, 0.069, 0.151], [0.485, 0.073, 0.189],
+    [0.643, 0.100, 0.216], [0.687, 0.168, 0.222],
+  ], -0.012);
+  front(head, 0.030, [
+    [0.232, 0.110, 0.114], [0.379, 0.143, 0.161], [0.553, 0.173, 0.193],
+    [0.657, 0.184, 0.205], [0.674, 0.194, 0.206],
+  ], 0.015);
+  front(head, 0.030, [[0.609, 0.105, 0.114], [0.649, 0.157, 0.203], [0.672, 0.192, 0.205]], 0.015);
+  if (hero) {
+    // Recessed circular projectors with a machined lip and convex glass.
+    for (const sx of [-1, 1]) for (const x of [0.436, 0.525]) {
+      const cy = 0.113 + (x - 0.436) * 0.15 + ACT.noseDY;
+      const point = (angle: number, r: number, depth: number) => {
+        const px = sx * x + Math.cos(angle) * r, y = cy + Math.sin(angle) * r;
+        return [px, y, faceZF(px, y) + depth, px, y];
+      };
+      for (let j = 0; j < 16; j++) {
+        const a = TAU * j / 16, b = TAU * (j + 1) / 16;
+        S.quad(point(a, 0.036, 0.017), point(b, 0.036, 0.017), point(b, 0.029, 0.03), point(a, 0.029, 0.03), ML_BEZEL);
+        S.quad(point(a, 0.029, 0.03), point(b, 0.029, 0.03), point(b, 0.024, 0.021), point(a, 0.024, 0.021), ML_REFLECTOR);
+        S.tri(point(a, 0.024, 0.022), point(b, 0.024, 0.022), point(0, 0, 0.033), ML_LENS);
+      }
+    }
+  } else {
+    front(head, 0.022, [[0.383, 0.094, 0.101], [0.49, 0.104, 0.129], [0.58, 0.129, 0.143]]);
+  }
+
+  if (style === 'touring') {
+    // Two pairs of narrow, rising blades.
+    for (const base of [0.161, 0.207]) rear(tail, 0.034, [
+      [0.169, base, base + 0.009], [0.35, base, base + 0.028], [0.668, base + 0.041, base + 0.065],
+      [0.731, base + 0.070, base + 0.076],
+    ]);
+  } else if (style === 'sprint') {
+    // Three separated fins, swept toward the shoulders.
+    for (const x of [0.279, 0.414, 0.549]) {
+      const y = 0.144 + (x - 0.279) * 0.065;
+      rear(tail, 0.033, [
+        [x, y, y + 0.008], [x + 0.038, y, y + 0.060], [x + 0.085, y + 0.043, y + 0.105],
+        [x + 0.131, y + 0.105, y + 0.114],
       ]);
     }
-    for (let i = 0; i < NV; i++) {
-      const j = (i + 1) % NV;
-      if (sx > 0) S.quad(ring[j], ring[i], back[i], back[j], MS_TRIM);
-      else S.quad(ring[i], ring[j], back[j], back[i], MS_TRIM);
-    }
-    // three carbon blades across the mouth (spacing tracks the vent's v half)
-    for (let k = -1; k <= 1; k++) {
-      surfPoint(VENT_Z, (VENT_V + k * VENT_HV * 0.6) * sx, _sp1);
-      surfNormal(VENT_Z, (VENT_V + k * VENT_HV * 0.6) * sx, _snv);
-      addBoxM(
-        S,
-        new THREE.Matrix4().makeTranslation(
-          _sp1.x - _snv.x * 0.026, _sp1.y - _snv.y * 0.026, _sp1.z,
-        ),
-        0.009, 0.010, 0.086, MS_CARBON, 4,
-      );
+  } else {
+    // A continuous running light and hooked outer blades. The dark gap
+    // separates their return stroke from the light bar in the chase view.
+    rear(tail, 0.032, [[0, 0.222, 0.236], [0.327, 0.228, 0.245], [0.607, 0.25, 0.279], [0.741, 0.26, 0.289]], 0.020);
+    rear(tail, 0.032, [
+      [0.308, 0.143, 0.147], [0.515, 0.148, 0.169], [0.664, 0.165, 0.191],
+      [0.713, 0.219, 0.262], [0.738, 0.258, 0.261],
+    ], 0.020);
+  }
+  if (hero) {
+    rear(ML_TAIL_LENS, 0.036, [[0, 0.216, 0.241], [0.29, 0.223, 0.25], [0.609, 0.246, 0.284], [0.741, 0.256, 0.293]]);
+    rear(ML_REVERSE, 0.032, [[0.138, 0.154, 0.167], [0.228, 0.154, 0.167], [0.258, 0.161, 0.167]], 0.021);
+    for (let i = 0; i < 5; i++) {
+      const x = 0.472 + i * 0.036, y = 0.177 + i * 0.005;
+      rear(ML_TAIL_REFL, 0.028, [[x, y, y + 0.009], [x + 0.018, y + 0.006, y + 0.034], [x + 0.037, y + 0.034, y + 0.037]]);
     }
   }
-  // bonnet louvres — sitting on the power bulge, not on the centreline height
+}
+
+// Wrap the graphics onto the same loft as the doors and bonnet. No decals,
+// runtime texture uploads or extra draw groups. Lateral seams face outward
+// on both sides, including the digits on the driver's right.
+function addTrackTrim(S: Surf): void {
+  const style = bodyStyle(ACT.seed);
+  const player = ACT.seed === 0;
+  const fine = LOD.detailed;
+  for (const sx of [-1, 1]) {
+    const flank = (z: number, v: number, lift: number) => {
+      surfPoint(z, sx * v, _sp1);
+      return [_sp1.x + sx * lift, _sp1.y, _sp1.z, z, v];
+    };
+    // Sweep from back to front across the sculpted door. The last two
+    // columns of each section describe its lower and upper rail.
+    const wrap = (m: number, lift: number, sections: BandSection[]) => {
+      S.flip = sx > 0;
+      panelBand(S, m, sections, fine ? 0.092 : 0.205, fine ? 0.024 : 0.055,
+        (z, v) => flank(z, v, lift));
+      S.flip = false;
+    };
+
+    // The intake turns under the rear haunch. A swept lip runs forward
+    // from it into the sill, with a different end treatment on the GT.
+    const skin = fine ? 0.006 : 0.012;
+    const ventTop = style === 'touring' ? 0.505 : 0.598;
+    wrap(MS_CARBON, skin, [[-1.024, 0.463, ventTop], [-0.901, 0.395, ventTop - 0.010],
+      [-0.482, 0.382, 0.457], [-0.32, 0.381, 0.420], [0.796, 0.376, 0.406], [0.89, 0.364, 0.396]]);
+    wrap(MS_GAP, skin + 0.007, [[-0.974, 0.478, ventTop - 0.025], [-0.9, 0.443, ventTop - 0.036], [-0.56, 0.433, 0.445]]);
+    wrap(MS_BRIGHT, skin + 0.013, [
+      [-0.932, 0.423, 0.433], [-0.544, 0.405, 0.42], [0.65, 0.397, 0.407],
+      [0.864, 0.391, 0.395],
+    ]);
+    // Black vent behind the front tyre, with a body-coloured flying blade.
+    wrap(MS_TRIM, skin, [[0.492, 0.607, 0.618], [0.611, 0.507, 0.618], [0.832, 0.46, 0.618], [0.894, 0.48, 0.615]]);
+    wrap(MS_GAP, skin + 0.007, [[0.533, 0.599, 0.606], [0.691, 0.518, 0.605], [0.856, 0.483, 0.604]]);
+    wrap(MS_PAINT, skin + 0.014, [[0.582, 0.556, 0.574], [0.73, 0.544, 0.562], [0.857, 0.536, 0.542]]);
+    // Glazing divider, inset under the cant rail.
+    wrap(MS_TRIM, skin, [[-0.943, 0.765, 0.773], [-0.895, 0.765, 0.89], [-0.851, 0.767, 0.909], [-0.793, 0.904, 0.913]]);
+
+    if (player) {
+      // Slanted 08, with chamfered counters. Express each ring in local
+      // (right, up) coordinates so the race number reads on both doors.
+      const octagon = (w: number, h: number, c: number) => [
+        [-w + c, -h], [w - c, -h], [w, -h + c], [w, h - c], [w - c, h], [-w + c, h], [-w, h - c], [-w, -h + c],
+      ];
+      for (const digit of [-1, 1]) {
+        const mark = (p: number[]) => flank(-0.048 - sx * (digit * 0.102 + p[0] + p[1] * 0.19),
+          0.534 + p[1] * 0.52, skin + 0.008);
+        const outer = octagon(0.088, 0.140, 0.034);
+        const inner = octagon(0.040, 0.101, 0.012);
+        for (let i = 0; i < 8; i++) {
+          const j = (i + 1) % 8;
+          const n = Math.max(1, Math.ceil(Math.abs(outer[i][1] - outer[j][1]) / 0.038));
+          const edge = (path: number[][], t: number) => mark([
+            lerp(path[i][0], path[j][0], t), lerp(path[i][1], path[j][1], t),
+          ]);
+          for (let k = 0; k < n; k++) {
+            S.quad(edge(outer, k / n), edge(outer, (k + 1) / n), edge(inner, (k + 1) / n), edge(inner, k / n), MS_BRIGHT);
+          }
+        }
+        if (digit > 0) S.quad(mark([-0.04, -0.017]), mark([0.04, -0.017]), mark([0.04, 0.017]), mark([-0.04, 0.017]), MS_BRIGHT);
+      }
+    } else {
+      const count = style === 'sprint' ? 3 : style === 'track' ? 2 : 1;
+      for (let i = 0; i < count; i++) {
+        const z = -0.48 + i * 0.116;
+        wrap(MS_BRIGHT, 0.017, [
+          [z, 0.443, 0.45], [z + 0.062, 0.443, 0.512], [z + 0.198, 0.56, 0.621],
+          [z + 0.260, 0.613, 0.621],
+        ]);
+      }
+    }
+  }
+
+  // A pair of narrow, off-centre pinstripes borders the carbon inlay.
+  // Stop at each glazing seal. Follow the fascia displacement at the nose.
+  if (style === 'touring') return;
+  const stripe = (z0: number, z1: number, x0: number, x1: number, m: number) => {
+    const steps = Math.ceil((z1 - z0) / (fine ? 0.045 : 0.090));
+    const pt = (x: number, z: number) => {
+      const y = surfaceTopYAt(z, x);
+      return [x, y + (fine ? 0.004 : 0.008), z + fasciaShift(x, y, z), x, z];
+    };
+    let a = pt(x0, z0), b = pt(x1, z0);
+    for (let i = 1; i <= steps; i++) {
+      const z = lerp(z0, z1, i / steps), c = pt(x1, z), d = pt(x0, z);
+      S.quad(a, d, c, b, m);
+      a = d; b = c;
+    }
+  };
+  for (const [a, b] of [[Z_TAIL, -1.62], [-1.035, -0.118], [0.454, Z_NOSE]]) {
+    if (style === 'track') {
+      stripe(a, b, 0.055, 0.237, MS_CARBON);
+      stripe(a, b, 0.253, 0.275, MS_BRIGHT);
+      stripe(a, b, 0.017, 0.039, MS_BRIGHT);
+    } else {
+      stripe(a, b, -0.175, -0.032, MS_TRIM);
+      stripe(a, b, 0.032, 0.175, MS_TRIM);
+    }
+  }
+}
+
+function addBonnetVents(S: Surf): void {
+  if (!LOD.detailed && ACT.seed !== 0) return;
   for (const sx of [-1, 1]) {
     for (let k = 0; k < 4; k++) {
       const z = 1.28 + k * 0.068;
@@ -3212,13 +3219,13 @@ function addMirrors(S: Surf, glass: Surf): void {
   }
 }
 
-function addExhausts(S: Surf): void {
+function addExhausts(S: Surf, metal = MS_BRIGHT, liner = MS_TRIM): void {
   const cy = -0.185 + ACT.tailDY;
   for (const cx of [-0.440, -0.318, 0.318, 0.440]) {
-    const zTip = faceZR(cx, cy) - 0.004;   // 4 mm proud of the fascia
+    const zTip = faceZR(cx, cy) - 0.052;
     // (axial z offset from the tip, radius)
     const prof: [number, number][] = [
-      [0.150, 0.042], [0.040, 0.044], [0.010, 0.050], [0.0, 0.056], [-0.004, 0.054],
+      [0.150, 0.042], [0.040, 0.044], [0.010, 0.050], [0.0, 0.053], [-0.002, 0.051], [0.001, 0.046],
     ];
     const seg = LOD.detailed ? 20 : 8;
     const rings: number[][][] = [];
@@ -3233,7 +3240,7 @@ function addExhausts(S: Surf): void {
     for (let k = 0; k < rings.length - 1; k++) {
       for (let i = 0; i < seg; i++) {
         // walked tip-wards (−z), so wind the other way for an outward normal
-        S.quad(rings[k][i], rings[k + 1][i], rings[k + 1][i + 1], rings[k][i + 1], MS_BRIGHT);
+        S.quad(rings[k][i], rings[k + 1][i], rings[k + 1][i + 1], rings[k][i + 1], metal);
       }
     }
     // dark bore running back inside
@@ -3243,8 +3250,8 @@ function addExhausts(S: Surf): void {
       const a = (i / seg) * TAU;
       back.push([cx + Math.cos(a) * 0.041, cy + Math.sin(a) * 0.041, zTip + 0.120, i / seg, 1]);
     }
-    for (let i = 0; i < seg; i++) S.quad(last[i + 1], last[i], back[i], back[i + 1], MS_TRIM);
-    addBox(S, cx, cy, zTip + 0.128, 0.042, 0.042, 0.006, MS_TRIM, 2);
+    for (let i = 0; i < seg; i++) S.quad(last[i + 1], last[i], back[i], back[i + 1], liner);
+    addBox(S, cx, cy, zTip + 0.128, 0.042, 0.042, 0.006, liner, 2);
   }
 }
 
@@ -3256,47 +3263,14 @@ function addDetailBits(S: Surf): void {
     const bx = flankX(z, y) * sx;
     // A single flush pull sitting in a recess, not a cluster standing off the
     // skin: the dark box is the cavity, the bright bar the grab edge inside it.
-    addBoxM(S, new THREE.Matrix4().makeTranslation(bx - sx * 0.022, y, z), 0.016, 0.024, 0.092, MS_TRIM, 3);
-    addBoxM(S, new THREE.Matrix4().makeTranslation(bx - sx * 0.013, y - 0.005, z), 0.008, 0.009, 0.076, MS_BRIGHT, 3);
+    addBoxM(S, new THREE.Matrix4().makeTranslation(bx - sx * 0.005, y, z), 0.014, 0.013, 0.081, MS_TRIM, 3);
+    addBoxM(S, new THREE.Matrix4().makeTranslation(bx + sx * 0.011, y - 0.001, z), 0.004, 0.005, 0.060, MS_BRIGHT, 3);
   }
   // Side badge. Was a single 10 × 42 mm bright bar — "a 6px white smear with no
   // shape". A badge only reads if it has an interior: a dark recess, a chrome
   // surround standing proud of it, and a raised centre bar inside that, so at any
   // distance where it is legible at all there are three values in it rather than
   // one. 62 mm long, which is a real fender badge.
-  for (const sx of [-1, 1]) {
-    const z = 0.82;
-    const y = 0.245;
-    const bx = flankX(z, y) * sx;
-    const M = (o: number) => new THREE.Matrix4().makeTranslation(bx - sx * o, y, z);
-    addBoxM(S, M(0.0035), 0.004, 0.015, 0.062, MS_GAP, 2);
-    addBoxM(S, M(0.0015), 0.003, 0.013, 0.058, MS_BRIGHT, 2);
-    addBoxM(S, M(-0.0005), 0.002, 0.006, 0.048, MS_GAP, 2);
-  }
-  // Fuel filler on the LEFT rear quarter: a recessed cup with a flush cap. Along
-  // with the door shut it is the detail that says "this panel opens".
-  //
-  // HANDED, and it was on the wrong side: the x was hard-negated in the belief
-  // that −x was the car's left. −x is the RIGHT (see the handedness block), so
-  // the filler sat on the driver's-right quarter. It is placed along LEFT_X now.
-  {
-    const z = -1.30;
-    const y = 0.330;
-    const sx = LEFT_X;
-    const bx = flankX(z, y);
-    addBoxM(S, new THREE.Matrix4().makeTranslation(sx * (bx - 0.014), y, z), 0.014, 0.062, 0.062, MS_GAP, 2);
-    addBoxM(S, new THREE.Matrix4().makeTranslation(sx * (bx - 0.0055), y, z), 0.005, 0.053, 0.053, MS_BRIGHT, 2);
-  }
-  // rear badge + numberplate recess, on the fascia face. The recess is GAP
-  // black, not satin trim: as satin it returned the sky as a flat light-grey
-  // rectangle on the dark chevron panel — "untextured placeholder decals".
-  {
-    const by = 0.075 + ACT.tailDY;
-    const py = -0.075 + ACT.tailDY;
-    addBox(S, 0, by, faceZR(0, by) - 0.002, 0.060, 0.024, 0.008, MS_BRIGHT, 2);
-    addBox(S, 0, py, faceZR(0, py) + 0.006, 0.155, 0.055, 0.010, MS_GAP, 3);
-  }
-  // wipers, parked along the cowl
   for (const sx of [-1, 1]) {
     const rail: THREE.Vector3[] = [];
     const up: THREE.Vector3[] = [];
@@ -3310,192 +3284,6 @@ function addDetailBits(S: Surf): void {
     }
     addSweep(S, rail, up, roundRect(0.008, 0.006, 0.003, 2), MS_TRIM, true, true);
   }
-  // Roof antenna fin, sitting on the roof rather than floating over it. TRIM,
-  // not paint: in body colour it read as "a bare red rod poking from the roof
-  // centre" — a production shark fin is moulded black plastic.
-  addBoxM(
-    S,
-    new THREE.Matrix4().makeTranslation(0, surfaceTopY(-0.98) + 0.018, -0.98),
-    0.011, 0.028, 0.10, MS_TRIM, 2,
-  );
-}
-
-// ═══════════════════════════════════════════════════════ lamps
-
-function addHeadlights(S: Surf): void {
-  for (const sx of [-1, 1]) {
-    const cx = sx * 0.480;
-    const cy = 0.185 + ACT.noseDY;
-    const cz = faceZF(cx, cy) - 0.098;
-    /** Fascia-following z for a point on the lamp mouth. */
-    const mouth = (x: number, y: number) => faceZF(x, y);
-    // housing recess; outline 14 mm proud of the fascia aperture
-    const rr = roundRect(0.159, 0.064, 0.034, 3);
-    for (let i = 0; i < rr.length; i++) {
-      const j = (i + 1) % rr.length;
-      const A = [cx + rr[i][0], cy + rr[i][1] * 1.0, mouth(cx + rr[i][0], cy + rr[i][1]), 0, 0];
-      const B = [cx + rr[j][0], cy + rr[j][1] * 1.0, mouth(cx + rr[j][0], cy + rr[j][1]), 1, 0];
-      const C = [cx + rr[j][0] * 0.88, cy + rr[j][1] * 0.88, cz - 0.020, 1, 1];
-      const D = [cx + rr[i][0] * 0.88, cy + rr[i][1] * 0.88, cz - 0.020, 0, 1];
-      S.quad(A, B, C, D, ML_HOUSING);
-    }
-    addBox(S, cx, cy, cz - 0.032, 0.158, 0.054, 0.012, ML_HOUSING, 4);
-    // two projector bowls
-    for (const dx of [-0.076, 0.054]) {
-      const bx = cx + dx * (sx > 0 ? 1 : -1);
-      const prof: number[] = [];
-      for (let i = 0; i <= 8; i++) {
-        const t = i / 8;
-        prof.push(-0.062 + t * 0.062, 0.006 + Math.pow(t, 0.72) * 0.052);
-      }
-      const rings: number[][][] = [];
-      const seg = 20;
-      for (let k = 0; k < prof.length; k += 2) {
-        const ring: number[][] = [];
-        for (let i = 0; i <= seg; i++) {
-          const a = (i / seg) * TAU;
-          ring.push([bx + Math.cos(a) * prof[k + 1], cy + Math.sin(a) * prof[k + 1], cz - 0.020 + prof[k] + 0.062, i / seg, k]);
-        }
-        rings.push(ring);
-      }
-      for (let k = 0; k < rings.length - 1; k++) {
-        for (let i = 0; i < seg; i++) {
-          S.quad(rings[k][i + 1], rings[k][i], rings[k + 1][i], rings[k + 1][i + 1], ML_REFLECTOR);
-        }
-      }
-      // projector lens
-      const seg2 = 20;
-      const lens: number[][] = [];
-      for (let i = 0; i <= seg2; i++) {
-        const a = (i / seg2) * TAU;
-        lens.push([bx + Math.cos(a) * 0.040, cy + Math.sin(a) * 0.040, cz + 0.030, i / seg2, 0]);
-      }
-      const centre = [bx, cy, cz + 0.046, 0.5, 0.5];
-      for (let i = 0; i < seg2; i++) S.tri(lens[i], lens[i + 1], centre, ML_LENS);
-      // LED ring
-      for (let i = 0; i < seg2; i++) {
-        const a0 = (i / seg2) * TAU;
-        const a1 = ((i + 1) / seg2) * TAU;
-        const r0 = 0.044;
-        const r1 = 0.052;
-        S.quad(
-          [bx + Math.cos(a0) * r0, cy + Math.sin(a0) * r0, cz + 0.026, 0, 0],
-          [bx + Math.cos(a1) * r0, cy + Math.sin(a1) * r0, cz + 0.026, 1, 0],
-          [bx + Math.cos(a1) * r1, cy + Math.sin(a1) * r1, cz + 0.024, 1, 1],
-          [bx + Math.cos(a0) * r1, cy + Math.sin(a0) * r1, cz + 0.024, 0, 1],
-          ML_LED,
-        );
-      }
-    }
-    // DRL blade along the top of the cluster
-    const blade: THREE.Vector3[] = [];
-    const up: THREE.Vector3[] = [];
-    for (let i = 0; i <= 8; i++) {
-      const t = i / 8;
-      const x = cx + sx * lerp(-0.16, 0.16, t);
-      const z = cz + 0.072 - Math.abs(lerp(-0.16, 0.16, t)) * 0.30;
-      blade.push(new THREE.Vector3(x, cy + 0.052 + t * 0.006, z));
-      up.push(new THREE.Vector3(0, 1, 0));
-    }
-    addSweep(S, blade, up, [[-0.007, 0], [0.007, 0], [0.007, 0.013], [-0.007, 0.013]], ML_LED, true, true);
-    // outer cover lens — ML_COVER, not ML_LENS: clear glass that stays clear
-    // at night while the projector lenses and LED ring behind it do the glowing.
-    const cov = roundRect(0.176, 0.060, 0.036, 3);
-    const covC = [cx, cy, faceZF(cx, cy) + 0.004, 0.5, 0.5];
-    for (let i = 0; i < cov.length; i++) {
-      const j = (i + 1) % cov.length;
-      const A = [cx + cov[i][0], cy + cov[i][1], faceZF(cx + cov[i][0], cy + cov[i][1]) - 0.002, 0, 0];
-      const B = [cx + cov[j][0], cy + cov[j][1], faceZF(cx + cov[j][0], cy + cov[j][1]) - 0.002, 1, 0];
-      S.tri(A, B, covC, ML_COVER);
-    }
-  }
-}
-
-/**
- * Rear lamp clusters.
- *
- * The pass-02 noon frame caught one cluster rendering as three blazing white
- * quads while the other rendered as three red lenses in a dark housing. The
- * geometry is provably mirror-symmetric — one loop, one translation — so it was
- * never a modelling asymmetry: the three reflector cups shared the HEADLAMP
- * reflector, a roughness-0.055 metal mirror at envMapIntensity 1.6, and the
- * off-axis noon sun landed its specular lobe inside one cluster's cones and not
- * the other's. Bloom then finished the job.
- *
- * A tail lamp is not a mirror. The cups now use a fluted, red-tinted reflector
- * that cannot reach white under any sky, the lens carries a real Fresnel alpha
- * so it stays a deep ruby pane over the elements at every angle, and the whole
- * assembly is driven from one emissive state so all six elements move together.
- */
-function addTaillights(S: Surf): void {
-  const cy = 0.185 + ACT.tailDY;
-  /** Fascia-following mouth plane, 2 mm inside the skin. */
-  const mz = (x: number, y: number) => faceZR(x, y) + 0.002;
-  for (const sx of [-1, 1]) {
-    const cx = sx * 0.470;
-    const zc = mz(cx, cy);
-    // outline 14 mm proud of the aperture so the cut edge is covered
-    const rr = roundRect(0.248, 0.056, 0.030, 3);
-    for (let i = 0; i < rr.length; i++) {
-      const j = (i + 1) % rr.length;
-      const A = [cx + rr[i][0], cy + rr[i][1], mz(cx + rr[i][0], cy + rr[i][1]), 0, 0];
-      const B = [cx + rr[j][0], cy + rr[j][1], mz(cx + rr[j][0], cy + rr[j][1]), 1, 0];
-      const C = [cx + rr[j][0] * 0.9, cy + rr[j][1] * 0.9, zc + 0.080, 1, 1];
-      const D = [cx + rr[i][0] * 0.9, cy + rr[i][1] * 0.9, zc + 0.080, 0, 1];
-      S.quad(B, A, D, C, ML_HOUSING);
-    }
-    addBox(S, cx, cy, zc + 0.088, 0.226, 0.048, 0.008, ML_HOUSING, 5);
-    // Bezel standing proud of the housing mouth. Without it the lamp is a black
-    // rectangle by day, which is what made these read as radiator grilles.
-    const bez = roundRect(0.254, 0.060, 0.032, 3);
-    const bin = roundRect(0.238, 0.048, 0.028, 3);
-    for (let i = 0; i < bez.length; i++) {
-      const j = (i + 1) % bez.length;
-      S.quad(
-        [cx + bez[i][0], cy + bez[i][1], mz(cx + bez[i][0], cy + bez[i][1]) - 0.008, 0, 0],
-        [cx + bez[j][0], cy + bez[j][1], mz(cx + bez[j][0], cy + bez[j][1]) - 0.008, 1, 0],
-        [cx + bin[j][0], cy + bin[j][1], zc + 0.012, 1, 1],
-        [cx + bin[i][0], cy + bin[i][1], zc + 0.012, 0, 1],
-        ML_BEZEL,
-      );
-    }
-    // Three reflector cups, each with its own LED element inside it, rather than
-    // five identical blocks in a row (the "ladder"). Fluted: alternate ring
-    // points step in and out so the cup breaks the sun into many small facets
-    // instead of one mirror lobe.
-    for (let k = -1; k <= 1; k++) {
-      const ex = cx + k * 0.122;
-      const cup = roundRect(0.052, 0.034, 0.020, 4);
-      for (let i = 0; i < cup.length; i++) {
-        const j = (i + 1) % cup.length;
-        const fi = i & 1 ? 0.36 : 0.48;
-        const fj = j & 1 ? 0.36 : 0.48;
-        S.quad(
-          [ex + cup[j][0], cy + cup[j][1], zc + 0.014, 0, 0],
-          [ex + cup[i][0], cy + cup[i][1], zc + 0.014, 1, 0],
-          [ex + cup[i][0] * fi, cy + cup[i][1] * fi, zc + 0.062, 1, 1],
-          [ex + cup[j][0] * fj, cy + cup[j][1] * fj, zc + 0.062, 0, 1],
-          ML_TAIL_REFL,
-        );
-      }
-      addBox(S, ex, cy, zc + 0.052, 0.030, 0.020, 0.008, ML_TAIL, 3);
-    }
-    // reversing light at the inboard end of each cluster
-    addBox(S, cx - sx * 0.198, cy, zc + 0.044, 0.026, 0.018, 0.010, ML_REVERSE, 2);
-    // outer lens, slightly domed
-    const lensC = [cx, cy, zc - 0.016, 0.5, 0.5];
-    for (let i = 0; i < rr.length; i++) {
-      const j = (i + 1) % rr.length;
-      const A = [cx + rr[i][0], cy + rr[i][1], mz(cx + rr[i][0], cy + rr[i][1]), 0, 0];
-      const B = [cx + rr[j][0], cy + rr[j][1], mz(cx + rr[j][0], cy + rr[j][1]), 1, 0];
-      S.tri(B, A, lensC, ML_TAIL_LENS);
-    }
-  }
-  // Trim spine joining the two clusters. Only the 6 mm core is emissive — the
-  // old full-width bar blew out to one solid orange slab under bloom.
-  const sz = mz(0, cy);
-  addBox(S, 0, cy, sz + 0.006, 0.255, 0.014, 0.010, ML_BEZEL, 6);
-  addBox(S, 0, cy, sz - 0.001, 0.235, 0.006, 0.008, ML_TAIL, 6);
 }
 
 // ═══════════════════════════════════════════════════════ wheels
@@ -3596,8 +3384,12 @@ function buildWheelGeometry(front: boolean): { surf: Surf; caliper: Surf } {
     hw * 0.90, rimR + 0.005,
   ];
   addRevolveX(S, barrel, SEG, MW_BARREL, { uRep: 1, vScale: 6, inward: true });
-  // polished outboard lip, facing out
-  addRevolveX(S, [hw * 0.74, rimR + 0.006, hw * 0.84, rimR + 0.011, hw * 0.90, rimR + 0.005], SEG, MW_ALLOY, { vScale: 6, inward: true });
+  // Rolled, polished lip. Place the front face beyond the bead so the
+  // spokes visibly terminate at the rim even at a grazing camera angle.
+  addRevolveX(S, [
+    hw * 0.90, rimR + 0.011, hw * 0.99, rimR + 0.007,
+    hw * 0.99, rimR - 0.007, hw * 0.86, rimR - 0.013,
+  ], SEG, MW_ALLOY, { vScale: 6 });
   // Moulded sidewall rib. At 3 m this is the difference between a tyre and a
   // black torus: it catches a soft line of light all the way round the sidewall,
   // and it is where a real casing carries its lettering.
@@ -3630,7 +3422,7 @@ function buildWheelGeometry(front: boolean): { surf: Surf; caliper: Surf } {
   }
 
   // ── hub barrel + centre lock ──────────────────────────────────────────────
-  const hubX = -hw * 0.20;
+  const hubX = -hw * 0.06;
   const hub: number[] = [
     -hw * 0.36, 0.076,
     hubX - 0.010, 0.070,
@@ -3638,10 +3430,11 @@ function buildWheelGeometry(front: boolean): { surf: Surf; caliper: Surf } {
     hubX + 0.042, 0.052,
   ];
   addRevolveX(S, hub, Math.max(14, SEG >> 1), MW_HUB, { vScale: 6 });
-  // centre-lock nut (hex) + cap — hero only; the hub revolve already closes the
-  // centre of the wheel, so a rival loses a fastener, not a hole.
+  // Raised hub ring on all wheels, with a centre-lock nut on the player car.
+  addRevolveX(S, [hw * 0.12, 0.062, hw * 0.27, 0.066, hw * 0.31, 0.052, hw * 0.30, 0.036],
+    Math.max(12, SEG >> 1), MW_ALLOY, { vScale: 4 });
   const nutX = hubX + 0.042;
-  const hexR = 0.046;
+  const hexR = 0.035;
   const hexPts: number[][] = [];
   for (let i = 0; LOD.detailed && i < 6; i++) {
     const a = (i / 6) * TAU + 0.26;
@@ -3663,23 +3456,21 @@ function buildWheelGeometry(front: boolean): { surf: Surf; caliper: Surf } {
 
   // ── spokes: 10 blades, dished so the face reaches the outboard rim lip ────
   const NSPOKE = LOD.spokes;
-  const spokeR0 = 0.068;
-  const spokeR1 = rimR - 0.024;
+  const spokeR0 = 0.052;
+  const spokeR1 = rimR - 0.003;
   for (let s = 0; s < NSPOKE; s++) {
-    const base = (s / NSPOKE) * TAU;
+    const paired = NSPOKE === 10;
+    const base = paired ? Math.floor(s / 2) * TAU / 5 : s * TAU / NSPOKE;
     const rings: number[][][] = [];
     const STEPS = LOD.spokeSteps;
     for (let i = 0; i <= STEPS; i++) {
       const t = i / STEPS;
       const r = lerp(spokeR0, spokeR1, t);
       // a touch of twist, and a concave dish out to the rim flange
-      const ang = base + (1 - t) * 0.085;
-      const x = lerp(-hw * 0.20, hw * 0.62, Math.pow(t, 1.25));
-      // tangential half-width must stay well inside the 36° spoke pitch.
-      // Widened ~15% for pass 01 ("narrow spoke gaps in the rim mesh"): the
-      // gaps between blades were wider than the blades themselves, which is
-      // half of why the wheel read see-through.
-      const halfW = Math.min(lerp(0.019, 0.059, Math.pow(t, 0.8)), r * 0.44);
+      const fork = (s % 2 ? 1 : -1) * (0.104 + 0.168 * t);
+      const ang = base + (1 - t) * 0.105 + (paired ? fork : 0);
+      const x = lerp(hw * 0.18, hw * 0.86, t * (2 - t));
+      const halfW = paired ? lerp(0.0165, 0.012, t) : lerp(0.029, 0.020, t);
       const halfT = lerp(0.017, 0.009, t);
       const ring: number[][] = [];
       const sect = roundRect(halfW, halfT, Math.min(halfW, halfT) * 0.55, 2);
@@ -4663,80 +4454,18 @@ const RS_HEAD = 4;
 /** MS_* → RS_*. gap / trim / carbon all become the one dark structural black. */
 const RIVAL_SHELL_REMAP = [RS_PAINT, RS_DARK, RS_DARK, RS_DARK, RS_BRIGHT];
 /** MW_* → 0 = alloy-ish metal, 1 = rubber. Two draw calls for 28 wheels. */
-// MW_ALLOY/DISC/HUB/BARREL → rival alloy; MW_TYRE and MW_WALL → rival rubber.
-const RIVAL_WHEEL_REMAP = [0, 1, 0, 0, 0, 1];
+// Only the spokes, rim lip and hub ring take the driver's alloy colour.
+// Reuse the dark wheel batch behind them to make each spoke legible.
+const RIVAL_WHEEL_REMAP = [0, 1, 1, 1, 1, 1];
 
-/**
- * Lamp MASSES for a rival, in place of the hero's modelled assemblies.
- *
- * The brief for the rival LOD is "lamp masses that read as lamps", and what makes
- * something read as a lamp at 8–40 m is not a projector bowl: it is a dark socket
- * recessed into the panel with a bright element sitting inside it. Two values and
- * a shadow line. So each corner gets a housing swept back from the fascia cut, a
- * back panel, and emissive blocks — ~150 triangles a side against the hero's 2,328
- * for the four clusters, and the same silhouette from any distance a rival is at.
- *
- * Every z comes from `faceZF` / `faceZR` at the point's own (x, y), exactly as the
- * hero's do, so the assembly wraps around the bumper crown instead of standing on
- * a plane in front of it — which is what made the old blockout's lamps look glued
- * on. The openings these fill are cut by `AP_FRONT` / `AP_REAR`, so they are not
- * optional: without them the fascia has holes in it.
- */
-function addRivalLamps(S: Surf): void {
-  const fy = 0.185 + ACT.noseDY;
-  for (const sx of [-1, 1]) {
-    const cx = sx * 0.480;
-    const rr = roundRect(0.159, 0.064, 0.034, 2);
-    const back = faceZF(cx, fy) - 0.075;
-    for (let i = 0; i < rr.length; i++) {
-      const j = (i + 1) % rr.length;
-      S.quad(
-        [cx + rr[i][0], fy + rr[i][1], faceZF(cx + rr[i][0], fy + rr[i][1]), 0, 0],
-        [cx + rr[j][0], fy + rr[j][1], faceZF(cx + rr[j][0], fy + rr[j][1]), 1, 0],
-        [cx + rr[j][0] * 0.86, fy + rr[j][1] * 0.86, back, 1, 1],
-        [cx + rr[i][0] * 0.86, fy + rr[i][1] * 0.86, back, 0, 1],
-        RS_DARK,
-      );
-    }
-    addBox(S, cx, fy, back - 0.008, 0.150, 0.058, 0.008, RS_DARK, 3);
-    // two projector faces, set back inside the socket
-    for (const dx of [-0.070, 0.062]) {
-      addBox(S, cx + sx * dx, fy, back + 0.042, 0.042, 0.034, 0.010, RS_HEAD, 2);
-    }
-    // DRL blade along the top of the cluster — the one line that says "modern car"
-    const dy = fy + 0.050;
-    addBox(S, cx, dy, faceZF(cx, dy) - 0.013, 0.148, 0.007, 0.010, RS_HEAD, 2);
-  }
-
-  const ry = 0.185 + ACT.tailDY;
-  // The cluster's half-width tracks the seed's rear plan taper, so a narrowed tail
-  // cannot end up with its lamp hanging off the corner of the panel.
-  const rhw = 0.248 * ACT.tailW;
-  for (const sx of [-1, 1]) {
-    const cx = sx * 0.470;
-    const rr = roundRect(rhw, 0.056, 0.030, 2);
-    const back = faceZR(cx, ry) + 0.070;
-    for (let i = 0; i < rr.length; i++) {
-      const j = (i + 1) % rr.length;
-      // wound the other way: this fascia faces −z
-      S.quad(
-        [cx + rr[j][0], ry + rr[j][1], faceZR(cx + rr[j][0], ry + rr[j][1]), 0, 0],
-        [cx + rr[i][0], ry + rr[i][1], faceZR(cx + rr[i][0], ry + rr[i][1]), 1, 0],
-        [cx + rr[i][0] * 0.88, ry + rr[i][1] * 0.88, back, 1, 1],
-        [cx + rr[j][0] * 0.88, ry + rr[j][1] * 0.88, back, 0, 1],
-        RS_DARK,
-      );
-    }
-    addBox(S, cx, ry, back + 0.008, rhw * 0.92, 0.050, 0.008, RS_DARK, 3);
-    // one continuous red bar plus three brighter blocks inside it
-    addBox(S, cx, ry, back - 0.026, rhw * 0.90, 0.038, 0.010, RS_TAIL, 4);
-    for (let k = -1; k <= 1; k++) {
-      addBox(S, cx + k * rhw * 0.49, ry, back - 0.040, rhw * 0.22, 0.020, 0.008, RS_TAIL, 2);
-    }
-  }
-  // trim spine joining the two clusters
-  addBox(S, 0, ry, faceZR(0, ry) + 0.007, 0.230, 0.007, 0.008, RS_TAIL, 6);
-}
+const WING_Z = -1.83;
+const WING_HEIGHT = 0.121;
+const WING_TRAVEL = 0.034;
+const WING_SPAN = 0.805; // centre to endplate
+const WING_ENDPLATE: [number, number][] = [
+  [0.122, -0.042], [0.122, 0.040], [0.044, 0.066], [-0.080, 0.060],
+  [-0.114, 0.024], [-0.114, -0.040], [-0.050, -0.066], [0.070, -0.066],
+];
 
 /**
  * A rival's rear wing. The hero's aerofoil at a quarter of the sampling, without
@@ -4783,16 +4512,13 @@ function addRivalWing(S: Surf, span: number): void {
       const t = i / NN;
       neck.push(new THREE.Vector3(
         sx * lerp(0.400, 0.430, t),
-        lerp(-0.094, 0.030, t) + Math.sin(t * Math.PI) * 0.014,
+        lerp(-0.132, 0.030, t) + Math.sin(t * Math.PI) * 0.014,
         lerp(0.104, -0.020, t * t),
       ));
       nUp.push(new THREE.Vector3(1, 0, 0));
     }
     addSweep(S, neck, nUp, roundRect(0.036, 0.010, 0.007, 1), RS_DARK, true, true);
-    const ep: [number, number][] = [
-      [0.150, -0.055], [0.150, 0.052], [0.052, 0.086], [-0.098, 0.078],
-      [-0.140, 0.030], [-0.140, -0.052], [-0.060, -0.086], [0.086, -0.086],
-    ];
+    const ep = WING_ENDPLATE;
     const x0 = sx * (span - 0.004);
     const x1 = sx * (span + 0.005);
     for (let i = 0; i < ep.length; i++) {
@@ -4882,7 +4608,7 @@ export interface CarMaterialPool {
   interior: THREE.Material[];
   /** housing, reflector, lens, LED, tail, tail lens, reverse, bezel, tail reflector. */
   lamp: THREE.Material[];
-  /** alloy, tyre, FRONT disc, hub, rim barrel. */
+  /** alloy, tyre, FRONT disc, hub, rim barrel, sidewall. */
   wheel: THREE.Material[];
   /** as `wheel`, with the REAR disc in the disc slot. */
   wheelRear: THREE.Material[];
@@ -5175,13 +4901,10 @@ function buildShadowProxy(sh: Shell): THREE.BufferGeometry {
     }
   }
 
-  // ── rear wing: a plate at mid-travel. The real element swings 75 mm and 15°
-  // under active aero; the shadow of a 0.21 m chord on a boot lid does not
-  // survive that distinction, and giving it its own caster would cost four more
-  // shadow draw calls to say the same thing. Position tracks the pass-01 wing
-  // move to the decklid: base = deck + 0.062, plus ~38 mm of mid-travel.
+  // Shadow proxy at mid-travel, batched with the shell.
   {
-    const hx = 0.545, wy = surfaceTopY(-1.83) + 0.100, hy = 0.024, wz = -1.83, hz = 0.105;
+    const hx = WING_SPAN, hy = 0.024, hz = 0.105, wz = WING_Z;
+    const wy = surfaceTopY(wz) + WING_HEIGHT + WING_TRAVEL / 2;
     const V: number[][] = [
       [-hx, wy - hy, wz - hz], [hx, wy - hy, wz - hz], [hx, wy + hy, wz - hz], [-hx, wy + hy, wz - hz],
       [-hx, wy - hy, wz + hz], [hx, wy - hy, wz + hz], [hx, wy + hy, wz + hz], [-hx, wy + hy, wz + hz],
@@ -5302,19 +5025,19 @@ function rivalSharedMaterials(): RivalShared {
   });
   dark.name = 'rivalTrim';
   const bright = new THREE.MeshPhysicalMaterial({
-    color: 0xb4b9c0, metalness: 1, roughness: 0.28, envMapIntensity: 0.9,
+    color: 0xbfc6ce, metalness: 0.68, roughness: 0.32, envMapIntensity: 0.9,
   });
   bright.name = 'rivalBright';
   patchPaintKnee(bright);
   const glass = new THREE.MeshPhysicalMaterial({
     color: 0x161d1c, metalness: 0, roughness: 0.030, ior: 1.52,
-    transparent: true, opacity: 0.15, specularIntensity: 1.0, envMapIntensity: 1.5,
+    transparent: true, opacity: 0.89, specularIntensity: 0.62, envMapIntensity: 0.88,
     side: THREE.FrontSide, depthWrite: false,
   });
   glass.name = 'rivalGlass';
   patchGlassFresnel(glass);
   const alloy = new THREE.MeshPhysicalMaterial({
-    color: 0x7f848a, metalness: 1, roughness: 0.34, envMapIntensity: 0.85, side: THREE.DoubleSide,
+    color: 0xb5b6b9, metalness: 0.68, roughness: 0.34, envMapIntensity: 0.85, side: THREE.DoubleSide,
   });
   alloy.name = 'rivalAlloy';
   patchPaintKnee(alloy);
@@ -5358,7 +5081,7 @@ function buildRivalCar(opts: CarBuildOptions): CarBuild {
   patchPaintKnee(paint);
   const { dark, bright, glass, alloy, rubber } = rivalSharedMaterials();
   const tail = new THREE.MeshStandardMaterial({
-    color: 0x2a0304, emissive: 0xff0810, emissiveIntensity: 0.72, roughness: 0.35, metalness: 0,
+    color: 0x690106, emissive: 0xff0308, emissiveIntensity: 0.72, roughness: 0.35, metalness: 0,
   });
   tail.name = 'rivalTailLamp';
   tail.userData.role = 'tailLamp';
@@ -5388,15 +5111,16 @@ function buildRivalCar(opts: CarBuildOptions): CarBuild {
   addArchLiner(bodySurf, AXLE_R_Z, ARCH_R_R, -1, MS_TRIM, MS_PAINT);
   addSplitterAndDiffuser(bodySurf);
   addSideSkirts(bodySurf);
-  addGrille(bodySurf);
-  addIntakes(bodySurf);
+  addBumpers(bodySurf);
+  addTrackTrim(bodySurf);
+  addBonnetVents(bodySurf);
   addMirrors(bodySurf, glassSurf);
   addExhausts(bodySurf);
 
   // Lamps are authored in RS_* directly, so they go in their own Surf rather than
   // through the shell remap.
   const lampSurf = new Surf();
-  addRivalLamps(lampSurf);
+  addLampSignatures(lampSurf);
 
   const bodyBuilt = bodySurf.build(32);
   const bodyPool: THREE.Material[] = [paint, dark, bright];
@@ -5418,22 +5142,29 @@ function buildRivalCar(opts: CarBuildOptions): CarBuild {
   out.bodyGroup.add(lampMesh);
 
   // ── rear wing ─────────────────────────────────────────────────────────────
-  // Authored in wing-local space exactly as the hero's is, so it needs its own
-  // mesh under `wingGroup`. Placement is DERIVED, not the hero's literal
-  // (0, 0.560, −1.985): `profileSeed` moves both the tail and the boot deck, and a
-  // wing sitting at a constant height above a deck that has moved is exactly the
-  // "floating shelf" the rival blockout was accused of. 236 mm ahead of the tail
-  // and 72 mm above the deck are the hero's own offsets, measured.
+  // Measure from each car's own deck as the seeds change the rear overhang.
   const wingSurf = new Surf();
-  addRivalWing(wingSurf, 0.545);
+  const style = bodyStyle(ACT.seed);
+  if (style === 'touring') {
+    // Integrated ducktail on the taller GT instead of a pedestal wing.
+    const rail: THREE.Vector3[] = [], up: THREE.Vector3[] = [];
+    for (let i=-6; i <= 6; i++) {
+      const t = i / 6;
+      rail.push(new THREE.Vector3(t * 0.735, -0.014 - t * t * 0.041, t * t * 0.055));
+      up.push(new THREE.Vector3(0, 1, 0));
+    }
+    addSweep(wingSurf, rail, up, [[-0.072, -0.060], [0.076, -0.060], [0.066, 0.037], [0.035, 0.035]], RS_PAINT, true, true);
+  } else {
+    addRivalWing(wingSurf, style === 'track' ? 0.795 : 0.692);
+  }
   const wingBuilt = wingSurf.build(36);
   const wingMats: THREE.Material[] = [];
   for (const id of wingBuilt.order) wingMats.push(lampPool[id] ?? dark);
   const wingMesh = new THREE.Mesh(G(wingBuilt.geometry), wingMats);
   wingMesh.castShadow = true;
   wingMesh.frustumCulled = false;
-  const zWing = Z_TAIL + 0.236;
-  out.wingGroup.position.set(0, surfaceTopY(zWing) + 0.072, zWing);
+  const zWing = Z_TAIL + (style === 'touring' ? 0.094 : 0.215);
+  out.wingGroup.position.set(0, surfaceTopY(zWing) + (style === 'track' ? 0.098 : style === 'sprint' ? 0.060 : 0.032), zWing);
   out.wingGroup.add(wingMesh);
   out.bodyGroup.add(out.wingGroup);
 
@@ -5467,167 +5198,117 @@ function buildRivalCar(opts: CarBuildOptions): CarBuild {
   return out;
 }
 
-/**
- * The hero's active rear wing. Lifted verbatim out of the constructor when the
- * geometry moved into `buildCarBody`; the arithmetic is untouched.
- */
+/** Cambered active wing with a tapered chord and swan-neck supports. */
 function buildHeroWing(): Surf {
   const S = new Surf();
-    // Aerofoil: cambered section lofted along the span at a fixed 8° of
-    // incidence, tapering in chord toward the tips so the plan view is not a
-    // plank. The span ends inboard of the rear-quarter shoulders.
-    //
-    // 0.615 half-span put the endplates and the wing tips level with the
-    // widest point of the bodywork; from the rear 3/4 they read as a detached
-    // mass floating outboard of the car. 0.545 tucks the whole assembly
-    // clearly inside the silhouette.
-    const span = 0.545;
-    const AOA = Math.tan(8 * DEG);
-    const rings: number[][][] = [];
-    const NW = 14;
-    for (let i = 0; i <= NW; i++) {
-      const t = i / NW;
-      const x = lerp(-span, span, t);
-      const chordScale = 1 - 0.18 * Math.pow(Math.abs(x) / span, 2.4);
-      const ring: number[][] = [];
-      const K = 16;
-      for (let j = 0; j < K; j++) {
-        const s = j / K;
-        const a = s * TAU;
-        // cosine-spaced chord station: dense at the leading-edge radius and at
-        // the trailing edge, which is where the section actually has curvature
-        const cx2 = 0.5 + 0.5 * Math.cos(a);
-        const th = 0.115 * Math.sin(Math.PI * Math.pow(cx2, 0.72)) * (a < Math.PI ? 1 : -0.62);
-        // Chord back UP 0.210 -> 0.255 and thickness factor 0.22 -> 0.15:
-        // the round-2 frames still read the element as "scaffold pipe", and
-        // the measured reason is aspect — 21 cm of chord against ~5 cm of
-        // section depth is 4:1, which from the rear 3/4 (where the chord
-        // foreshortens) presents as a rounded bar. 25.5 cm against ~3.4 cm is
-        // 7.5:1: a plank with a visibly flat upper surface and a thin
-        // trailing edge, which is what a wing profile IS on camera.
-        const zc2 = (cx2 - 0.45) * 0.255 * chordScale;
-        ring.push([x, (th - 0.10 * cx2 * cx2) * 0.15 * chordScale + zc2 * AOA, zc2, t, s]);
-      }
-      rings.push(ring);
+  const span = WING_SPAN;
+  const AOA = Math.tan(8 * DEG);
+  const rings: number[][][] = [];
+  const NW = 14;
+  for (let i = 0; i <= NW; i++) {
+    const t = i / NW;
+    const x = lerp(-span, span, t);
+    const chordScale = 1 - 0.18 * Math.pow(Math.abs(x) / span, 2.4);
+    const ring: number[][] = [];
+    const K = 16;
+    for (let j = 0; j < K; j++) {
+      const s = j / K;
+      const a = s * TAU;
+      // cosine-spaced chord station: dense at the leading-edge radius and at
+      // the trailing edge, which is where the section actually has curvature
+      const cx2 = 0.5 + 0.5 * Math.cos(a);
+      const th = 0.115 * Math.sin(Math.PI * Math.pow(cx2, 0.72)) * (a < Math.PI ? 1 : -0.62);
+      const zc2 = (cx2 - 0.45) * 0.255 * chordScale;
+      ring.push([x, (th - 0.10 * cx2 * cx2) * 0.15 * chordScale + zc2 * AOA, zc2, t, s]);
     }
-    for (let i = 0; i < rings.length - 1; i++) {
-      for (let j = 0; j < rings[i].length; j++) {
-        const j2 = (j + 1) % rings[i].length;
-        S.quad(rings[i][j], rings[i + 1][j], rings[i + 1][j2], rings[i][j2], MS_CARBON);
-      }
+    rings.push(ring);
+  }
+  for (let i = 0; i < rings.length - 1; i++) {
+    for (let j = 0; j < rings[i].length; j++) {
+      const j2 = (j + 1) % rings[i].length;
+      S.quad(rings[i][j], rings[i + 1][j], rings[i + 1][j2], rings[i][j2], MS_CARBON);
     }
-    // Gurney flap along the trailing edge — 12 mm, and the single most
-    // recognisable detail on a real race wing. Both faces plus the tip edge,
-    // because the rear 3/4 is exactly the angle this is seen from.
-    const GT = 0.0016;
-    for (let i = 0; i < rings.length - 1; i++) {
-      const te0 = rings[i][rings[i].length >> 1];
-      const te1 = rings[i + 1][rings[i + 1].length >> 1];
-      const q = (dz: number, flip: boolean) => {
-        const A = [te0[0], te0[1], te0[2] + dz, 0, 0];
-        const B = [te1[0], te1[1], te1[2] + dz, 1, 0];
-        const C = [te1[0], te1[1] + 0.012, te1[2] + dz + 0.002, 1, 1];
-        const D = [te0[0], te0[1] + 0.012, te0[2] + dz + 0.002, 0, 1];
-        if (flip) S.quad(D, C, B, A, MS_CARBON);
-        else S.quad(A, B, C, D, MS_CARBON);
-      };
-      q(GT, false);
-      q(-GT, true);
-      S.quad(
-        [te0[0], te0[1] + 0.012, te0[2] - GT + 0.002, 0, 0],
-        [te1[0], te1[1] + 0.012, te1[2] - GT + 0.002, 1, 0],
-        [te1[0], te1[1] + 0.012, te1[2] + GT + 0.002, 1, 1],
-        [te0[0], te0[1] + 0.012, te0[2] + GT + 0.002, 0, 1],
-        MS_CARBON,
-      );
+  }
+  // Gurney flap along the trailing edge — 12 mm, and the single most
+  // recognisable detail on a real race wing. Both faces plus the tip edge,
+  // because the rear 3/4 is exactly the angle this is seen from.
+  const GT = 0.0016;
+  for (let i = 0; i < rings.length - 1; i++) {
+    const te0 = rings[i][rings[i].length >> 1];
+    const te1 = rings[i + 1][rings[i + 1].length >> 1];
+    const q = (dz: number, flip: boolean) => {
+      const A = [te0[0], te0[1], te0[2] + dz, 0, 0];
+      const B = [te1[0], te1[1], te1[2] + dz, 1, 0];
+      const C = [te1[0], te1[1] + 0.012, te1[2] + dz + 0.002, 1, 1];
+      const D = [te0[0], te0[1] + 0.012, te0[2] + dz + 0.002, 0, 1];
+      if (flip) S.quad(D, C, B, A, MS_CARBON);
+      else S.quad(A, B, C, D, MS_CARBON);
+    };
+    q(GT, false);
+    q(-GT, true);
+    S.quad(
+      [te0[0], te0[1] + 0.012, te0[2] - GT + 0.002, 0, 0],
+      [te1[0], te1[1] + 0.012, te1[2] - GT + 0.002, 1, 0],
+      [te1[0], te1[1] + 0.012, te1[2] + GT + 0.002, 1, 1],
+      [te0[0], te0[1] + 0.012, te0[2] + GT + 0.002, 0, 1],
+      MS_CARBON,
+    );
+  }
+  for (const e of [0, rings.length - 1]) {
+    const r = rings[e];
+    for (let j = 1; j < r.length - 1; j++) {
+      if (e === 0) S.tri(r[0], r[j + 1], r[j], MS_CARBON);
+      else S.tri(r[0], r[j], r[j + 1], MS_CARBON);
     }
-    for (const e of [0, rings.length - 1]) {
-      const r = rings[e];
-      for (let j = 1; j < r.length - 1; j++) {
-        if (e === 0) S.tri(r[0], r[j + 1], r[j], MS_CARBON);
-        else S.tri(r[0], r[j], r[j + 1], MS_CARBON);
-      }
+  }
+  for (const sx of [-1, 1]) {
+    // Swan-neck uprights meet the top of the aerofoil.
+    const neck: THREE.Vector3[] = [];
+    const nUp: THREE.Vector3[] = [];
+    const NN = 7;
+    for (let i = 0; i <= NN; i++) {
+      const t = i / NN;
+      // Extend the sliding end through the deck even at full lift and tilt.
+      neck.push(new THREE.Vector3(
+        sx * lerp(0.400, 0.430, t),
+        lerp(-0.200, 0.030, t) + Math.sin(t * Math.PI) * 0.012,
+        lerp(0.104, -0.020, t * t),
+      ));
+      nUp.push(new THREE.Vector3(1, 0, 0));
     }
-    for (const sx of [-1, 1]) {
-      // Swan-neck uprights: they arc up from a base plate on the deck and meet
-      // the *upper* surface of the aerofoil, so the working (lower) surface is
-      // left clean. Straight posts under the wing were the "shelf on two
-      // sticks" read.
-      const neck: THREE.Vector3[] = [];
-      const nUp: THREE.Vector3[] = [];
-      const NN = 7;
-      for (let i = 0; i <= NN; i++) {
-        const t = i / NN;
-        // Base raised −0.094 -> −0.050: the mount is now measured off the real
-        // deck (element plane 62 mm above it, see buildHeroCar), so a 94 mm
-        // drop would bury half the blade inside the boot lid. The arc now runs
-        // plate-top to element in the visible 50 mm.
-        // Base dropped −0.050 -> −0.080 in lockstep with the taller mount
-        // (element plane now 92 mm over the deck): the plate must stay seated
-        // ON the paint, so the visible blade grows from 50 to 80 mm.
-        neck.push(new THREE.Vector3(
-          sx * lerp(0.400, 0.430, t),
-          lerp(-0.080, 0.030, t) + Math.sin(t * Math.PI) * 0.012,
-          lerp(0.104, -0.020, t * t),
-        ));
-        nUp.push(new THREE.Vector3(1, 0, 0));
-      }
-      // 0.036×0.010 necks vanished in the side view and left the wing reading
-      // as a floating paddle (shot 09 — critics took the endplate for a wing
-      // mirror on a stalk). A real swan-neck is a forged blade ~40×18 mm.
-      addSweep(S, neck, nUp, roundRect(0.040, 0.018, 0.008, 2), MS_CARBON, true, true);
-      // base plate seated on the deck: centre 85 mm under the element plane (deck + 7 mm at rest),
-      // so its top face rides a few millimetres proud of the lid
-      addBoxM(S, new THREE.Matrix4().makeTranslation(sx * 0.400, -0.085, 0.098), 0.050, 0.009, 0.064, MS_CARBON, 3);
-
-      // Endplate: a real profile — swept-back leading edge, cropped lower
-      // trailing corner — rather than a rectangular tab.
-      // Shrunk ~20% in both axes for pass 01: at 0.29 × 0.17 m the plate seen
-      // edge-on from the side was a solid black mass off the tail — the
-      // critics' "cone-shaped end caps". At 0.24 × 0.13 m it reads as a plate
-      // bracketing the element, not a lump hanging past it.
-      const ep: [number, number][] = [
-        [0.122, -0.042], [0.122, 0.040], [0.044, 0.066], [-0.080, 0.060],
-        [-0.114, 0.024], [-0.114, -0.040], [-0.050, -0.066], [0.070, -0.066],
-      ];
-      // 9 mm -> 14 mm plate thickness: edge-on from the side the old plate was
-      // a sub-pixel sliver whose swept outline aliased into the "antenna
-      // spikes" / "mangled cones" read. A show-car endplate is a fat sandwich.
-      const x0 = sx * (span - 0.006);
-      const x1 = sx * (span + 0.008);
+    addSweep(S, neck, nUp, roundRect(0.040, 0.018, 0.008, 2), MS_CARBON, true, true);
+    const ep = WING_ENDPLATE;
+    const x0 = sx * (span - 0.006);
+    const x1 = sx * (span + 0.008);
+    for (let i = 0; i < ep.length; i++) {
+      const j = (i + 1) % ep.length;
+      const A = [x0, ep[i][1], ep[i][0], 0, 0];
+      const B = [x0, ep[j][1], ep[j][0], 1, 0];
+      const C = [x1, ep[j][1], ep[j][0], 1, 1];
+      const D = [x1, ep[i][1], ep[i][0], 0, 1];
+      // The rim normal is (0, dz, −dy) × sign(x1 − x0); the outline is wound
+      // clockwise seen from +x, so the +x plate needs the reversed order.
+      if (sx > 0) S.quad(D, C, B, A, MS_CARBON);
+      else S.quad(A, B, C, D, MS_CARBON);
+    }
+    for (const [xe, plusX] of [[x0, sx < 0], [x1, sx > 0]] as [number, boolean][]) {
+      const ctr = [xe, 0, 0.005, 0.5, 0.5];
       for (let i = 0; i < ep.length; i++) {
         const j = (i + 1) % ep.length;
-        const A = [x0, ep[i][1], ep[i][0], 0, 0];
-        const B = [x0, ep[j][1], ep[j][0], 1, 0];
-        const C = [x1, ep[j][1], ep[j][0], 1, 1];
-        const D = [x1, ep[i][1], ep[i][0], 0, 1];
-        // The rim normal is (0, dz, −dy) × sign(x1 − x0); the outline is wound
-        // clockwise seen from +x, so the +x plate needs the reversed order.
-        if (sx > 0) S.quad(D, C, B, A, MS_CARBON);
-        else S.quad(A, B, C, D, MS_CARBON);
-      }
-      for (const [xe, plusX] of [[x0, sx < 0], [x1, sx > 0]] as [number, boolean][]) {
-        const ctr = [xe, 0, 0.005, 0.5, 0.5];
-        for (let i = 0; i < ep.length; i++) {
-          const j = (i + 1) % ep.length;
-          const A = [xe, ep[i][1], ep[i][0], 0, 0];
-          const B = [xe, ep[j][1], ep[j][0], 1, 0];
-          if (plusX) S.tri(B, A, ctr, MS_CARBON);
-          else S.tri(A, B, ctr, MS_CARBON);
-        }
+        const A = [xe, ep[i][1], ep[i][0], 0, 0];
+        const B = [xe, ep[j][1], ep[j][0], 1, 0];
+        if (plusX) S.tri(B, A, ctr, MS_CARBON);
+        else S.tri(A, B, ctr, MS_CARBON);
       }
     }
+  }
   return S;
 }
 
 // ── the hero ────────────────────────────────────────────────────────────────
 //
-// Transcribed verbatim from what `VehicleModel`'s constructor used to do inline,
-// in the same order, so the emitted vertex stream is byte-for-byte what it was.
-// The class still owns the material pool (it is 300 lines of art direction with
-// per-material shader patches and named handles the animation needs) and hands it
-// in; this function owns the geometry and the scene graph. Verified by comparing
-// per-mesh vertex counts and bounding boxes before and after the extraction.
+// VehicleModel owns the shader patches and lamp controls. The fallback pool
+// supports geometry measurements without requiring a browser.
 
 function heroFallbackPool(paintColor: THREE.ColorRepresentation): CarMaterialPool {
   // Only reached when a caller asks for `lod: 'hero'` without a pool — i.e. the
@@ -5640,7 +5321,7 @@ function heroFallbackPool(paintColor: THREE.ColorRepresentation): CarMaterialPoo
     shell: five,
     glass: [g, g, g, g, g],
     interior: [d, d, d, d, d, d, d, d],
-    lamp: [d, d, g, d, d, g, d, d, d, g],
+    lamp: [d, d, g, d, d, g, d, d, d],
     wheel: [d, d, d, d, d, d],
     wheelRear: [d, d, d, d, d, d],
     caliper: [d, d, d, d],
@@ -5691,11 +5372,16 @@ function buildHeroCar(opts: CarBuildOptions, tier: 'low' | 'medium' | 'high' | '
 
   addSplitterAndDiffuser(bodySurf);
   addSideSkirts(bodySurf);
-  addGrille(bodySurf);
-  addIntakes(bodySurf);
+  addBumpers(bodySurf);
+  addTrackTrim(bodySurf);
+  addBonnetVents(bodySurf);
   addMirrors(bodySurf, glassSurf);
-  addExhausts(bodySurf);
   addDetailBits(bodySurf);
+  // Keep the mounting plates seated on the deck while the wing lifts.
+  for (const sx of [-1, 1]) {
+    const z = WING_Z + 0.104;
+    addBox(bodySurf, sx * 0.400, surfaceTopYAt(z, 0.400) + 0.004, z, 0.050, 0.009, 0.064, MS_CARBON, 3);
+  }
 
   // 32° rather than 38°: the rocker / feature-line / shoulder / belt / cant
   // rails have to break the shading to read as creases at all, and at 38° the
@@ -5810,8 +5496,9 @@ function buildHeroCar(opts: CarBuildOptions, tier: 'low' | 'medium' | 'high' | '
 
   // ── lamps ─────────────────────────────────────────────────────────────────
   const lampSurf = new Surf();
-  addHeadlights(lampSurf);
-  addTaillights(lampSurf);
+  addLampSignatures(lampSurf);
+  // Reuse the projector bezels' brushed metal for the exhaust rims.
+  addExhausts(lampSurf, ML_BEZEL, ML_HOUSING);
   const lampBuilt = lampSurf.build(34);
   const lampMats: THREE.Material[] = [];
   for (const id of lampBuilt.order) lampMats.push(M.lamp[id] ?? M.lamp[ML_HOUSING]);
@@ -5828,24 +5515,8 @@ function buildHeroCar(opts: CarBuildOptions, tier: 'low' | 'medium' | 'high' | '
   const wingMesh = new THREE.Mesh(G(wingBuilt.geometry), wingMats);
   // The proxy carries a plate at the wing's mid-travel position instead.
   wingMesh.castShadow = false;
-  // PASS 01 — the assembly is now anchored to the DECK, not to a literal.
-  // At (0.548, −1.985) the deck below the mount had already fallen away
-  // toward the tail (yTop 0.488 there against 0.514 at −1.80) and the old
-  // 0.29 m endplates reached to z ≈ −2.13 — the tail tip — so from the side
-  // the element read as "a floating black pipe with cone tips … attached to
-  // nothing on the decklid" (shots 01/08/09). z = −1.83 brings the whole
-  // chord and both swan-neck base plates over the flat of the boot lid (rear
-  // screen ends at −1.585, tail at −2.22), and the height is measured off
-  // that deck rather than assumed: element plane 62 mm above the lid, the
-  // reshaped neck bases (local −0.055) seating their plates ON the paint.
-  const wingDeckY = surfaceTopY(-1.83);
-  // 62 -> 92 mm above the deck: at 62 the element visually merged with the
-  // decklid line from every chase angle and the swan-necks vanished, which is
-  // half of why it read as a bar lying on the deck rather than a mounted wing.
-  // 92 mm keeps chord + both neck bases over the boot flat (the pass-01
-  // "floating past the tail" failure was the Z anchor, unchanged here).
-  const wingBaseY = wingDeckY + 0.092;
-  out.wingGroup.position.set(0, wingBaseY, -1.83);
+  const wingBaseY = surfaceTopY(WING_Z) + WING_HEIGHT;
+  out.wingGroup.position.set(0, wingBaseY, WING_Z);
   // sync() animates active aero from this base rather than re-deriving it.
   out.wingGroup.userData.baseY = wingBaseY;
   out.wingGroup.add(wingMesh);
@@ -5885,6 +5556,8 @@ function buildHeroCar(opts: CarBuildOptions, tier: 'low' | 'medium' | 'high' | '
 }
 
 // ═══════════════════════════════════════════════════════ scratch (hot path)
+
+export const HERO_PAINT = 0xd62818;
 
 const _col = new THREE.Color();
 
@@ -6067,15 +5740,15 @@ export class VehicleModel implements IVehicleModel {
     // 0.30 lobe (the flake normal still supplies sparkle) and the clearcoat
     // alone carries the sharp reflection, which is what two-layer paint is.
     this.paint = new THREE.MeshPhysicalMaterial({
-      color: 0xa8121f,
+      color: HERO_PAINT,
       metalness: 0.76,
       roughness: 0.30,
       clearcoat: 1.0,
       clearcoatRoughness: 0.042,
       normalMap: flake,
-      normalScale: new THREE.Vector2(0.038, 0.038),
+      normalScale: new THREE.Vector2(0.019, 0.019),
       clearcoatNormalMap: peel,
-      clearcoatNormalScale: new THREE.Vector2(0.10, 0.10),
+      clearcoatNormalScale: new THREE.Vector2(0.042, 0.042),
       envMapIntensity: 0.85,
       side: THREE.FrontSide,
     });
@@ -6123,7 +5796,7 @@ export class VehicleModel implements IVehicleModel {
     // placeholder rectangles" on the rear valance). Brushed bright trim, not
     // chrome foil.
     const brightMat = new THREE.MeshPhysicalMaterial({
-      color: 0x9aa0a8, metalness: 1, roughness: 0.32, envMapIntensity: 0.75, clearcoat: 0.25,
+      color: 0xebe6d8, metalness: 0.38, roughness: 0.34, envMapIntensity: 0.75, clearcoat: 0.25,
     });
     patchPaintKnee(brightMat);
 
@@ -6149,9 +5822,9 @@ export class VehicleModel implements IVehicleModel {
       roughness: 0.028,
       ior: 1.52,
       transparent: true,
-      opacity: 0.13,
-      specularIntensity: 1.0,
-      envMapIntensity: 1.6,
+      opacity: 0.59,
+      specularIntensity: 0.75,
+      envMapIntensity: 1.2,
       // FrontSide is deliberate: the pane is a two-shell solid, so front-facing
       // geometry alone already gives one layer from outside and one from the
       // cockpit. DoubleSide would stack four and the glass would go opaque.
@@ -6495,8 +6168,8 @@ export class VehicleModel implements IVehicleModel {
     const reflector = new THREE.MeshPhysicalMaterial({ color: 0xf2f4f7, metalness: 1, roughness: 0.115, envMapIntensity: 1.0 });
     patchPaintKnee(reflector);
     this.lensMat = new THREE.MeshPhysicalMaterial({
-      color: 0xdfe8f2, metalness: 0, roughness: 0.045, ior: 1.55, transparent: true, opacity: 0.24,
-      envMapIntensity: 1.3, side: THREE.DoubleSide, depthWrite: false,
+      color: 0x426080, metalness: 0, roughness: 0.060, ior: 1.55, transparent: true, opacity: 0.57,
+      envMapIntensity: 1.3, side: THREE.FrontSide, depthWrite: false,
       emissive: 0xfff2d8, emissiveIntensity: 0,
     });
     patchGlassFresnel(this.lensMat);
@@ -6512,7 +6185,7 @@ export class VehicleModel implements IVehicleModel {
     // brown. It is one channel and it is the difference between a tail lamp and a
     // flame.
     this.tailMat = new THREE.MeshStandardMaterial({
-      color: 0x2a0304, emissive: 0xff0810, emissiveIntensity: 0.6, roughness: 0.35, metalness: 0,
+      color: 0x690106, emissive: 0xff0308, emissiveIntensity: 0.6, roughness: 0.35, metalness: 0,
     });
     // Deep ruby lens with real depth in front of the elements. By day this is
     // what you should read — dark red glass over a bright reflector — rather
@@ -6531,7 +6204,7 @@ export class VehicleModel implements IVehicleModel {
     // A moulded production lens has visible orange peel; the glint spreads
     // into a soft sheen that rolls off instead of clipping.
     this.tailLensMat = new THREE.MeshPhysicalMaterial({
-      color: 0x7a0309, metalness: 0, roughness: 0.17, ior: 1.55, transparent: true, opacity: 0.74,
+      color: 0x7a0309, metalness: 0, roughness: 0.17, ior: 1.55, transparent: true, opacity: 0.21,
       specularIntensity: 0.65, envMapIntensity: 0.5, side: THREE.DoubleSide, depthWrite: false,
     });
     patchGlassFresnel(this.tailLensMat);
@@ -6540,7 +6213,7 @@ export class VehicleModel implements IVehicleModel {
       color: 0x0d0f12, emissive: 0xfff6e6, emissiveIntensity: 0, roughness: 0.3, metalness: 0,
     });
     const bezelMat = new THREE.MeshPhysicalMaterial({
-      color: 0x8b9098, metalness: 1, roughness: 0.30, envMapIntensity: 0.7,
+      color: 0xabb3bf, metalness: 0.72, roughness: 0.30, envMapIntensity: 0.7,
     });
     patchPaintKnee(bezelMat);
     // Tail reflector. NOT the headlamp's mirror: a fluted red-anodised cup at
@@ -6550,17 +6223,9 @@ export class VehicleModel implements IVehicleModel {
       color: 0xa2665f, metalness: 1, roughness: 0.30, envMapIntensity: 0.42,
     });
     patchPaintKnee(tailReflector);
-    // ML_COVER: the same clear pane as lensMat but with NO emissive path — the
-    // outer cover must stay glass at night while the projectors glow behind it.
-    const coverMat = new THREE.MeshPhysicalMaterial({
-      color: 0xdfe8f2, metalness: 0, roughness: 0.045, ior: 1.55, transparent: true, opacity: 0.24,
-      envMapIntensity: 1.3, side: THREE.DoubleSide, depthWrite: false,
-    });
-    patchGlassFresnel(coverMat);
-    patchPaintKnee(coverMat);
     const lampPool = [
       housing, reflector, this.lensMat, this.ledMat, this.tailMat,
-      this.tailLensMat, this.reverseMat, bezelMat, tailReflector, coverMat,
+      this.tailLensMat, this.reverseMat, bezelMat, tailReflector,
     ];
     this.materials.push(...lampPool);
 
@@ -6626,8 +6291,8 @@ export class VehicleModel implements IVehicleModel {
     // less probe keep the machined-satin identity while capping how much of a
     // bright environment a single facet can mirror back.
     const alloyMat = new THREE.MeshPhysicalMaterial({
-      color: 0x585c62, metalness: 1, roughness: 0.54, clearcoat: 0.06, clearcoatRoughness: 0.28,
-      envMapIntensity: 0.38, side: THREE.DoubleSide,
+      color: 0xaaa696, metalness: 0.84, roughness: 0.34, clearcoat: 0.18, clearcoatRoughness: 0.18,
+      envMapIntensity: 0.85, side: THREE.DoubleSide,
     });
     patchPaintKnee(alloyMat);
     // The barrel behind the spokes has to be DARK. It used to share the polished
@@ -6640,7 +6305,7 @@ export class VehicleModel implements IVehicleModel {
       color: 0x232528, roughness: 0.55, metalness: 0.8, envMapIntensity: 0.55, side: THREE.DoubleSide,
     });
     const caliperMat = new THREE.MeshPhysicalMaterial({
-      color: 0x5c1610, metalness: 0.1, roughness: 0.50, clearcoat: 0.45, clearcoatRoughness: 0.18, envMapIntensity: 0.45,
+      color: 0xe44518, metalness: 0.1, roughness: 0.50, clearcoat: 0.45, clearcoatRoughness: 0.18, envMapIntensity: 0.45,
     });
     patchPaintKnee(caliperMat);
     // PASS 04. "The gaps between spokes show a dark void with nothing behind" —
@@ -6935,76 +6600,15 @@ export class VehicleModel implements IVehicleModel {
     // any frame with the sun properly up, full once the world is actually dark.
     const lit = 1 - smoothstep(0.04, 0.34, day);
 
-    // Lamp levels are clamped well below the old peaks. A tail cluster driven at
-    // 8× emissive does not read as a lamp under bloom, it reads as one solid
-    // orange slab with the lens, bezel and reflector all crushed out of it. The
-    // daytime floor is raised instead, so the elements are visibly lit red in
-    // sunlight — which is what actually sells a lamp assembly.
-    // PASS 04 — THE CAR'S CONTRIBUTION TO A WHITE POINT.
-    //
-    // The presentation critic measured all ten pass-03 frames: not one pixel
-    // anywhere in the set has all three channels ≥ 250, and the brightest neutral
-    // in a midday frame is green = 242. I verified it — 0 pixels at ≥250 in shots
-    // 01, 03, 04, 08 and 09. The tone curve is render-pipeline's, but the SOURCE
-    // of a clipping highlight has to exist before any curve can clip it, and on a
-    // car the only things that legitimately reach the top of the scale are the lamp
-    // cores. The night frame already gets to (255,251,244) at the headlight, i.e.
-    // 6 units short on one channel, so the LED core is raised from 4.1 to 6.2
-    // linear: enough that the emitter itself clips rather than merely approaching
-    // the ceiling, while the projector bowl, the lens and the DRL blade around it
-    // stay on the shoulder and keep their shape. This is a few hundred pixels of
-    // the frame, deliberately — a specular that clips is what makes the other
-    // 99.9 % read as "lit" instead of "milky".
-    // WAVE 6 — DAYLIGHT CRUSHES SMALL EMISSIVES. The wave-5 brake-gating cut
-    // the dusk STACKING term but left the running-light emissive itself at
-    // full strength under a golden-hour sun, and shot 08 still read as "the
-    // tail strip blooms the rear fascia red in daylight". The physical truth
-    // is simpler than any per-lamp tuning: a scene exposed for sunlight sits
-    // orders of magnitude above any LED, so EVERY car emissive is crushed by
-    // the same daylight factor. `sunUp` is daylight gated by real sun
-    // elevation (so the crush releases through dusk exactly as the sky dims),
-    // and the un-braked rear of a car in sun lands near zero — red paint, not
-    // glow. The brake term below deliberately escapes the crush: a modern
-    // brake LED is specced to read against full sun.
-    // (0.02, 0.12): measured — the 17.6 h golden-hour capture sits at
-    // sunY = 0.119 with daylight still 1.0, so the ramp must be fully closed
-    // there; by 18.2 h the sun is below the horizon and the crush releases.
+    // Reduce bloom as the sun rises. The running lights keep a visible
+    // floor so they still separate from the red paint in full daylight.
     const sunUp = day * smoothstep(0.02, 0.12, sunY);
     const emCrush = 1 - 0.90 * sunUp;
-    this.ledMat.emissiveIntensity = (0.6 + on * 5.6) * emCrush;
+    this.ledMat.emissiveIntensity = 0.95 + on * 3.2 * emCrush;
     this.lensMat.emissiveIntensity = on * 1.6 * emCrush;
     const brakeLamp = clamp(t.brake * 3, 0, 1);
-    // ONE state drives every element of both clusters, so tail / brake / reverse
-    // can never disagree between the two sides.
-    //
-    // Daytime floor 0.34 → 0.72 and the brake term roughly doubled. "The tail
-    // light never gets brighter than the paint next to it"; "in 03 you cannot tell
-    // whether the brake lights are on." Both true and both measurable: the pass-03
-    // tail band reads (91,9,8) against rear-deck paint at (96,12,16) — the lamp was
-    // DARKER than the bodywork. A lit tail element has to sit clearly above the
-    // paint in daylight or the whole rear of the car is dead, and a brake light has
-    // to separate from the tail light at 200 m.
-    //
-    // The brake term is now SMALLER at night than by day, which is the opposite of
-    // the old curve and is deliberate. Pass 02 was told the night clusters blew to
-    // "one solid orange slab"; pass 03 is told the day clusters are invisible. Both
-    // are the same mistake — one number doing two jobs. Daylight needs the lamp to
-    // out-punch a sunlit red panel (≈4 linear); night needs it to stay under bloom
-    // (≈3.7 peak, below pass 03's 5.1). Separating them is what stops this
-    // oscillating for a third pass.
-    // WAVE 5: the dusk term is BRAKE-GATED while the sun is up. At 17.6 h the
-    // running-light ramp (`on` ≈ 0.85 off `duskLow`) put the bar at ~1.5
-    // linear with the golden-hour sun's specular still on the lens, and the
-    // two stacked past the tone shoulder — the shot-01/08 white smear. With
-    // the sun contributing, a running light only needs to sit above the paint
-    // (the 0.72 floor already does that); full lamp output under sun is
-    // reserved for the brake. At night `day` is 0 and nothing here changes.
-    // WAVE 6: the whole running-light term is scaled by `emCrush` — see the
-    // block above. Un-braked under a properly-up sun the bar sits at ~0.1
-    // (lit red plastic, no bloom); the brake term rides on top uncrushed so a
-    // daylight brake light still separates at distance.
-    const tailLevel = (0.72 + on * 0.95 * (1 - 0.62 * day * (1 - brakeLamp))) * emCrush +
-      brakeLamp * (3.4 - on * 1.4);
+    // Use a smaller brake boost at night to preserve the shape of the LEDs.
+    const tailLevel = 0.70 + on * 0.31 * emCrush + brakeLamp * (3.4 - on * 1.4);
     this.tailMat.emissiveIntensity = tailLevel;
     // Reverse keeps a 0.55 floor on the crush: a white lens against white
     // paint vanishes entirely at 0.1 and the reverse state must stay legible.
@@ -7068,7 +6672,7 @@ export class VehicleModel implements IVehicleModel {
     // ── active aero: rises under braking and at speed ───────────────────────
     const wingTarget = clamp(t.brake * 1.4 + smoothstep(42, 66, t.speedAbs) * 0.55, 0, 1);
     this.wingT = damp(this.wingT, wingTarget, 4.0, d);
-    this.wingGroup.position.y = this.wingBaseY + this.wingT * 0.075;
+    this.wingGroup.position.y = this.wingBaseY + this.wingT * WING_TRAVEL;
     // 24° of swing made the wing look detached. 15° is a real DRS-style angle.
     this.wingGroup.rotation.x = -this.wingT * 0.26;
   }
