@@ -55,7 +55,7 @@
  * the fragment patch routes cascade 0 through `csmGetShadow` and skips
  * `RE_Direct` for cascades 1..N-1 — and no other light in the scene casts, so
  * `BasicShadowMap` is only ever the *storage* format for a map this file filters
- * itself with a 7-tap blocker search and a rotated 4/16-tap Poisson PCSS.
+ * itself with a 5-tap blocker search and a rotated 4/8-tap PCSS.
  * `PCFSoftShadowMap` is in any case deprecated in three 0.185 and is silently
  * downgraded to `PCFShadowMap`, i.e. to a comparison sampler this file cannot
  * read raw depth from at all.
@@ -84,9 +84,9 @@
  * ---------
  * `renderer.shadowMap.type` is forced to BasicShadowMap so the depth textures
  * are bound as plain `sampler2D` and we can read raw depth. That buys a real
- * PCSS: a 7-tap blocker search (which doubles as a very cheap early-out for
+ * PCSS: a 5-tap blocker search (which doubles as a very cheap early-out for
  * fully lit pixels), a penumbra width derived from the receiver-blocker gap and
- * the sun's true angular diameter (0.53 degrees), then a 4- or 16-tap Poisson
+ * the sun's true angular diameter (0.53 degrees), then a 4- or 8-tap disk
  * filter rotated per pixel by blue noise. Contact points come out hard, distant
  * occluders soft.
  *
@@ -214,15 +214,11 @@ const SUN_TAN = 0.00465;
 /** Degrees to radians, for the one-shot diagnostic below. */
 const DEG6 = Math.PI / 180;
 
-const POISSON_16 = `vec2[16](
-  vec2(-0.94201624, -0.39906216), vec2( 0.94558609, -0.76890725),
-  vec2(-0.09418410, -0.92938870), vec2( 0.34495938,  0.29387760),
-  vec2(-0.91588581,  0.45771432), vec2(-0.81544232, -0.87912464),
-  vec2(-0.38277543,  0.27676845), vec2( 0.97484398,  0.75648379),
-  vec2( 0.44323325, -0.97511554), vec2( 0.53742981, -0.47373420),
-  vec2(-0.26496911, -0.41893023), vec2( 0.79197514,  0.19090188),
-  vec2(-0.24188840,  0.99706507), vec2(-0.81409955,  0.91437590),
-  vec2( 0.19984126,  0.78641367), vec2( 0.14383161, -0.14100790)
+// Two balanced four-point sets. The first is also the contact kernel.
+// Rotate per pixel to decorrelate neighbouring shadow edges.
+const SHADOW_DISK = `vec2[8](
+  vec2(-0.65, -0.22), vec2(0.65, 0.22), vec2(-0.22, 0.65), vec2(0.22, -0.65),
+  vec2(-0.87, 0.46), vec2(0.87, -0.46), vec2(0.46, 0.87), vec2(-0.46, -0.87)
 )`;
 
 const _fwd = new THREE.Vector3();
@@ -1301,8 +1297,10 @@ uniform vec2 csmMapTexel[ CSM_CASCADES ];
 uniform sampler2D csmMap[ CSM_CASCADES ];
 uniform mat4 csmMat[ CSM_CASCADES ];
 uniform vec3 csmSunDirView;
-uniform sampler2D csmNoise;
-uniform vec2 csmNoiseSize;
+#ifndef CSM_PROCEDURAL_NOISE
+  uniform sampler2D csmNoise;
+  uniform vec2 csmNoiseSize;
+#endif
 uniform float csmSoftness;
 uniform float csmIntensity;
 uniform float csmAmbientOcc;
@@ -1318,7 +1316,7 @@ uniform float csmMinPen;
 uniform float csmMaxPen;
 uniform float csmSunTan;
 
-const vec2 CSM_DISK[16] = ${POISSON_16};
+const vec2 CSM_DISK[8] = ${SHADOW_DISK};
 
 /**
  * The cast-shadow term of THIS fragment's key light, recorded by the patched
@@ -1396,7 +1394,7 @@ float csmShadowAt(sampler2D map, mat4 sm, vec2 tx, vec3 wp, vec3 wn, vec3 dwx, v
   vec2 grad = csmPlaneGrad(sm, dwx, dwy);
   float gcap = csmPlaneCap / depthRange;
 
-  // Blocker search. Doubles as the early-out: fully lit pixels cost 7 taps.
+  // Blocker search. Doubles as the early-out: fully lit pixels cost 5 taps.
   // The centre tap matters — a ring alone can walk straight past a thin occluder
   // (a guardrail post, a wing mirror, a tyre) that covers the pixel itself.
   float searchTex = clamp(csmSearchWorld / texelWorld, 1.5, 10.0);
@@ -1409,7 +1407,7 @@ float csmShadowAt(sampler2D map, mat4 sm, vec2 tx, vec3 wp, vec3 wn, vec3 dwx, v
 #endif
     if (d < zRef) { gapSum += zRef - d; cnt += 1.0; }
   }
-  for (int i = 0; i < 16; i += 3) {
+  for (int i = 0; i < 4; i++) {
     vec2 o = csmRotate(CSM_DISK[i], rot) * searchTex * tx;
     float zt = zRef + clamp(dot(o, grad), -gcap, gcap);
     float d = texture2D(map, co.xy + o).r;
@@ -1425,26 +1423,12 @@ float csmShadowAt(sampler2D map, mat4 sm, vec2 tx, vec3 wp, vec3 wn, vec3 dwx, v
   float pen = clamp(gap * csmSunTan * csmSoftness, csmMinPen * texelWorld, csmMaxPen);
   float rTex = clamp(pen / texelWorld, 0.55, 9.0);
 
-  // Sub-texel penumbra — a contact shadow, which is most of the shadowed pixels
-  // in any frame with a car in it. All 16 Poisson taps would land inside one
-  // texel and return the same value, so four is the same picture for a quarter
-  // of the fetches. This is what pays for the plane gradient above.
-  if (rTex <= 1.05) {
-    float s4 = 0.0;
-    for (int i = 0; i < 16; i += 4) {
-      vec2 o = csmRotate(CSM_DISK[i], rot) * rTex * tx;
-      float zt = zRef + clamp(dot(o, grad), -gcap, gcap);
-      float d = texture2D(map, co.xy + o).r;
-#ifdef USE_REVERSED_DEPTH_BUFFER
-      d = 1.0 - d;
-#endif
-      s4 += step(zt, d);
-    }
-    return s4 * 0.25;
-  }
-
+  // Keep the receiver-plane correction and contact hardening. One short
+  // loop avoids compiling both a contact loop and a full disk per cascade
+  // into every lit shader on Metal.
+  int taps = rTex <= 1.05 ? 4 : 8;
   float s = 0.0;
-  for (int i = 0; i < 16; i++) {
+  for (int i = 0; i < taps; i++) {
     vec2 o = csmRotate(CSM_DISK[i], rot) * rTex * tx;
     float zt = zRef + clamp(dot(o, grad), -gcap, gcap);
     float d = texture2D(map, co.xy + o).r;
@@ -1453,7 +1437,7 @@ float csmShadowAt(sampler2D map, mat4 sm, vec2 tx, vec3 wp, vec3 wn, vec3 dwx, v
 #endif
     s += step(zt, d);
   }
-  return s * 0.0625;
+  return s / float(taps);
 }
 
 /**
@@ -1479,7 +1463,13 @@ float csmGetShadow(vec3 nrmView, vec3 viewPos) {
   // maps, unlike wn — which is why these, not wn, drive the plane gradient.
   vec3 dwx = dFdx(wp);
   vec3 dwy = dFdy(wp);
+#ifdef CSM_PROCEDURAL_NOISE
+  // Interleaved gradient noise leaves a unit for the floodlight map on
+  // terrain, where three allocates units across both shader stages.
+  float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * PI2;
+#else
   float ang = texture2D(csmNoise, gl_FragCoord.xy * csmNoiseSize).r * PI2;
+#endif
   vec2 rot = vec2(cos(ang), sin(ang));
   float total = 0.0;
   float wsum = 0.0;

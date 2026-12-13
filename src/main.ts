@@ -2,10 +2,11 @@ import * as THREE from 'three';
 import { createEventBus, detectQuality, Loop, PerfGovernor } from './core/Engine';
 import type { GameContext } from './core/types';
 import { clamp } from './core/types';
+import { prepareWorld } from './core/prepare';
 import { initTextures } from './core/Textures';
 
 import { Input } from './core/Input';
-import { createRenderer, applyResolution } from './render/Renderer';
+import { createRenderer, applyResolution, minimumRenderScale } from './render/Renderer';
 import { Environment } from './render/Environment';
 import { PostFX } from './render/PostFX';
 import { Terrain } from './world/Terrain';
@@ -48,33 +49,18 @@ const status = (msg: string, pct: number) => {
 async function main() {
   // ── circuit select ────────────────────────────────────────────────────
   //
-  // BEFORE ANYTHING ELSE, including initTextures(). Terrain, Scatter and Props
-  // are all shaped around the road corridor and are built after RoadNetwork, so
-  // the circuit has to be chosen before RoadNetwork is constructed — and
-  // initTextures() blocks the main thread for hundreds of ms, which would
-  // freeze any animation still on screen.
-  //
-  // `onExit` fires when the menu STARTS its fade, so the boot overlay is back
-  // in the a11y tree while the menu is still fading over the top of it. The
-  // screen resolves only after it has removed itself from the DOM; it skips
-  // itself entirely under automation, so tools/ is unaffected.
-  //
-  // NOTHING IS PERSISTED HERE. `showMainScreen` writes the choice the moment
-  // the player makes it, and only then; a default nobody picked, or a
-  // `?circuit=` in a shared link, is honoured for this session and left out of
-  // storage. Writing it here made "the player has chosen" and "the game has
-  // booted once" indistinguishable — a bare-URL boot with empty storage left
-  // `horizondrive.circuit` set.
-  await showMainScreen({ onExit: revealBoot });
+  // Prepare only circuit-independent data and the selected base terrain
+  // in the background. The menu still owns persistence and the final choice.
+  const quality = detectQuality();
+  const preparation = prepareWorld(quality);
+  const circuit = await showMainScreen({ onExit: revealBoot, onSelect: preparation.select });
+  preparation.select(circuit); // also covers direct links that skip the menu
   revealBoot();
+  initTextures(quality.anisotropy, quality.tier);
 
   const host = document.getElementById('app')!;
   const uiHost = document.getElementById('ui')!;
-  const quality = detectQuality();
   const events = createEventBus();
-
-  await status('generating textures', 0.03);
-  initTextures(quality.anisotropy, quality.tier);
 
   await status('creating renderer', 0.05);
   const renderer = createRenderer(host, quality);
@@ -102,7 +88,7 @@ async function main() {
   scene.add(env.object);
 
   await status('sculpting terrain', 0.28);
-  const terrain = new Terrain(ctx);
+  const terrain = new Terrain(ctx, await preparation.finish());
   ctx.terrain = terrain;
   scene.add(terrain.object);
 
@@ -157,70 +143,25 @@ async function main() {
   // Put the car on the grid.
   race.restart();
 
-  // Warm the shaders by rendering ONE REAL FRAME through the post chain, not via
-  // renderer.compile().
-  //
-  // renderer.compile() shades as if drawing straight to the canvas, so the
-  // renderer's output colour space is `srgb`. Every real frame is rendered into
-  // the composer's linear HDR target, where it is `srgb-linear`. That token is
-  // part of three's program cache key, so compiling here and rendering there
-  // produced TWO programs for every material in the scene and threw the first
-  // one away — measured: 103 materials holding 226 variants, 85 of them holding
-  // exactly 2, and 71 of 154 resident programs never bound in a frame.
-  // Diffing the two cache keys of a doubled material showed a single differing
-  // token: "srgb" vs "srgb-linear".
-  //
-  // Rendering a frame through PostFX compiles everything in exactly the
-  // configuration the game actually uses, so the boot compile is the one that
-  // gets kept.
-  //
-  // But a rendered frame only compiles what is actually DRAWN, whereas the old
-  // renderer.compile() walked the whole graph — so on its own this would trade
-  // duplicate programs at boot for a compile hitch the first time some material
-  // comes into view mid-lap. Disable frustum culling for the warm-up frames and
-  // sweep the camera through a few poses, so everything is drawn at least once
-  // while the boot overlay is still up.
-  {
-    const culled: THREE.Object3D[] = [];
-    scene.traverse((o) => {
-      if (o.frustumCulled) { o.frustumCulled = false; culled.push(o); }
-    });
-    const cam = ctx.camera;
-    const savedPos = cam.position.clone();
-    const savedQuat = cam.quaternion.clone();
-    const savedFov = cam.fov;
-    // A low chase pose, a high wide pose, and a reverse view: between them these
-    // see the car, the cockpit interior, the road, the world and the sky.
-    const poses: [THREE.Vector3, THREE.Vector3, number][] = [
-      [new THREE.Vector3(0, 3, -10), new THREE.Vector3(0, 1, 0), 58],
-      [new THREE.Vector3(0, 60, -80), new THREE.Vector3(0, 0, 0), 78],
-      [new THREE.Vector3(0, 1.6, 6), new THREE.Vector3(0, 1, 0), 48],
-    ];
-    for (const [offset, look, fov] of poses) {
-      cam.position.copy(physics.position).add(offset);
-      cam.lookAt(physics.position.x + look.x, physics.position.y + look.y, physics.position.z + look.z);
-      cam.fov = fov;
-      cam.updateProjectionMatrix();
-      post.render(0);
-    }
-    cam.position.copy(savedPos);
-    cam.quaternion.copy(savedQuat);
-    cam.fov = savedFov;
-    cam.updateProjectionMatrix();
-    for (const o of culled) o.frustumCulled = true;
-  }
-  post.render(0);
+  // Create the actual grid tiles before compiling. They are pooled lazily
+  // on the first terrain update and otherwise miss the entire warm-up.
+  cameraRig.update(0, ctx);
+  terrain.update(0, ctx.camera);
+  await post.warmUp();
   await status('ready', 1);
 
   // ── resize ────────────────────────────────────────────────────────────
   const governor = new PerfGovernor();
+  const dp = new THREE.Vector2();
   const resize = () => {
     ctx.width = window.innerWidth;
     ctx.height = window.innerHeight;
     ctx.camera.aspect = ctx.width / ctx.height;
     ctx.camera.updateProjectionMatrix();
+    governor.minScale = minimumRenderScale(quality);
+    governor.scale = Math.max(governor.minScale, governor.scale);
     applyResolution(renderer, quality, governor.scale);
-    const dp = renderer.getDrawingBufferSize(new THREE.Vector2());
+    renderer.getDrawingBufferSize(dp);
     post.setSize(dp.x, dp.y);
   };
   window.addEventListener('resize', resize);
@@ -275,7 +216,7 @@ async function main() {
       physics.position.lerpVectors(prevPos, authPos, alpha);
       physics.quaternion.slerpQuaternions(prevQuat, authQuat, alpha);
     }
-    if (governor.update(dt)) resize();
+    if (!ctx.paused && governor.update(dt)) resize();
 
     if (!ctx.paused) {
       env.update(dt, ctx.camera);

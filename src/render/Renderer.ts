@@ -54,77 +54,25 @@ const _size = new THREE.Vector2();
 // is 111 ms → 59 ms: 52 ms removed, 47 % of the frame, from *quartering* the
 // pixels. That was always the largest single number in the ablation table.)
 //
-// `q.maxPixelRatio` is 2 on the ultra tier, which on a Retina panel means a
-// 1920×1080 CSS window renders **3840×2160 — 8.3 megapixels** of a forward-shaded
-// PBR scene with four PCSS cascades sampled per fragment. That is the single
-// largest cost this file controls, and it is invisible in the capture harness
-// because headless Chromium reports devicePixelRatio 1.
-//
-// So the cap is a *pixel budget* rather than a ratio: never spend more than
-// MAX_DEVICE_PIXELS on the backing store, and never more than MAX_SUPERSAMPLE
-// rendered samples per CSS pixel on any display.
-//
-// What this changes, exactly:
-//   headless / 1× display, 1920×1080 : cap 1.00 → ratio unchanged (0.85 today)
-//   Retina 2×,             1920×1080 : cap 2.00 → 1.42, i.e. 8.29 MP → 4.20 MP
-//   1× display, 3840×2160            : cap 1.00 → 0.71, i.e. 8.29 MP → 4.20 MP
-//                                      (verified live: pixelRatio 0.7116,
-//                                       backing store 2732×1537)
-// The capture harness runs headless at devicePixelRatio 1 and a 1920×1080
-// viewport, where the budget does not bind at all — so it renders exactly what
-// it rendered before and no art-direction verdict moves. Only the hi-dpi
-// play-test gets cheaper, and at the measured 11.3 ms per megapixel that is
-// −4.1 MP ≈ −46 ms of GPU time per frame.
-//
-// The quality cost on hi-dpi, stated plainly: the image is reconstructed from
-// 1.42 samples per CSS pixel instead of 2.0. That is still 2.0× area
-// supersampling relative to CSS pixels, it is above the 1.0 the SMAA + TAA
-// chain was tuned against, and it is the standard cap for shipped WebGL titles.
-// If a reviewer on a Retina display finds edges softer than pass 04, this
-// constant is the one to raise.
-const MAX_DEVICE_PIXELS = 4.2e6;
+// Keep the initial allocation within a 1080p frame, including on Retina.
+// Previously a 1512×900 window started at 2268×1350, then reallocated the
+// entire HDR chain repeatedly to work its way back down to CSS resolution.
+const MAX_DEVICE_PIXELS = 2.1e6;
 const MAX_SUPERSAMPLE = 1.5;
 
-/**
- * The pixel ratio to render at, for a governor scale of `scale`.
- *
- * Allocation-free; called on resize and on every governor change, never per
- * frame. Kept here rather than inline in two places so `createRenderer` and
- * `applyResolution` cannot drift apart — they did, once.
- */
-function renderPixelRatio(q: QualitySettings, scale: number): number {
-  const dpr = window.devicePixelRatio || 1;
+function resolutionCap(q: QualitySettings): number {
   const cssPixels = Math.max(1, window.innerWidth * window.innerHeight);
-  const cap = Math.min(
-    q.maxPixelRatio,
-    dpr,
-    MAX_SUPERSAMPLE,
-    Math.sqrt(MAX_DEVICE_PIXELS / cssPixels),
-  );
-  // ── the resolution floor, and why it is display-dependent ─────────────────
-  // The old floor was a flat 0.5, which on a 1× display means rendering
-  // 960×540 and letting the compositor stretch it to 1080p. That is the single
-  // most destructive thing this file can do to the image: every sub-pixel
-  // feature the AA chain exists to reconstruct (lane-line edges, guardrails,
-  // wires, wheel spokes) is gone before post-processing ever runs, and no
-  // amount of SMAA or TAA downstream can recover it.
-  //
-  // On a 2×+ display the first half of the range is free supersampling — going
-  // from 2.0 to 1.0 still puts one rendered sample on every CSS pixel — so the
-  // governor may spend it. On a 1× display there is no headroom to spend, and
-  // the floor has to sit just under 1.0 so a slow frame costs a little
-  // sharpness rather than the whole reconstruction.
-  //
-  // (Measured, review pass 03: the lag-1 autocorrelation of the dither residual
-  // in flat sky is −0.45 to −0.57 across all ten captures, i.e. per-pixel
-  // uncorrelated noise, i.e. the frames were genuinely 1920×1080. The governor
-  // was not downscaling during that capture — but at 31 fps it is one cooldown
-  // away from doing so, and this floor is what bounds the damage when it does.)
-  //
-  // Clamped to `cap` so a very large window, where the budget bites below 1.0,
-  // cannot have the floor hand the pixels straight back.
-  const floor = Math.min(cap, dpr >= 1.5 ? 1 : 0.85);
-  return Math.max(floor, cap * scale);
+  return Math.min(q.maxPixelRatio, window.devicePixelRatio || 1, MAX_SUPERSAMPLE,
+    Math.sqrt(MAX_DEVICE_PIXELS / cssPixels));
+}
+
+/** The governor needs to know when further reductions no longer change
+ * the image. Keep a full sample per CSS pixel at laptop sizes, with a
+ * bounded floor for large windows and external monitors. */
+export function minimumRenderScale(q: QualitySettings): number {
+  const cssPixels = Math.max(1, window.innerWidth * window.innerHeight);
+  const floor = (window.devicePixelRatio || 1) >= 1.5 ? 1 : 0.85;
+  return Math.min(1, Math.min(floor, Math.sqrt(1.6e6 / cssPixels)) / resolutionCap(q));
 }
 
 export function createRenderer(host: HTMLElement, q: QualitySettings): THREE.WebGLRenderer {
@@ -134,7 +82,7 @@ export function createRenderer(host: HTMLElement, q: QualitySettings): THREE.Web
 
   const renderer = new THREE.WebGLRenderer({
     // No MSAA on the default framebuffer: the composer renders into its own
-    // targets and SMAA resolves edges at the end of the chain. Requesting MSAA
+    // targets and PostFX resolves edges. Requesting MSAA
     // here would allocate a multisampled backbuffer we never draw geometry into.
     antialias: false,
     alpha: false,
@@ -156,7 +104,7 @@ export function createRenderer(host: HTMLElement, q: QualitySettings): THREE.Web
     failIfMajorPerformanceCaveat: false,
   });
 
-  renderer.setPixelRatio(renderPixelRatio(q, 1));
+  renderer.setPixelRatio(resolutionCap(q));
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   renderer.domElement.style.width = '100%';
   renderer.domElement.style.height = '100%';
@@ -222,20 +170,20 @@ export function createRenderer(host: HTMLElement, q: QualitySettings): THREE.Web
  * canvas keeps filling the window while the backing store shrinks — the
  * cheapest possible dynamic resolution on a WebGL2 target.
  *
- * The ratio itself, and the budget that bounds it, are in `renderPixelRatio`.
+ * The ratio itself, and the budget that bounds it, are in `resolutionCap`.
  */
 export function applyResolution(
   renderer: THREE.WebGLRenderer,
   q: QualitySettings,
   scale: number,
 ): void {
-  const ratio = renderPixelRatio(q, scale);
+  const ratio = resolutionCap(q) * Math.max(minimumRenderScale(q), scale);
   const changed = Math.abs(renderer.getPixelRatio() - ratio) > 1e-4;
   if (changed) renderer.setPixelRatio(ratio);
   // Assigning canvas.width/height reallocates and clears the drawing buffer even
   // when the value is unchanged, so only touch it when something actually moved.
   renderer.getSize(_size);
-  if (changed || _size.x !== window.innerWidth || _size.y !== window.innerHeight) {
+  if (_size.x !== window.innerWidth || _size.y !== window.innerHeight) {
     renderer.setSize(window.innerWidth, window.innerHeight, false);
   }
   // setSize(_, _, false) skips style updates, so pin the canvas to the layout box

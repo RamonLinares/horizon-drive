@@ -111,6 +111,8 @@ export interface MainScreenOptions {
    * accessibility tree while the menu is still fading over the top of it.
    */
   onExit?: () => void;
+  /** Initial selection and subsequent previews. Never persists a choice. */
+  onSelect?: (id: string) => void;
 }
 
 /** Exit animation duration, kept in step with `.ms-root`'s transition in the CSS. */
@@ -2159,6 +2161,7 @@ export function showMainScreen(opts: MainScreenOptions = {}): Promise<string> {
       // to the screen reader and on screen (the live region under it).
       startBtn.setAttribute('aria-label', `Start race on ${cards[index].info.name}`);
       hint.textContent = cards[index].info.name;
+      opts.onSelect?.(cards[index].info.id);
       if (changed) sound.move();
       kick();
     };

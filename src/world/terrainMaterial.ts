@@ -459,18 +459,13 @@ float gTRough = 1.0;
 float gTAO = 1.0;
 // Specular energy scale, applied to BOTH the direct GGX lobe and the IBL env
 // term via material.specularColorBlended / specularF90 (see the
-// lights_physical_fragment patch in onBeforeCompile). 1.0 — an exact identity
-// multiply — everywhere except the street venue's dry natural ground, where
-// it is what actually kills the "glitter foil" hillsides: a roughness floor
-// alone provably cannot, because Schlick's F90 = 1.0 grazing term reflects
-// 40-60 % of a bright Mediterranean sky at chase-camera angles REGARDLESS of
-// roughness, and per-pixel detail-normal variance turns that wash into
-// bloom-swollen fireflies. Dry soil and scrub return ~0 specular at every
-// angle; puddles and the wet swash band keep theirs — that gloss is water,
-// not ground.
+// lights_physical_fragment patch in onBeforeCompile).
+// Dry grass and soil were reflecting the whole sky at grazing angles.
+// Suppress that pale veil, preserving the wet response and harbour override.
 float gTSpecK = 1.0;
 vec3 gTNormalView = vec3( 0.0, 0.0, 1.0 );
 
+#ifndef DISTANT_GROUND
 vec4 tAlb_( int layer, float tileM, vec3 wp, float sideW, float axisW ) {
   float inv = 1.0 / tileM;
   vec4 c = texture( tTerrainAlbedo, vec3( wp.xz * inv, float( layer ) ) );
@@ -500,8 +495,11 @@ vec2 tNrm_( int layer, float tileM, vec3 wp, float sideW, float axisW, vec3 geoN
   return vec2( rg, ao );
 }
 
+#endif
+
 void terrainShade() {
   vec3 wp = vTPos;
+  gTSpecK = mix( 0.20, 1.0, smoothstep( 0.0, 0.55, uTerrainWet.x ) );
 
   vec2 g = ( wp.xz - vec2( uTerrainGrid.x ) ) * uTerrainGrid.y;
   vec2 duv = clamp( ( g + 0.5 ) / uTerrainGrid.z, vec2( 0.5 / uTerrainGrid.z ), vec2( 1.0 - 0.5 / uTerrainGrid.z ) );
@@ -741,6 +739,28 @@ void terrainShade() {
   // for a lattice is to stop fetching it where it can only alias — the
   // garrigue macro fields (k38/k57), the scrub-clump masses and the far
   // patchwork carry that band instead. Incumbents keep (150, 430) exactly.
+  #ifdef DISTANT_GROUND
+  // At the end of the fade the height proxy is zero and the resolve
+  // uses only weighted layer means. Avoid both array samplers entirely.
+  const float farK = 1.0;
+  float top = 0.0;
+  for ( int i = 0; i < ${TERRAIN_LAYERS}; i++ ) top = max( top, w[ i ] );
+  top -= uTerrainDetail.w;
+  float b[ ${TERRAIN_LAYERS} ];
+  float bsum = 1e-5;
+  vec4 layers = vec4( 0.0 );
+  for ( int i = 0; i < ${TERRAIN_LAYERS}; i++ ) {
+    b[ i ] = w[ i ] > 0.034 ? max( w[ i ] - top, 0.0 ) : 0.0;
+    bsum += b[ i ];
+    layers += uTerrainLayerMean[ i ] * b[ i ];
+  }
+  vec3 col = layers.rgb / bsum;
+  float rough = layers.w / bsum;
+  float ao = 1.0;
+  vec3 nDet = geoN;
+  vec3 nDetW = geoN;
+  vec2 detailGrad = vec2( 0.0 );
+  #else
   float farK = smoothstep( uTerrainFarFade.x, uTerrainFarFade.y, vTDist );
   bool tFarOnly = farK > 0.995;
   float proxyK = mix( uTerrainAnti.z, uTerrainAnti.w, smoothstep( 30.0, 200.0, vTDist ) );
@@ -926,6 +946,8 @@ void terrainShade() {
     col *= mix( vec3( 1.0 ), ( 0.80 + g2 * 0.46 ) * mix( vec3( 1.0 ), da2.rgb / max( g2, 0.02 ), 0.35 ),
                 nFade * 0.75 );
   }
+
+  #endif
 
   // ── sedimentary banding on cliff faces ──────────────────────────────────
   // Same bedding coordinate the heightfield benches use, so the tonal bands read
@@ -1311,6 +1333,8 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
   private readonly normArray: THREE.DataArrayTexture;
   /** Depth variant used when the terrain is allowed to cast shadows. */
   readonly depth: THREE.MeshDepthMaterial;
+  readonly distant: THREE.MeshStandardMaterial;
+  readonly distantStart: number;
 
   constructor(p: TerrainMaterialParams) {
     super({ color: 0xffffff, roughness: 1, metalness: 0, dithering: true });
@@ -1432,6 +1456,7 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
       },
     };
 
+    this.defines = { ...this.defines, CSM_PROCEDURAL_NOISE: 1 };
     const aerial = aerialChunkName();
     const u = this.u;
 
@@ -1451,7 +1476,7 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
         .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = gTRough;')
         .replace('#include <normal_fragment_maps>', 'normal = gTNormalView;')
         .replace('#include <aomap_fragment>', 'reflectedLight.indirectDiffuse *= gTAO;')
-        // Specular energy kill (street venue; ×1.0 exact identity elsewhere).
+        // Reduce sky reflections over dry ground.
         // specularColorBlended is the F0 of BOTH the direct GGX lobe and the
         // env/IBL term; specularF90 is the grazing lobe — the term a roughness
         // floor cannot touch and the one that painted the pass-02 hillsides
@@ -1476,6 +1501,16 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
     };
 
     this.customProgramCacheKey = () => `terrain|${aerial ?? '-'}`;
+
+    // Outside the last texture fade, resolve exactly the same layer means,
+    // weather and biome colours with a constant branch. This lets the GPU
+    // discard the triplanar samplers and their temporary registers entirely.
+    this.distantStart = (u.uTerrainFarFade.value as THREE.Vector2).y + 15;
+    this.distant = new THREE.MeshStandardMaterial({ roughness: 1, metalness: 0, dithering: true });
+    this.distant.name = 'terrainDistant';
+    this.distant.defines = { ...this.defines, DISTANT_GROUND: 1 };
+    this.distant.onBeforeCompile = this.onBeforeCompile;
+    this.distant.customProgramCacheKey = () => `terrainDistant|${aerial ?? '-'}`;
 
     // Depth variant for the shadow pass: identical displacement, minus every
     // varying, plus a small negative bias so terrain never shadow-acnes itself.
@@ -1542,6 +1577,7 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
   override dispose() {
     this.albedoArray.dispose();
     this.normArray.dispose();
+    this.distant.dispose();
     this.depth.dispose();
     super.dispose();
   }

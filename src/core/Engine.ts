@@ -62,7 +62,9 @@ export function detectQuality(): QualitySettings {
       grassDensity: 90000, treeDensity: 1, terrainDetail: 1, anisotropy: 8, tier: 'high',
     },
     ultra: {
-      maxPixelRatio: 2, shadowMapSize: 3072, shadowCascades: 4, shadowDistance: 420,
+      // Three cascades leave a texture unit free on 16-sampler GPUs.
+      // Keep near-texel density by reducing the far extent proportionally.
+      maxPixelRatio: 2, shadowMapSize: 2048, shadowCascades: 3, shadowDistance: 320,
       ssao: true, bloom: true, motionBlur: true, depthOfField: true,
       grassDensity: 180000, treeDensity: 1.35, terrainDetail: 1, anisotropy: 16, tier: 'ultra',
     },
@@ -123,38 +125,38 @@ export class Loop {
   }
 }
 
-/** Tracks a rolling average frame time and downgrades quality if we can't hold 60. */
+/** Sample elapsed time rather than waiting for 60 slow frames. A locked
+ * 60 Hz display can recover resolution, with a longer window on the way up. */
 export class PerfGovernor {
-  private samples: number[] = [];
-  private cooldown = 3;
+  private elapsed = 0;
+  private frames = 0;
+  private cooldown = 0.6;
   fps = 60;
   scale = 1;
 
-  constructor(private readonly minScale = 0.62) {}
+  constructor(public minScale = 0.62) {}
 
   update(dt: number): boolean {
-    this.samples.push(dt);
-    if (this.samples.length > 90) this.samples.shift();
+    if (dt <= 0) return false;
     if (this.cooldown > 0) {
       this.cooldown -= dt;
       return false;
     }
-    if (this.samples.length < 60) return false;
-    const avg = this.samples.reduce((a, b) => a + b, 0) / this.samples.length;
-    this.fps = 1 / avg;
-    let changed = false;
-    if (this.fps < 48 && this.scale > this.minScale) {
-      this.scale = Math.max(this.minScale, this.scale - 0.1);
-      changed = true;
-    } else if (this.fps > 88 && this.scale < 1) {
+    this.elapsed += dt;
+    this.frames++;
+    if (this.elapsed < 1 || this.frames < 12) return false;
+    this.fps = this.frames / this.elapsed;
+    if (this.fps >= 44 && this.elapsed < 3) return false;
+    this.frames = this.elapsed = 0;
+    const previous = this.scale;
+    if (this.fps < 44) {
+      this.scale = Math.max(this.minScale, this.scale - (this.fps < 32 ? 0.18 : 0.08));
+    } else if (this.fps >= 57) {
       this.scale = Math.min(1, this.scale + 0.05);
-      changed = true;
     }
-    if (changed) {
-      this.cooldown = 2.5;
-      this.samples.length = 0;
-    }
-    return changed;
+    if (previous === this.scale) return false;
+    this.cooldown = 1;
+    return true;
   }
 }
 

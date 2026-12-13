@@ -1327,8 +1327,8 @@ export class Environment implements IEnvironment {
    * It cannot run in the constructor: `Environment` is built before `Terrain`,
    * `RoadNetwork` and `Props` in main.ts, so at construction there are no masts
    * and no road to hang them on. It is called from the pre-render gate instead,
-   * which fires at the top of every `renderer.render` — including main.ts's
-   * three shader-warming frames — so the map is populated before any frame a
+   * which fires at the top of every `renderer.render` including the warm-up
+   * frame, so the map is populated before any frame a
    * human or a capture harness could see. Until then `hdFloodMap` holds a 1×1
    * black texel and the term contributes exactly nothing, which is also the
    * permanent state on a circuit that is not floodlit.
@@ -2187,7 +2187,10 @@ export class Environment implements IEnvironment {
     atmosphereUniforms.uFogFalloff.value =
       1 / lerp(1500, this.hazeBoost > 0 ? 120 : 200,
         clamp(rain * 0.8 + mist * 6.5 + this.hazeBoost * 5.0, 0, 1));
-    atmosphereUniforms.uAerialStrength.value = 1;
+    // Clear-air valley views were losing the road and mid-ground in the
+    // same bright veil. Preserve the full marine and wet-weather profiles.
+    const clearValley = (1 - this.seaMix) * (1 - rain) * (1 - cover) * smoothstep(0.0, 0.2, s.sunDirection.y);
+    atmosphereUniforms.uAerialStrength.value = 1 - 0.48 * clearValley;
     atmosphereUniforms.uAerialG.value = 0.74 - 0.06 * rain;
     // Rain haze is thick, grey and close; the molecular blue-shift has nothing
     // left to do through it, so back the hue split off as the air fills with
@@ -3009,9 +3012,7 @@ export class Environment implements IEnvironment {
     ) => {
       if (this.sweepFrame !== this.ctx.frame) this.sweepMaterials();
       // One-shot, and it early-outs on a WeakSet-cheap boolean afterwards. It
-      // rides this gate rather than `update()` because main.ts renders three
-      // shader-warming frames BEFORE the loop starts, and a capture harness can
-      // screenshot the first of them.
+      // runs here so the shader warm-up frame already has the flood map.
       this.ensureFloodlights();
       prev.call(scene, renderer, s, camera, geometry, material, group);
     };

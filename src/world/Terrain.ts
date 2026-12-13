@@ -1420,6 +1420,229 @@ GRIP[SurfaceType.Water] = 0.30; DRAG[SurfaceType.Water] = 4.0; BUMP[SurfaceType.
 
 // ─────────────────────────────────────────────────────────────────── class
 
+/** Unmodified, pre-road terrain. Only these arrays can be shared across
+ * circuits. The constructor still grades roads and builds GPU state locally. */
+export type TerrainFields = ReturnType<typeof generateTerrainFields>;
+
+export function generateTerrainFields(detail: number) {
+  HARBOUR = getCircuitVenue().street === true ? buildHarbourProgram() : null;
+  const RES = detail >= 0.7 ? 2048 : 1024;
+
+  // ──────────────────────────────────────────────────────────── generation
+
+  function buildHeightfield() {
+    const BASE = RES >> 1;
+    const cellB = SPAN / (BASE - 1);
+    const nB = BASE * BASE;
+
+    const base = new Float32Array(nB);
+    const mask = new Float32Array(nB);
+    for (let j = 0; j < BASE; j++) {
+      const z = -EXTENT + j * cellB;
+      const row = j * BASE;
+      for (let i = 0; i < BASE; i++) {
+        const x = -EXTENT + i * cellB;
+        // The sub-metre rill seed matters more than it looks. On low-relief ground
+        // the router's only choices are the eight neighbour directions, so with
+        // nothing to follow it locks to the grid and the drainage comes out as
+        // dead-straight runs joined by 45° turns. A shallow mid-frequency field
+        // gives every cell a real preferred direction, and the channels meander
+        // the way the noise does. Erosion removes it from the interfluves.
+        // The second octave is at ~12 m — three erosion cells. On a steep face
+        // the 38 m octave is far smaller than the cell-to-cell drop, so it does
+        // not actually decide anything and the router still locks to the lattice
+        // exactly where erosion is strongest. A cell-scale term is what gives
+        // each individual cell a preferred receiver.
+        base[row + i] = rawHeight(x, z)
+          + fbm2(x * 0.026, z * 0.026, 2, 953) * 0.9
+          + pn(x * 0.082, z * 0.082, 967) * 0.38;
+        if (HARBOUR !== null) {
+          // Street venue: the sea does not erode, the quays are engineered,
+          // and the hills carry the full stack.
+          mask[row + i] = hbErosionMask(x, z);
+        } else {
+          // Water works everywhere, but the valley floor only gets drainage lines
+          // — a gorge through the drivable ground would be undrivable. Keyed to
+          // distance from the valley axis, not to radius: with a radial mask the
+          // erosion strength was another concentric ring, so gullies all ran
+          // towards the map centre.
+          const vD = Math.abs(-x * VAL_S + z * VAL_C - valleyLine(x * VAL_C + z * VAL_S));
+          mask[row + i] = 0.42 + 0.58 * smoothstep(300, 1000, vD);
+        }
+      }
+    }
+
+    // Talus before water: the raw noise holds slopes no rock could, and letting
+    // those shed first keeps the drainage network from routing over overhangs.
+    thermalErode(base, BASE, cellB, detail >= 0.7 ? 4 : 3);
+    const area = hydraulicErode(base, BASE, cellB, detail >= 0.7 ? 6 : 4, mask);
+    depositErode(base, BASE, 2);
+
+    // Log-compressed drainage: 0 on an interfluve, 1 in a trunk stream.
+    const flow = new Float32Array(nB);
+    const invLog = 1 / Math.log(1 + 2600);
+    for (let k = 0; k < nB; k++) flow[k] = clamp(Math.log(1 + area[k]) * invLog, 0, 1);
+
+    // Watercourse. Stream power lowers the whole channel; this adds the last
+    // metre of bed so the bottom of a valley reads as somewhere water actually
+    // goes rather than a smooth V with nothing in it. Restricted to the top few
+    // per cent of the drainage — trunk streams only — and blurred before it is
+    // applied, because a per-cell carve is a one-texel notch and a notch reads
+    // as a scratch across the hillside, not as a stream.
+    // Threshold lowered from 0.70 so second- and third-order tributaries get a
+    // bed too: with only the trunk carved, every gully on a hillside ran out of
+    // definition before it reached the valley and fed nothing visible.
+    const carve = new Float32Array(nB);
+    for (let k = 0; k < nB; k++) {
+      carve[k] = smoothstep(0.50, 0.94, flow[k]) * 5.6 * (0.45 + 0.55 * mask[k]);
+    }
+    blurField(carve, BASE, 3);
+    for (let k = 0; k < nB; k++) base[k] -= carve[k];
+
+    // Hillslope diffusion, weighted by the inverse of drainage area.
+    //
+    // A real hillslope is smooth at grid scale: soil creep and rain splash are
+    // diffusive, and they erase anything the size of a few cells that running
+    // water did not cut. Without this pass the interfluves keep every cell-scale
+    // wiggle the router and the cardinal talus pass leave behind, which is the
+    // even ~8 m crinkle over the whole map. Channels (high drainage area) are
+    // exempt, so the drainage network keeps every metre of the definition the
+    // stream-power law gave it.
+    const smooth = new Float32Array(nB);
+    smooth.set(base);
+    blurField(smooth, BASE, 2, new Float32Array(nB));
+    for (let k = 0; k < nB; k++) {
+      base[k] += (smooth[k] - base[k]) * (0.85 * (1 - smoothstep(18, 210, area[k])));
+    }
+
+    // ── street venue: re-impose the engineered/sea floor after the erosion
+    // stack, so the basin bed is CLEAN and the quay decks are dead flat under
+    // their concrete regardless of what the rill seed and the carve did. The
+    // hills above keep every metre of the erosion the mask allowed them.
+    if (HARBOUR !== null) {
+      for (let j = 0; j < BASE; j++) {
+        const z = -EXTENT + j * cellB;
+        const row = j * BASE;
+        for (let i = 0; i < BASE; i++) {
+          const x = -EXTENT + i * cellB;
+          const f = hbChan(x, z, 2);
+          if (f > 0.02) {
+            const w = (f > 1 ? 1 : f) * 0.9;
+            base[row + i] += (hbChan(x, z, 0) - base[row + i]) * w;
+          }
+        }
+      }
+    }
+
+    // Slope of the eroded base, so the cliff bedding below knows where a cliff is.
+    const slopeB = new Float32Array(nB);
+    for (let j = 0; j < BASE; j++) {
+      const jm = j > 0 ? j - 1 : 0, jp = j < BASE - 1 ? j + 1 : BASE - 1;
+      const row = j * BASE, rowM = jm * BASE, rowP = jp * BASE;
+      const invZ = 1 / ((jp - jm) * cellB);
+      for (let i = 0; i < BASE; i++) {
+        const im = i > 0 ? i - 1 : 0, ip = i < BASE - 1 ? i + 1 : BASE - 1;
+        const gx = (base[row + ip] - base[row + im]) / ((ip - im) * cellB);
+        const gz = (base[rowP + i] - base[rowM + i]) * invZ;
+        slopeB[row + i] = Math.sqrt(gx * gx + gz * gz);
+      }
+    }
+
+    const H = new Float32Array(RES * RES);
+    const cell = SPAN / (RES - 1);
+    const invB = 1 / cellB;
+    for (let j = 0; j < RES; j++) {
+      const z = -EXTENT + j * cell;
+      const gz = (z + EXTENT) * invB;
+      const row = j * RES;
+      for (let i = 0; i < RES; i++) {
+        const x = -EXTENT + i * cell;
+        const gx = (x + EXTENT) * invB;
+        // On the street venue the micro-relief is suppressed on the quays and
+        // the seabed (flat channel), so painted concrete stays plane-true and
+        // the basin floor stays a floor. Elsewhere — and on every incumbent
+        // circuit, where HARBOUR is null — the expression is the shipped one.
+        let h = HARBOUR !== null
+          ? bicubicGrid(base, BASE, gx, gz)
+            + detailHeight(x, z, Math.sqrt(x * x + z * z)) * (1 - 0.9 * hbChan(x, z, 2))
+          : bicubicGrid(base, BASE, gx, gz) + detailHeight(x, z, Math.sqrt(x * x + z * z));
+        const sl = bilinGrid(slopeB, BASE, gx, gz);
+        if (sl > 0.6) {
+          h += strata(x, z, h, sl);
+          h += outcrop(x, z, sl);
+        }
+        H[row + i] = h;
+      }
+    }
+    return { heights: H, flowField: flow };
+  }
+
+  /**
+   * Coarse scenery grid over the whole quadtree root, plus its mipmapped
+   * normals. Same noise program as the playfield so the cross-fade in the last
+   * 300 m has nothing to hide, but only 16 m/texel — it is never closer than
+   * 1.7 km to the camera.
+   */
+  function buildFarField() {
+    const F = new Float32Array(FAR_RES * FAR_RES);
+    for (let j = 0; j < FAR_RES; j++) {
+      const z = FAR_ORIGIN + j * FAR_CELL;
+      const row = j * FAR_RES;
+      for (let i = 0; i < FAR_RES; i++) F[row + i] = rawHeight(FAR_ORIGIN + i * FAR_CELL, z);
+    }
+    // Same erosion stack as the playfield, at a quarter of the cell count. The
+    // horizon is the one part of the landscape every wide shot contains, and an
+    // uneroded ridge reads as a painted backdrop from any distance.
+    thermalErode(F, FAR_RES, FAR_CELL, 3);
+    if (HARBOUR !== null) {
+      // Street venue: the same shore-aware strength mask the playfield uses,
+      // so the far coastline erodes as coast, and the far seabed — which IS
+      // the horizon under the water sheet — comes back out clean afterwards.
+      const m = new Float32Array(FAR_RES * FAR_RES);
+      for (let j = 0; j < FAR_RES; j++) {
+        const z = FAR_ORIGIN + j * FAR_CELL;
+        const row = j * FAR_RES;
+        for (let i = 0; i < FAR_RES; i++) m[row + i] = hbErosionMask(FAR_ORIGIN + i * FAR_CELL, z);
+      }
+      hydraulicErode(F, FAR_RES, FAR_CELL, 5, m);
+      depositErode(F, FAR_RES, 1);
+      for (let j = 0; j < FAR_RES; j++) {
+        const z = FAR_ORIGIN + j * FAR_CELL;
+        const row = j * FAR_RES;
+        for (let i = 0; i < FAR_RES; i++) {
+          const x = FAR_ORIGIN + i * FAR_CELL;
+          const f = hbChan(x, z, 2);
+          if (f > 0.02) F[row + i] += (hbChan(x, z, 0) - F[row + i]) * ((f > 1 ? 1 : f) * 0.9);
+        }
+      }
+    } else {
+      hydraulicErode(F, FAR_RES, FAR_CELL, 5, new Float32Array(FAR_RES * FAR_RES).fill(1));
+      depositErode(F, FAR_RES, 1);
+    }
+
+    const D = new Uint8Array(FAR_RES * FAR_RES * 4);
+    for (let j = 0; j < FAR_RES; j++) {
+      const jm = j > 0 ? j - 1 : 0, jp = j < FAR_RES - 1 ? j + 1 : FAR_RES - 1;
+      const row = j * FAR_RES, rowM = jm * FAR_RES, rowP = jp * FAR_RES;
+      const invZ = 1 / ((jp - jm) * FAR_CELL);
+      for (let i = 0; i < FAR_RES; i++) {
+        const im = i > 0 ? i - 1 : 0, ip = i < FAR_RES - 1 ? i + 1 : FAR_RES - 1;
+        const gx = (F[row + ip] - F[row + im]) / ((ip - im) * FAR_CELL);
+        const gz = (F[rowP + i] - F[rowM + i]) * invZ;
+        const inv = 1 / Math.sqrt(gx * gx + gz * gz + 1);
+        const k4 = (row + i) * 4;
+        D[k4] = encU(-gx * inv, dith(i, j, 3313));
+        D[k4 + 1] = encU(-gz * inv, dith(i, j, 3319));
+        D[k4 + 2] = 0;
+        D[k4 + 3] = 255;
+      }
+    }
+    return { far: F, farData: D };
+  }
+
+  return { ...buildFarField(), ...buildHeightfield() };
+}
+
 export class Terrain implements ITerrain {
   readonly object = new THREE.Group();
   readonly extent = EXTENT;
@@ -1435,11 +1658,11 @@ export class Terrain implements ITerrain {
   private readonly biome: Uint8Array;
   private readonly biomeCell: number;
   /** Coarse scenery heightfield over the whole quadtree root. */
-  private readonly far = new Float32Array(FAR_RES * FAR_RES);
+  private readonly far: Float32Array;
   /** rg = far unit-normal xz, b = 0, a = 255. Mipmapped; shades the horizon. */
-  private readonly farData = new Uint8Array(FAR_RES * FAR_RES * 4);
+  private readonly farData: Uint8Array;
   /** Normalised drainage accumulation, on the erosion grid. */
-  private flowField = new Float32Array(0);
+  private readonly flowField: Float32Array;
   private flowRes = 0;
   private flowCell = 1;
 
@@ -1507,28 +1730,33 @@ export class Terrain implements ITerrain {
   private sgz = 0;
   private wet = 0;
 
-  constructor(private ctx: GameContext) {
+  constructor(private ctx: GameContext, fields?: TerrainFields) {
     // ── VENUE, read once, before any build pass. The harbour street program
     // is armed only when the profile declares `street: true` (monte-carlo);
     // on every incumbent circuit HARBOUR stays null and every branch keyed to
     // it is dead — the probe97 bit-identity gate.
-    HARBOUR = getCircuitVenue().street === true ? buildHarbourProgram() : null;
-    if (HARBOUR) this.seaLevelY = HARBOUR.seaLevel;
-
     const detail = clamp(ctx.quality.terrainDetail, 0.35, 1);
+    // A worker has its own module state. Restore the selected harbour here
+    // for sampling, water and quays even when the height buffers were cached.
+    if (fields) HARBOUR = getCircuitVenue().street === true ? buildHarbourProgram() : null;
+    else fields = generateTerrainFields(detail);
+    if (HARBOUR) this.seaLevelY = HARBOUR.seaLevel;
 
     // 1.95 m working resolution on high/ultra, 3.9 m below that. The mesh
     // interpolates this bicubically, so 1 m triangles are still smooth.
     this.res = detail >= 0.7 ? 2048 : 1024;
     this.cell = SPAN / (this.res - 1);
     this.invCell = 1 / this.cell;
-    this.heights = new Float32Array(this.res * this.res);
+    this.heights = fields.heights;
+    this.far = fields.far;
+    this.farData = fields.farData;
+    this.flowField = fields.flowField;
+    this.flowRes = this.res >> 1;
+    this.flowCell = SPAN / (this.flowRes - 1);
     this.data = new Uint8Array(this.res * this.res * 4);
     this.biome = new Uint8Array(BIOME_RES * BIOME_RES * 4);
     this.biomeCell = SPAN / (BIOME_RES - 1);
 
-    this.buildFarField();
-    this.buildHeightfield(detail);
     this.rebuildDerived();
     this.buildBiome();
     this.buildMinMax();
@@ -1751,220 +1979,6 @@ export class Terrain implements ITerrain {
       }
     }
     this.uploadSurf();
-  }
-
-  // ──────────────────────────────────────────────────────────── generation
-
-  private buildHeightfield(detail: number) {
-    const RES = this.res;
-    const BASE = RES >> 1;
-    const cellB = SPAN / (BASE - 1);
-    const nB = BASE * BASE;
-
-    const base = new Float32Array(nB);
-    const mask = new Float32Array(nB);
-    for (let j = 0; j < BASE; j++) {
-      const z = -EXTENT + j * cellB;
-      const row = j * BASE;
-      for (let i = 0; i < BASE; i++) {
-        const x = -EXTENT + i * cellB;
-        // The sub-metre rill seed matters more than it looks. On low-relief ground
-        // the router's only choices are the eight neighbour directions, so with
-        // nothing to follow it locks to the grid and the drainage comes out as
-        // dead-straight runs joined by 45° turns. A shallow mid-frequency field
-        // gives every cell a real preferred direction, and the channels meander
-        // the way the noise does. Erosion removes it from the interfluves.
-        // The second octave is at ~12 m — three erosion cells. On a steep face
-        // the 38 m octave is far smaller than the cell-to-cell drop, so it does
-        // not actually decide anything and the router still locks to the lattice
-        // exactly where erosion is strongest. A cell-scale term is what gives
-        // each individual cell a preferred receiver.
-        base[row + i] = rawHeight(x, z)
-          + fbm2(x * 0.026, z * 0.026, 2, 953) * 0.9
-          + pn(x * 0.082, z * 0.082, 967) * 0.38;
-        if (HARBOUR !== null) {
-          // Street venue: the sea does not erode, the quays are engineered,
-          // and the hills carry the full stack.
-          mask[row + i] = hbErosionMask(x, z);
-        } else {
-          // Water works everywhere, but the valley floor only gets drainage lines
-          // — a gorge through the drivable ground would be undrivable. Keyed to
-          // distance from the valley axis, not to radius: with a radial mask the
-          // erosion strength was another concentric ring, so gullies all ran
-          // towards the map centre.
-          const vD = Math.abs(-x * VAL_S + z * VAL_C - valleyLine(x * VAL_C + z * VAL_S));
-          mask[row + i] = 0.42 + 0.58 * smoothstep(300, 1000, vD);
-        }
-      }
-    }
-
-    // Talus before water: the raw noise holds slopes no rock could, and letting
-    // those shed first keeps the drainage network from routing over overhangs.
-    thermalErode(base, BASE, cellB, detail >= 0.7 ? 4 : 3);
-    const area = hydraulicErode(base, BASE, cellB, detail >= 0.7 ? 6 : 4, mask);
-    depositErode(base, BASE, 2);
-
-    // Log-compressed drainage: 0 on an interfluve, 1 in a trunk stream.
-    const flow = new Float32Array(nB);
-    const invLog = 1 / Math.log(1 + 2600);
-    for (let k = 0; k < nB; k++) flow[k] = clamp(Math.log(1 + area[k]) * invLog, 0, 1);
-    this.flowField = flow;
-    this.flowRes = BASE;
-    this.flowCell = cellB;
-
-    // Watercourse. Stream power lowers the whole channel; this adds the last
-    // metre of bed so the bottom of a valley reads as somewhere water actually
-    // goes rather than a smooth V with nothing in it. Restricted to the top few
-    // per cent of the drainage — trunk streams only — and blurred before it is
-    // applied, because a per-cell carve is a one-texel notch and a notch reads
-    // as a scratch across the hillside, not as a stream.
-    // Threshold lowered from 0.70 so second- and third-order tributaries get a
-    // bed too: with only the trunk carved, every gully on a hillside ran out of
-    // definition before it reached the valley and fed nothing visible.
-    const carve = new Float32Array(nB);
-    for (let k = 0; k < nB; k++) {
-      carve[k] = smoothstep(0.50, 0.94, flow[k]) * 5.6 * (0.45 + 0.55 * mask[k]);
-    }
-    blurField(carve, BASE, 3);
-    for (let k = 0; k < nB; k++) base[k] -= carve[k];
-
-    // Hillslope diffusion, weighted by the inverse of drainage area.
-    //
-    // A real hillslope is smooth at grid scale: soil creep and rain splash are
-    // diffusive, and they erase anything the size of a few cells that running
-    // water did not cut. Without this pass the interfluves keep every cell-scale
-    // wiggle the router and the cardinal talus pass leave behind, which is the
-    // even ~8 m crinkle over the whole map. Channels (high drainage area) are
-    // exempt, so the drainage network keeps every metre of the definition the
-    // stream-power law gave it.
-    const smooth = new Float32Array(nB);
-    smooth.set(base);
-    blurField(smooth, BASE, 2, new Float32Array(nB));
-    for (let k = 0; k < nB; k++) {
-      base[k] += (smooth[k] - base[k]) * (0.85 * (1 - smoothstep(18, 210, area[k])));
-    }
-
-    // ── street venue: re-impose the engineered/sea floor after the erosion
-    // stack, so the basin bed is CLEAN and the quay decks are dead flat under
-    // their concrete regardless of what the rill seed and the carve did. The
-    // hills above keep every metre of the erosion the mask allowed them.
-    if (HARBOUR !== null) {
-      for (let j = 0; j < BASE; j++) {
-        const z = -EXTENT + j * cellB;
-        const row = j * BASE;
-        for (let i = 0; i < BASE; i++) {
-          const x = -EXTENT + i * cellB;
-          const f = hbChan(x, z, 2);
-          if (f > 0.02) {
-            const w = (f > 1 ? 1 : f) * 0.9;
-            base[row + i] += (hbChan(x, z, 0) - base[row + i]) * w;
-          }
-        }
-      }
-    }
-
-    // Slope of the eroded base, so the cliff bedding below knows where a cliff is.
-    const slopeB = new Float32Array(nB);
-    for (let j = 0; j < BASE; j++) {
-      const jm = j > 0 ? j - 1 : 0, jp = j < BASE - 1 ? j + 1 : BASE - 1;
-      const row = j * BASE, rowM = jm * BASE, rowP = jp * BASE;
-      const invZ = 1 / ((jp - jm) * cellB);
-      for (let i = 0; i < BASE; i++) {
-        const im = i > 0 ? i - 1 : 0, ip = i < BASE - 1 ? i + 1 : BASE - 1;
-        const gx = (base[row + ip] - base[row + im]) / ((ip - im) * cellB);
-        const gz = (base[rowP + i] - base[rowM + i]) * invZ;
-        slopeB[row + i] = Math.sqrt(gx * gx + gz * gz);
-      }
-    }
-
-    const H = this.heights;
-    const cell = this.cell;
-    const invB = 1 / cellB;
-    for (let j = 0; j < RES; j++) {
-      const z = -EXTENT + j * cell;
-      const gz = (z + EXTENT) * invB;
-      const row = j * RES;
-      for (let i = 0; i < RES; i++) {
-        const x = -EXTENT + i * cell;
-        const gx = (x + EXTENT) * invB;
-        // On the street venue the micro-relief is suppressed on the quays and
-        // the seabed (flat channel), so painted concrete stays plane-true and
-        // the basin floor stays a floor. Elsewhere — and on every incumbent
-        // circuit, where HARBOUR is null — the expression is the shipped one.
-        let h = HARBOUR !== null
-          ? bicubicGrid(base, BASE, gx, gz)
-            + detailHeight(x, z, Math.sqrt(x * x + z * z)) * (1 - 0.9 * hbChan(x, z, 2))
-          : bicubicGrid(base, BASE, gx, gz) + detailHeight(x, z, Math.sqrt(x * x + z * z));
-        const sl = bilinGrid(slopeB, BASE, gx, gz);
-        if (sl > 0.6) {
-          h += strata(x, z, h, sl);
-          h += outcrop(x, z, sl);
-        }
-        H[row + i] = h;
-      }
-    }
-  }
-
-  /**
-   * Coarse scenery grid over the whole quadtree root, plus its mipmapped
-   * normals. Same noise program as the playfield so the cross-fade in the last
-   * 300 m has nothing to hide, but only 16 m/texel — it is never closer than
-   * 1.7 km to the camera.
-   */
-  private buildFarField() {
-    const F = this.far;
-    for (let j = 0; j < FAR_RES; j++) {
-      const z = FAR_ORIGIN + j * FAR_CELL;
-      const row = j * FAR_RES;
-      for (let i = 0; i < FAR_RES; i++) F[row + i] = rawHeight(FAR_ORIGIN + i * FAR_CELL, z);
-    }
-    // Same erosion stack as the playfield, at a quarter of the cell count. The
-    // horizon is the one part of the landscape every wide shot contains, and an
-    // uneroded ridge reads as a painted backdrop from any distance.
-    thermalErode(F, FAR_RES, FAR_CELL, 3);
-    if (HARBOUR !== null) {
-      // Street venue: the same shore-aware strength mask the playfield uses,
-      // so the far coastline erodes as coast, and the far seabed — which IS
-      // the horizon under the water sheet — comes back out clean afterwards.
-      const m = new Float32Array(FAR_RES * FAR_RES);
-      for (let j = 0; j < FAR_RES; j++) {
-        const z = FAR_ORIGIN + j * FAR_CELL;
-        const row = j * FAR_RES;
-        for (let i = 0; i < FAR_RES; i++) m[row + i] = hbErosionMask(FAR_ORIGIN + i * FAR_CELL, z);
-      }
-      hydraulicErode(F, FAR_RES, FAR_CELL, 5, m);
-      depositErode(F, FAR_RES, 1);
-      for (let j = 0; j < FAR_RES; j++) {
-        const z = FAR_ORIGIN + j * FAR_CELL;
-        const row = j * FAR_RES;
-        for (let i = 0; i < FAR_RES; i++) {
-          const x = FAR_ORIGIN + i * FAR_CELL;
-          const f = hbChan(x, z, 2);
-          if (f > 0.02) F[row + i] += (hbChan(x, z, 0) - F[row + i]) * ((f > 1 ? 1 : f) * 0.9);
-        }
-      }
-    } else {
-      hydraulicErode(F, FAR_RES, FAR_CELL, 5, new Float32Array(FAR_RES * FAR_RES).fill(1));
-      depositErode(F, FAR_RES, 1);
-    }
-
-    const D = this.farData;
-    for (let j = 0; j < FAR_RES; j++) {
-      const jm = j > 0 ? j - 1 : 0, jp = j < FAR_RES - 1 ? j + 1 : FAR_RES - 1;
-      const row = j * FAR_RES, rowM = jm * FAR_RES, rowP = jp * FAR_RES;
-      const invZ = 1 / ((jp - jm) * FAR_CELL);
-      for (let i = 0; i < FAR_RES; i++) {
-        const im = i > 0 ? i - 1 : 0, ip = i < FAR_RES - 1 ? i + 1 : FAR_RES - 1;
-        const gx = (F[row + ip] - F[row + im]) / ((ip - im) * FAR_CELL);
-        const gz = (F[rowP + i] - F[rowM + i]) * invZ;
-        const inv = 1 / Math.sqrt(gx * gx + gz * gz + 1);
-        const k4 = (row + i) * 4;
-        D[k4] = encU(-gx * inv, dith(i, j, 3313));
-        D[k4 + 1] = encU(-gz * inv, dith(i, j, 3319));
-        D[k4 + 2] = 0;
-        D[k4 + 3] = 255;
-      }
-    }
   }
 
   private fAt(i: number, j: number): number {
@@ -3248,7 +3262,9 @@ export class Terrain implements ITerrain {
       const morph = this.morphEnabled
         ? clamp(dist / (size * K) - 1, 0, 1)
         : 0;
-      if (this.place(used++, x0, z0, size, caster, nMin - skirt, nMax, morph)) drawn++;
+      if (this.place(used, x0, z0, size, caster, nMin - skirt, nMax, morph)) drawn++;
+      this.pool[used++].material = dist >= this.material.distantStart
+        ? this.material.distant : this.material;
     }
 
     for (let i = used; i < this.pool.length; i++) this.pool[i].visible = false;
@@ -3293,6 +3309,9 @@ export class Terrain implements ITerrain {
       fresh.boundingSphere = new THREE.Sphere();
       m = fresh as TileMesh;
       m.name = 'terrainTile';
+      // Let the road, cars and scenery populate depth before running the
+      // six-layer ground shader. Keep the sky (order 999) behind the tiles.
+      m.renderOrder = 10;
       m.matrixAutoUpdate = false;
       m.receiveShadow = true;
       m.castShadow = false;

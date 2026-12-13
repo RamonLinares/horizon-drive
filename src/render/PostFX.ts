@@ -11,8 +11,8 @@
  *   EffectPass(MotionBlur) [mb]      first-order camera-velocity blur, 180° shutter,
  *                                    hero-car mask holds the player car sharp
  *   EffectPass(CA, ContactOcclusion, Bloom, LensDirt+AnamorphicGlare+RainDroplets,
- *              Vignette, FilmicToneMapping+NightFloor)
- *   EffectPass(SMAA, FilmGrain+Dither)   → screen (sRGB encode happens here)
+ *              Vignette, FilmicToneMapping+NightFloor, FilmGrain+Dither [high+])
+ *   EffectPass(SMAA, FilmGrain+Dither) [low/medium only]
  *
  * The two occlusion terms are deliberately split by *kind* as well as by range.
  * n8ao is a horizon estimator over a 0.75 m world radius at half resolution: it
@@ -27,7 +27,8 @@
  * On `low` the whole thing collapses to RenderPass + SMAA (+ the ~free grain and
  * dither effect, which exists purely to kill 8-bit sky banding).
  *
- * ── what this chain actually costs (measured, pass 05) ───────────────────────
+ * ── historical baseline (pass 05, before combining grade and grain) ─────────
+ * These numbers include the extra SMAA pass since removed on high and ultra.
  * Ultra tier, 1920×1080 viewport, backing store 1632×918 (1.50 MP). Structure
  * from hooking `renderer.setRenderTarget`/`renderer.render` and attributing
  * `renderer.info.render.calls` per pass; cost from a paired A/B on a frozen
@@ -647,8 +648,9 @@ const TAA_ALPHA_MIN = 0.14;
  * the jitter as flicker.
  */
 const TAA_CLIP_SIGMA = 1.5;
-/** Unsharp amount applied to the current sample to offset resolve softening. */
-const TAA_SHARPEN = 0.2;
+// Counter the loss of local contrast under temporal filtering and Retina
+// scaling. The resolve clamps this luma term to the current neighbourhood.
+const TAA_SHARPEN = 0.50;
 /**
  * Extra current-frame weight added in proportion to how far this pixel travelled
  * on screen since the last frame, and the pixel span over which it ramps in.
@@ -660,7 +662,7 @@ const TAA_SHARPEN = 0.2;
  * a pixel per frame and keeps the full accumulation; the near tarmac at 200 km/h
  * moves ~50 px and falls back to a two-frame window.
  */
-const TAA_MOTION_ALPHA = 0.24;
+const TAA_MOTION_ALPHA = 0.36;
 const TAA_MOTION_PX_LO = 1.5;
 const TAA_MOTION_PX_HI = 16.0;
 /** Length of the Halton(2,3) jitter sequence. */
@@ -817,6 +819,7 @@ const _prevViewProj = new THREE.Matrix4();
 const _viewProj = new THREE.Matrix4();
 /** prevViewProj × cameraMatrixWorld, i.e. view-space → previous clip space. */
 const _reproj = new THREE.Matrix4();
+const _prevCarClip = new THREE.Matrix4();
 const _jitter = new THREE.Vector2();
 
 /** Read the pixel size of a procedural texture (canvas-backed). */
@@ -1515,7 +1518,7 @@ class LensDirtEffect extends Effect {
  * Animated film grain plus a blue-noise dither, both applied in the *final* pass.
  *
  * Placement matters twice over:
- *  - grain after SMAA, so the antialiaser does not smear the grain into mush;
+ *  - grain after antialiasing so the grain stays sharp;
  *  - dither in the last pass, because that is the only place an 8-bit
  *    quantisation actually happens (every intermediate buffer is half-float, so
  *    dithering earlier accomplishes precisely nothing).
@@ -1843,6 +1846,8 @@ uniform mediump sampler2D dTex;
 #endif
 uniform mat4 invProj;
 uniform mat4 reproj;
+uniform mat4 viewToCar;
+uniform mat4 prevCarClip;
 uniform vec2 texel;
 uniform vec4 blend;   // (alphaMin, resetFlag, sharpen, motionAlpha)
 
@@ -1946,6 +1951,16 @@ void main() {
   vpos *= 1.0 / (invProj[2][3] * dz + invProj[3][3]);
 
   vec4 pc = reproj * vec4(vpos, 1.0);
+  // The chase camera travels with the player. Reprojecting the rear deck
+  // as stationary scenery drags history from the road across the tail lights.
+  // Use the previous car transform inside its oriented body bounds. Keep
+  // the lower edge above the road (the model origin is 0.45 m above it).
+  if (-vpos.z < 30.0) {
+    vec4 car = viewToCar * vec4(vpos, 1.0);
+    if (abs(car.x) < 1.10 && abs(car.z) < 2.35 && car.y > -0.36 && car.y < 1.0) {
+      pc = prevCarClip * car;
+    }
+  }
   // Guard the perspective divide before it happens: a point that reprojects
   // behind the previous camera has w <= 0, and letting that produce an inf
   // would make every downstream comparison implementation-defined.
@@ -1979,9 +1994,8 @@ void main() {
   float sharpL = dot(curT - mean, vec3(0.2126, 0.7152, 0.0722)) * blend.z;
   curT = clamp(curT + vec3(sharpL), nmin, nmax);
 
-  // Screen-space distance travelled, in pixels. Reprojection is only valid for
-  // the static world, so the further a pixel moved the likelier it is that its
-  // history belongs to a different surface: the car, a rival, a spinning wheel,
+  // Screen-space distance travelled, in pixels. The further a pixel moved,
+  // the likelier its history belongs to a different surface: a rival, a spinning wheel,
   // or a camera easing into a new pose. Distant geometry moves well under a
   // pixel and keeps the whole accumulation; the near tarmac at 200 km/h moves
   // ~50 px and drops to a two-frame window, which is what stops the streaming
@@ -2088,6 +2102,8 @@ class TemporalAAPass extends Pass {
         dTex: new THREE.Uniform(null),
         invProj: new THREE.Uniform(new THREE.Matrix4()),
         reproj: new THREE.Uniform(new THREE.Matrix4()),
+        viewToCar: new THREE.Uniform(new THREE.Matrix4()),
+        prevCarClip: new THREE.Uniform(new THREE.Matrix4()),
         texel: new THREE.Uniform(new THREE.Vector2(1 / 1920, 1 / 1080)),
         blend: new THREE.Uniform(
           new THREE.Vector4(TAA_ALPHA_MIN, 1, TAA_SHARPEN, TAA_MOTION_ALPHA),
@@ -2123,13 +2139,12 @@ class TemporalAAPass extends Pass {
     return out.set(this.offsets[i], this.offsets[i + 1]);
   }
 
-  /**
-   * @param invProj inverse of *this* frame's jittered projection matrix
-   * @param reproj  previous unjittered viewProjection × this frame's camera world matrix
-   */
-  setMatrices(invProj: THREE.Matrix4, reproj: THREE.Matrix4): void {
-    (this.resolveMaterial.uniforms.invProj.value as THREE.Matrix4).copy(invProj);
-    (this.resolveMaterial.uniforms.reproj.value as THREE.Matrix4).copy(reproj);
+  setMatrices(camera: THREE.Camera, carWorld: THREE.Matrix4): void {
+    const u = this.resolveMaterial.uniforms;
+    u.invProj.value.copy(camera.projectionMatrixInverse);
+    u.reproj.value.copy(_reproj);
+    u.viewToCar.value.copy(carWorld).invert().multiply(camera.matrixWorld);
+    u.prevCarClip.value.copy(_prevCarClip);
   }
 
   /** Drop the history — call on a camera cut, a resize or a mode change. */
@@ -2244,12 +2259,13 @@ export class PostFX implements IPostFX {
       frameBufferType: THREE.HalfFloatType,
       depthBuffer: true,
       stencilBuffer: false,
-      multisampling: 0, // SMAA resolves edges; MSAA on an HDR target is a waste
+      multisampling: 0, // Resolve edges in the post chain.
     });
 
     this.renderPass = new RenderPass(ctx.scene, ctx.camera);
     this.composer.addPass(this.renderPass);
 
+    this.grain = new FilmGrainEffect(this.hdrChain ? FILM_GRAIN : FILM_GRAIN * 0.6, 1);
     if (this.hdrChain) {
       // The chain owns the operator from here on; the renderer must not also
       // tone map or the image is squashed twice.
@@ -2485,25 +2501,19 @@ export class PostFX implements IPostFX {
       this.toneMapping.setExposure(clamp(this.renderer.toneMappingExposure, 0.02, 16));
       effects.push(this.toneMapping);
 
+      // TAA already resolves subpixel edges. A second edge search smears
+      // lettering and brake lights. Dither directly in the final grade.
+      if (this.taa) effects.push(this.grain);
       this.composer.addPass(new EffectPass(ctx.camera, ...effects));
     }
 
-    // ── Resolve + output ──────────────────────────────────────────────────────
-    // SMAA and the grain/dither share the last pass so the dither lands in the
-    // same shader invocation that performs the sRGB encode and the 8-bit write.
-    // With TAA running, SMAA's job shrinks to the edges the temporal resolve
-    // has just rejected — anything moving relative to the world. Its expensive
-    // presets buy longer diagonal-edge searches, which is exactly the work TAA
-    // has already done, so the tiers that have TAA step down one notch.
+    if (!this.taa) this.addSpatialAA(ctx);
+    this.syncComposerSize();
+  }
+
+  private addSpatialAA(ctx: GameContext): void {
     const smaa = new SMAAEffect({
-      preset:
-        q.tier === 'ultra'
-          ? SMAAPreset.HIGH
-          : q.tier === 'high'
-            ? SMAAPreset.MEDIUM
-            : q.tier === 'medium'
-              ? SMAAPreset.MEDIUM
-              : SMAAPreset.LOW,
+      preset: ctx.quality.tier === 'medium' ? SMAAPreset.MEDIUM : SMAAPreset.LOW,
       // Colour edge detection: luma-only misses the chroma edges that road
       // markings and brake lights are made of.
       edgeDetectionMode: EdgeDetectionMode.COLOR,
@@ -2570,11 +2580,22 @@ export class PostFX implements IPostFX {
     const encodedEdges = useEncodedEdgeDetection(smaa);
     smaa.edgeDetectionMaterial.edgeDetectionThreshold =
       encodedEdges ? SMAA_EDGE_THRESHOLD : SMAA_EDGE_THRESHOLD_LINEAR;
-    this.grain = new FilmGrainEffect(this.hdrChain ? FILM_GRAIN : FILM_GRAIN * 0.6, 1);
     this.composer.addPass(new EffectPass(ctx.camera, smaa, this.grain));
+  }
 
-    // Match the composer buffers to the current backing store.
-    this.syncComposerSize();
+  /** Queue scene programs together, then draw one normally culled grid
+   * frame for shadow, upload and post passes. Binding the composer target
+   * matters: compiling against the canvas creates unused sRGB variants. */
+  async warmUp(): Promise<void> {
+    const { renderer, scene, camera } = this.ctx;
+    const previous = renderer.getRenderTarget();
+    try {
+      renderer.setRenderTarget(this.composer.inputBuffer);
+      await renderer.compileAsync(scene, camera);
+    } finally {
+      renderer.setRenderTarget(previous);
+    }
+    this.render(0);
   }
 
   // ─────────────────────────────────────────────────────────────────── sizing
@@ -2891,14 +2912,10 @@ export class PostFX implements IPostFX {
     // Normalise the exposure to a fixed 8.3 ms shutter so the look does not
     // halve when the display runs at 120 Hz.
     //
-    // The lower clamp came up from 0.5 to 0.7 deliberately. `camDelta` is already
-    // proportional to dt, so this factor cancels the frame time out — but at the
-    // 31 fps the pass-03 capture actually ran at, the old floor of 0.5 was being
-    // hit exactly (REF_DT/0.032 = 0.52), which meant the reviewers were shown
-    // 52 % of the tuned effect and every judgement about its strength was made
-    // against the wrong image. 0.7 keeps the effect broadly framerate-stable
-    // while making a slow frame cost a third of the blur rather than half of it.
-    const dtScale = clamp(REF_DT / Math.max(dt, 1e-4), 0.7, 1.7);
+    // Camera displacement grows with frame time. At 24 fps a 0.7
+    // floor gave 1.75× the intended shutter length, smearing the road
+    // just as rendering slowed. Normalize down to 12 fps.
+    const dtScale = clamp(REF_DT / Math.max(dt, 1e-4), 0.2, 1.7);
 
     // The ramp is the LESSER of car speed and the camera's own translation
     // speed. The car term keeps the original tuning in every driving camera
@@ -3003,17 +3020,21 @@ export class PostFX implements IPostFX {
     camera.setViewOffset(w, h, _jitter.x / ratio, _jitter.y / ratio, w, h);
     this.jittering = true;
 
+    const car = ctx.vehicleModel.object;
+    car.updateWorldMatrix(true, false);
     if (!this.hasPrevViewProj) {
       taa.invalidate();
       _prevViewProj.copy(_viewProj);
+      _prevCarClip.multiplyMatrices(_viewProj, car.matrixWorld);
       this.hasPrevViewProj = true;
       return;
     }
 
     // view space → world → previous clip space, collapsed into one matrix.
     _reproj.multiplyMatrices(_prevViewProj, camera.matrixWorld);
-    taa.setMatrices(camera.projectionMatrixInverse, _reproj);
+    taa.setMatrices(camera, car.matrixWorld);
     _prevViewProj.copy(_viewProj);
+    _prevCarClip.multiplyMatrices(_viewProj, car.matrixWorld);
   }
 
   // ─────────────────────────────────────────────────────────────────── render

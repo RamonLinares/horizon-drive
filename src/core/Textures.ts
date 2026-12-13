@@ -1228,10 +1228,18 @@ export class TextureLibrary {
     return p2(Math.min(this.sizeFor(size), RES[name] ?? 512));
   }
 
+  /** Install worker-generated pixels through the same map/cache path. */
+  prime(name: SurfaceName, pixels: SurfacePixels): void {
+    const n = this.resSurface(name, 1024);
+    if (pixels.albedo.width === n) {
+      this.memo(`surf:${name}:${n}`, () => uploadSurface(pixels, this.anisotropy));
+    }
+  }
+
   /** Full PBR set for a named surface. */
   surface(name: SurfaceName, size = 1024): MaterialMaps {
     const n = this.resSurface(name, size);
-    return this.memo(`surf:${name}:${n}`, () => buildSurface(name, n, this.anisotropy));
+    return this.memo(`surf:${name}:${n}`, () => uploadSurface(generateSurface(name, n), this.anisotropy));
   }
 
   /** Single-channel greyscale utility texture (masks, gradients, ramps). */
@@ -1339,7 +1347,15 @@ function newBuild(n: number, tile: number, P: BufPool): Build {
   };
 }
 
-function finish(b: Build, aniso: number): MaterialMaps {
+export interface SurfacePixels {
+  albedo: ImageData;
+  normal: ImageData;
+  orm: ImageData;
+  height: ImageData | null;
+  tileMetres: number;
+}
+
+function finish(b: Build): SurfacePixels {
   const n = b.n, np = n * n;
   const ao = heightToAO(b.h, n, {
     levels: b.aoLevels, strength: 1, heightScale: b.hMetres, tileMetres: b.tile,
@@ -1367,7 +1383,7 @@ function finish(b: Build, aniso: number): MaterialMaps {
     od[p + 3] = 255;
   }
 
-  let hTex: THREE.Texture | null = null;
+  let height: ImageData | null = null;
   if (b.wantHeight) {
     const hi = new ImageData(n, n);
     const hd = hi.data;
@@ -1375,19 +1391,23 @@ function finish(b: Build, aniso: number): MaterialMaps {
       const v = clamp01(b.h[i]) * 255;
       hd[p] = hd[p + 1] = hd[p + 2] = v; hd[p + 3] = 255;
     }
-    hTex = toTexture(hi, { anisotropy: aniso });
+    height = hi;
   }
 
   const normal = heightToNormal(b.h, n, b.normalStrength, {
     heightScale: b.hMetres, tileMetres: b.tile, flake: b.flake, flakeSeed: n + 3,
   });
 
+  return { albedo, normal, orm, height, tileMetres: b.tile };
+}
+
+function uploadSurface({ albedo, normal, orm, height, tileMetres }: SurfacePixels, aniso: number): MaterialMaps {
   return {
     map: toTexture(albedo, { srgb: true, anisotropy: aniso }),
     normalMap: toTexture(normal, { anisotropy: aniso }),
     ormMap: toTexture(orm, { anisotropy: aniso }),
-    heightMap: hTex,
-    tileMetres: b.tile,
+    heightMap: height ? toTexture(height, { anisotropy: aniso }) : null,
+    tileMetres,
   };
 }
 
@@ -1428,7 +1448,7 @@ const RES: Record<SurfaceName, number> = {
   brick: 256, woodPlank: 256, tyre: 256, carbonFibre: 256,
 };
 
-function buildSurface(name: SurfaceName, size: number, aniso: number): MaterialMaps {
+export function generateSurface(name: SurfaceName, size = 1024): SurfacePixels {
   const n = p2(Math.min(size, RES[name] ?? 512));
   const P = poolFor(n);
   let b: Build;
@@ -1452,7 +1472,7 @@ function buildSurface(name: SurfaceName, size: number, aniso: number): MaterialM
     case 'carbonFibre': b = genCarbon(n, P); break;
     case 'tyre': b = genTyre(n, P); break;
   }
-  const maps = finish(b, aniso);
+  const maps = finish(b);
   P.release();
   return maps;
 }

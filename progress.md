@@ -25,3 +25,67 @@ scroll.
 Current coverage note: `tools/probe72.mjs` still contains hard-coded four-card
 assertions and is not a valid current catalogue gate without updating those checks
 to derive their expectations from `CIRCUITS`.
+
+## 2026-12-13 — M4 loading and driving performance
+
+- Compared the production build of `d8c1ea7` with the local changes on top of it.
+  The menu now starts terrain and surface workers. Production caches the most
+  recent pre-road landscape in IndexedDB, keyed by build, detail and venue.
+  Worker failures use the original synchronous path. The road and physics
+  still use the same heightfield.
+- Shader warm-up compiles against the linear HDR target and draws one culled
+  grid frame. Opaque cars and tarmac now occlude the ground before its expensive
+  fragment shader runs. Distant tiles use the fully faded layer means.
+- Ultra uses three 2048² cascades out to 320 m. Terrain uses procedural shadow
+  rotation to free a texture unit for floodlights. Initial rendering is capped
+  at 2.1 MP. The governor can recover resolution on a 60 Hz display.
+- High and Ultra use a single temporal AA resolve with player-car motion
+  compensation. Adjusted sharpening, shutter normalization, daylight haze and
+  dry soil reflections. Low and Medium retain SMAA.
+
+### Repeatable test
+
+Run `CHROME_CHANNEL=chrome node tools/benchmark.mjs <old-url> <new-url> <new-url> <old-url>`
+against production previews on separate origins. Use `RETINA=1` for the
+adaptive test. JSON measurements and grid/drive captures go under `shots/`.
+
+Apple M4, ANGLE Metal, headless Chrome 158, Ultra, Ashcombe Grand Prix.
+Each run spends 2.5 s on the menu. Start time covers the click until the boot
+overlay begins fading. After warm-up, sample the stopped car for 3.5 s and
+then accelerate for 3.5 s with W. FPS counts actual game frames per elapsed
+second. The p95 column reports animation frame intervals during acceleration.
+The 1080p runs pin the buffer at 1920×1080 with a 5.5 s warm-up. Retina runs
+use a 1512×900 CSS window at DPR 2, the live governor and a 13 s warm-up.
+Both builds settled at 1512×900 while driving on Retina.
+
+| Test | Build | Start (s) | Stopped FPS | Driving FPS | p95 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1080p | Original | 9.46 | 12.4 | 11.5 | 104.2 |
+| 1080p | Updated | 4.53 | 18.7 | 20.3 | 67.3 |
+| 1080p | Updated | 4.23 | 20.7 | 21.3 | 61.9 |
+| 1080p | Original | 9.02 | 11.3 | 13.4 | 89.2 |
+| Retina | Updated | 6.33 | 18.9 | 21.5 | 72.0 |
+| Retina | Original | 10.09 | 14.1 | 19.5 | 68.6 |
+| Retina | Updated | 4.22 | 25.4 | 29.4 | 44.2 |
+
+The 1080p average after clicking Start fell from 9.24 to 4.38 seconds and
+driving rose from 12.5 to 20.8 FPS. These short tests varied with machine
+load. They do not measure a cold download, an entire lap or sustained 60 FPS.
+Starting directly on a circuit skips the menu head start, and compiling
+shaders for a new venue can still take several seconds. The original build
+reported a missing favicon and a texture-unit warning. The updated runs had
+no console errors. The pre-existing prop setback warnings remain.
+
+### Verification
+
+- Typecheck, production build, diff whitespace and benchmark syntax passed.
+- Started every circuit. Exercised rapid venue changes, camera switching,
+  resizing, pause, restart, rain and a simulated Medium portrait viewport.
+  Confirmed the night and harbour shaders fit the M4 texture-unit budget.
+- Verified warm and fresh landscape transfers, a single 22 MiB stored base,
+  and matching terrain and ground texture hashes with workers blocked on
+  Ashcombe GP and Monte Carlo. The development server also loaded Ashcombe Club.
+- Simulated 20, 50 and 60 Hz at five window sizes to check the resolution
+  floor, steady state and recovery. Inspected local screenshots in
+  `shots/m4/paired-final` and `shots/m4/retina-final`. Some aliasing remains
+  on thin edges at reduced resolution.
