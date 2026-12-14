@@ -615,6 +615,30 @@ export const HUD_CSS = `
 .hd-map-foot .v { font-size: var(--t-cap); color: var(--ink); font-weight: 650; }
 
 /* ═══ SPEED / GEAR / TACHO CLUSTER (bottom right) ═════════════════════ */
+/* A short-lived bend cue above the instruments, outside the road view. */
+.hd-bend {
+  position: absolute; right: 0; bottom: calc(100% + var(--s3));
+  display: flex; align-items: center; gap: var(--s2);
+  font-size: var(--t-lab); font-weight: 700; white-space: nowrap;
+  text-transform: uppercase; letter-spacing: var(--track-caps);
+  opacity: 0; transform: translateY(var(--s1));
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.hd-bend.on { opacity: 1; transform: none; }
+.hd-bend .action { width: 8.5em; color: var(--accent); }
+.hd-bend.warn .action { color: var(--warn); }
+.hd-bend .target { width: 3ch; text-align: right; letter-spacing: 0; font-size: var(--t-sub); }
+.hd-bend .units { font-size: var(--t-micro); color: var(--dim); }
+.hd-turn {
+  position: relative; width: 1em; height: 0.9em;
+  border-top: 0.18em solid; border-left: 0.18em solid; border-radius: 0.55em 0 0;
+}
+.hd-turn::after {
+  content: ""; position: absolute; top: -0.36em; right: 0;
+  width: 0.52em; height: 0.52em; border-top: 0.18em solid; border-right: 0.18em solid;
+  transform: rotate(45deg);
+}
+.hd-bend.left .hd-turn { transform: scaleX(-1); }
 .hd-cluster { display: flex; align-items: flex-end; gap: var(--s3); }
 .hd-side { display: flex; align-items: flex-end; }
 .hd-gear {
@@ -962,7 +986,10 @@ export const HUD_CSS = `
   transform: scale(1); transition: transform 0.1s ease, opacity 0.1s ease;
   opacity: 0.82;
 }
-.hd-tbtn.sm { width: calc(var(--u) * 4.2); height: calc(var(--u) * 4.2); font-size: calc(var(--u) * 1.2); align-self: flex-end; }
+.hd-tbtn.sm {
+  width: max(44px, calc(var(--u) * 4.2)); height: max(44px, calc(var(--u) * 4.2));
+  font-size: var(--t-lab); font-weight: 700; align-self: flex-end;
+}
 .hd-tbtn.down { transform: scale(0.92); opacity: 1; background: rgba(78,198,255,0.24); border-color: rgba(78,198,255,0.5); }
 .hd-tbtn.brk.down { background: rgba(255,66,87,0.24); border-color: rgba(255,66,87,0.5); }
 /* A coarse pointer needs a real target: the pill grows to ~40px tall on touch,
@@ -971,7 +998,7 @@ export const HUD_CSS = `
 
 /* touch layouts move the map + cluster clear of the thumbs */
 .hd-touch-on .hd-bl { transform: translateY(calc(var(--u) * -7.6)); }
-.hd-touch-on .hd-br { transform: translateY(calc(var(--u) * -7.6)); }
+.hd-touch-on .hd-br { bottom: calc(var(--u) * 7.6); }
 .hd-touch-on .hd-bc { transform: translateX(-50%) translateY(calc(var(--u) * -7.6)); }
 
 /* ═══ SETTINGS: THE ASSIST PILL + THE PANEL ═══════════════════════════ */
@@ -1107,6 +1134,10 @@ export const HUD_CSS = `
 
 /* Controls: auto-fit so the list is two columns on a television and one on a
    phone without a second breakpoint. */
+.hd-set-tip {
+  margin-top: var(--s2); color: var(--label);
+  font-size: var(--t-lab); line-height: 1.3;
+}
 .hd-set-keys {
   margin-top: var(--s2);
   display: grid;
@@ -1134,8 +1165,6 @@ export const HUD_CSS = `
   letter-spacing: var(--track-caps); text-transform: uppercase; color: var(--faint);
 }
 .hd-set-foot .c { margin-left: var(--s1); }
-/* States the TRUTH about the simulation while the panel is open. The HUD may
-   read ctx.paused but must not write it, so this reports rather than claims. */
 .hd-set-foot .note { margin-left: auto; color: var(--faint); }
 
 /* ═══ RESPONSIVE ══════════════════════════════════════════════════════ */
@@ -1148,6 +1177,15 @@ export const HUD_CSS = `
   .hd-standings { display: none; }
   .hd-feed { width: calc(var(--u) * 19); }
   .hd-timing { min-width: calc(var(--u) * 19); }
+  /* Leave the view over the car clear. A two-line cue fits below the
+     assist selector, alongside the timing card and notifications. */
+  .hd-bend {
+    position: fixed; top: calc(var(--safe-y) + var(--u) * 12 + env(safe-area-inset-top));
+    right: calc(var(--safe-x) + env(safe-area-inset-right)); bottom: auto;
+    display: grid; grid-template-columns: auto auto auto; justify-content: center;
+    min-width: calc(var(--u) * 14);
+  }
+  .hd-bend .action { grid-column: 1 / -1; grid-row: 1; width: auto; text-align: center; }
   .hd-pos { min-width: 0; }
   .hd-map { transform: scale(0.8); transform-origin: 0 100%; }
   .hd-cluster { transform: scale(0.84); transform-origin: 100% 100%; }
@@ -1160,10 +1198,28 @@ export const HUD_CSS = `
      margin either side on a 320 px-wide phone, so shrinking it here only ever
      clipped it. */
 }
+@media (pointer: coarse) {
+  .hd-setbtn, .hd-set-opt, .hd-set-x { min-height: 44px; }
+  .hd-setbtn { align-items: center; }
+}
+@media (max-height: 530px) {
+  .hd-standings { display: none; }
+}
 @media (max-height: 430px) {
   .hd { --safe-x: calc(var(--u) * 3.2); --safe-y: calc(var(--u) * 2.0); }
   .hd-sectors { display: none; }
   .hd-map { transform: scale(0.84); transform-origin: 0 100%; }
+}
+@media (max-width: 355px) {
+  .hd-map { transform: scale(0.68); }
+  .hd-tzone { gap: var(--s2); }
+  .hd-setbtn .hd-key { display: none; }
+  .hd-touch-on .hd-setbtn { padding-inline: var(--s2); }
+}
+@media (max-height: 385px) and (pointer: coarse) {
+  /* Keep the shift lights and digital readout clear of the assist button. */
+  .hd-gauge { width: calc(var(--u) * 14); height: var(--s3); }
+  .hd-gauge canvas, .hd-rpmcap { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .hd *, .hd *::before { animation-duration: 0.01ms !important; transition-duration: 0.06s !important; }

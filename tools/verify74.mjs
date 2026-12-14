@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * verify74 — an INDEPENDENT check on the Novice commanded-yaw layer.
+ * verify74 — an independent check on the handling of the four presets.
  *
  * This is deliberately not probe73 with different numbers. It shares the two
  * things that are not opinions (pause the loop, step at a fixed 1/120 s) and
@@ -21,11 +21,9 @@
  *     g. This one least-squares-fits a CIRCLE to the car's XZ trajectory. If a
  *     layer produced yaw that the path did not follow, the fit would disagree
  *     with both of the others.
- *   · an INERTNESS PROOF for the other three levels that does not trust the
- *     preset table: `applyArcadeYaw` is replaced with a no-op on the prototype
- *     and the full integrator fingerprint is compared. Novice must DIFFER (or
- *     the patch is not doing anything and the test is vacuous); casual, sport
- *     and simulation must be identical to the last bit.
+ *   · an independent check on yaw assistance. Remove applyArcadeYaw, repeat
+ *     the manoeuvre and compare the integrator state. Each assisted level
+ *     should change. Simulation must remain bit-identical.
  *
  * Reproducibility is proven, not asserted, and proven in the way that catches
  * the leak probe73 found the hard way: DET measures every condition twice from
@@ -33,16 +31,16 @@
  * so a leak across the reset shows up as a first-trial disagreement. Re-running
  * the whole file in a second process and diffing the output is the other half.
  *
- * The three conditions everywhere below are `novice`, `novice-off` (the same
- * level with only `arcadeYaw` zeroed, so the delta is the LAYER and nothing
- * else) and `casual`.
+ * Alongside the four presets, `novice-off` isolates the effect of setting
+ * only Novice's `arcadeYaw` to zero.
  *
  *   node tools/verify74.mjs --tests=DET       reproducibility
  *   node tools/verify74.mjs --tests=SWEEP     the lap metric, 8 places × 6 drivers
  *   node tools/verify74.mjs --tests=RADIUS    circle-fit radius, grass and rain
  *   node tools/verify74.mjs --tests=RAIL      is it still a car, and parking pace
  *   node tools/verify74.mjs --tests=ESC       does the layer fight the ESC
- *   node tools/verify74.mjs --tests=INERT     the other three levels, bit for bit
+ *   node tools/verify74.mjs --tests=INERT     check all four levels
+ *   CHROME_CHANNEL=chrome node tools/verify74.mjs --url=http://127.0.0.1:4173/ --tests=DET,SWEEP,INERT
  */
 import { chromium } from 'playwright';
 
@@ -52,18 +50,23 @@ const arg = (k, d) => {
 };
 const TESTS = arg('tests', 'DET,SWEEP,RADIUS,RAIL,INERT').split(',');
 
+const url = new URL(arg('url', 'http://127.0.0.1:5199/'));
+url.searchParams.set('menu', '0');
+url.searchParams.set('circuit', 'ashcombe-gp');
+
 let b = null;
 let p = null;
 for (let attempt = 1; attempt <= 4; attempt++) {
   try {
     b = await chromium.launch({
+      channel: process.env.CHROME_CHANNEL || undefined,
       headless: true,
       timeout: 300000,
       args: ['--use-angle=metal', '--ignore-gpu-blocklist', '--mute-audio'],
     });
     p = await b.newPage({ viewport: { width: 900, height: 520 } });
     p.on('pageerror', (e) => console.log('  [page] UNCAUGHT', e.message));
-    await p.goto('http://127.0.0.1:5199/', { waitUntil: 'domcontentloaded', timeout: 120000 });
+    await p.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 120000 });
     await p.waitForFunction('!!window.__game', null, { timeout: 300000, polling: 250 });
     await p.waitForFunction('window.__game.frame > 150', null, { timeout: 180000 });
     break;
@@ -699,7 +702,7 @@ const res = await p.evaluate(async ({ TESTS }) => {
   // ═══════════════════════════════════════════════ inertness proof
   /**
    * Replace `applyArcadeYaw` with a no-op and re-run an identical, demanding
-   * manoeuvre. Novice must move; the other three must not move a bit.
+   * manoeuvre. Only Simulation should be completely unaffected.
    */
   const inertTrial = () => {
     spawnPad(padRig);
@@ -773,7 +776,7 @@ const res = await p.evaluate(async ({ TESTS }) => {
     // Same condition, two start positions, twice each, wrecked between.
     for (const startS of [60, 6000]) {
       for (let rep = 0; rep < 2; rep++) {
-        for (const lvl of ['novice', 'casual']) {
+        for (const lvl of ['novice', 'casual', 'sport', 'simulation']) {
           ph.setAssistLevel(lvl);
           wreck();
           out.det.push({ lvl, startS, rep, ...drive(D_BASE, startS, 240) });
@@ -786,14 +789,12 @@ const res = await p.evaluate(async ({ TESTS }) => {
    * Conditions. `novice-off` is the SAME level with only `arcadeYaw` zeroed, so
    * the difference between it and `novice` is the layer and nothing else —
    * grip, the rear grip bias, TC and the faster rack are all still in it.
-   * `casual` is the level the layer's author is claiming to beat.
    */
   const useCond = (cond, origY) => {
-    if (cond === 'casual') { ph.setAssistLevel('casual'); return; }
-    ph.setAssistLevel('novice');
-    ph.A.arcadeYaw = cond === 'novice' ? origY : 0;
+    ph.setAssistLevel(cond === 'novice-off' ? 'novice' : cond);
+    if (ph.assistLevel === 'novice') ph.A.arcadeYaw = cond === 'novice-off' ? 0 : origY;
   };
-  const CONDS = ['novice', 'novice-off', 'casual'];
+  const CONDS = ['novice', 'novice-off', 'casual', 'sport', 'simulation'];
 
   if (has('SWEEP')) {
     /**
@@ -839,9 +840,8 @@ const res = await p.evaluate(async ({ TESTS }) => {
   if (has('RADIUS')) {
     ph.setAssistLevel('novice');
     const origY = ph.A.arcadeYaw;
-    for (const cond of ['novice', 'novice-off', 'casual']) {
-      if (cond === 'casual') ph.setAssistLevel('casual');
-      else { ph.setAssistLevel('novice'); ph.A.arcadeYaw = cond === 'novice' ? origY : 0; }
+    for (const cond of CONDS) {
+      useCond(cond, origY);
       for (const v of [30 / 3.6, 80 / 3.6, 140 / 3.6, 200 / 3.6]) {
         out.radius.push({ cond, want: Math.round(v * 3.6), ...radiusAt(v, padRig) });
       }
@@ -856,9 +856,8 @@ const res = await p.evaluate(async ({ TESTS }) => {
   if (has('RAIL')) {
     ph.setAssistLevel('novice');
     const origY = ph.A.arcadeYaw;
-    for (const cond of ['novice', 'novice-off', 'casual']) {
-      if (cond === 'casual') ph.setAssistLevel('casual');
-      else { ph.setAssistLevel('novice'); ph.A.arcadeYaw = cond === 'novice' ? origY : 0; }
+    for (const cond of CONDS) {
+      useCond(cond, origY);
       out.rail.push({ cond, ...rail() });
       for (const v of [3, 6, 12]) out.park.push({ cond, ...park(v) });
       ph.setAssistLevel('novice'); ph.A.arcadeYaw = origY;
@@ -907,6 +906,7 @@ if (res.det.length) {
     if (!same) allSame = false;
     console.log(`       ${padr(k, 18)} ${same ? 'IDENTICAL across repeats' : 'DIVERGED  ' + v.join('  ≠  ')}`);
   }
+  if (!allSame) process.exitCode = 1;
   console.log(`       => ${allSame ? 'the harness reproduces' : 'THE HARNESS DOES NOT REPRODUCE — nothing below is trustworthy'}`);
 }
 
@@ -916,7 +916,7 @@ if (res.sweep.length) {
   console.log('\n  SWEEP  PD cross-track driver (a different control law from probe73\'s), 90 s per trial.');
   console.log('         onRoad% = % of the car\'s OWN PATH with all four wheels on tarmac. No centreline is');
   console.log('         involved in it at all — it is read off the surface the tyre model itself used.');
-  const w = 13;
+  const w = 20;
   console.log(`         ${padr('trial', 9)}${conds.map((c) => padr(c + ' onRd/cnr', w)).join('')}`);
   for (const cfg of cfgs) {
     let line = `         ${padr(cfg, 9)}`;
@@ -1005,11 +1005,11 @@ if (res.park.length) {
 if (res.inert.length) {
   console.log('\n  INERT  `applyArcadeYaw` replaced with a no-op on the prototype, identical manoeuvre, full state compared');
   for (const r of res.inert) {
-    const want = r.lvl === 'novice' ? false : true;
-    const ok = r.identical === want;
+    const ok = r.identical === (r.lvl === 'simulation');
+    if (!ok) process.exitCode = 1;
     console.log(`         ${padr(r.lvl, 12)} arcadeYaw=${r.arcadeYaw}   with/without the layer: ${r.identical ? 'IDENTICAL' : 'DIFFERENT'}   ${ok ? 'as required' : '*** UNEXPECTED ***'}`);
   }
-  console.log('         novice must DIFFER (else the patch is not doing anything and the other rows prove nothing).');
+  console.log('         Only Simulation should be identical with yaw assistance disabled.');
 }
 
 await b.close();

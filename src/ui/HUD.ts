@@ -54,6 +54,8 @@ import type {
   RoadSample,
   VehicleTelemetry,
 } from '../core/types';
+import { ASSIST_DEFAULT, ASSIST_IDS, type AssistLevel } from '../core/assists';
+import type { CornerAssist } from '../vehicle/CornerAssist';
 import { SurfaceType, clamp, damp, TAU } from '../core/types';
 import { C, FONT_NUM, GAUGE, HUD_SS, MAP_SIZE, injectHudStyles, rootUnit } from './hudStyles';
 import { getCircuitInfo } from '../world/circuits';
@@ -129,7 +131,7 @@ const STR = {
  * DRIVING ASSIST PRESETS — the user-facing half of the "car is undrivable" bug.
  *
  * The physics owns the behaviour and publishes
- * `setAssistLevel('casual' | 'sport' | 'simulation')` plus a readonly
+ * `setAssistLevel(level)` plus a readonly
  * `assistLevel`. Neither is part of `IVehiclePhysics`, so this file reaches them
  * through `PhysicsAssistExt` and treats BOTH as optional: if the setter is not a
  * function the whole control is removed from the panel (see `refreshAssist`)
@@ -140,25 +142,14 @@ const STR = {
  * read back out of `assistLevel`, so the HUD can never claim an assist state the
  * car is not actually in.
  */
-type AssistLevel = 'novice' | 'casual' | 'sport' | 'simulation';
-
-const ASSIST_IDS: readonly AssistLevel[] = ['novice', 'casual', 'sport', 'simulation'];
 const ASSIST_NAME: readonly string[] = ['Novice', 'Casual', 'Sport', 'Simulation'];
-/** ONE short line each. A preset the player cannot predict is not a choice. */
+/** Give the driver a concrete expectation for braking and slide control. */
 const ASSIST_DESC: readonly string[] = [
-  'Extra grip, cannot spin — best if you are new',
-  'Hard to spin — recommended on keyboard',
-  'Mild traction control — drifts you can catch',
-  'Assists off — 600 hp through the rear wheels',
+  'Early braking, extra grip and slide control',
+  'Lighter braking and help catching slides',
+  'Brake cues only, ABS and room to drift',
+  'No ABS, traction control or stability aids',
 ];
-/**
- * A first-time player on a keyboard is the common case (USER_BUGS.md #5), and
- * Casual was still too much car for one: it understeers at speed by design and
- * still finds power oversteer on a hard exit. Novice is the default for that
- * reason. Anyone who has already chosen a level keeps it — the stored value in
- * `ASSIST_KEY` wins over this.
- */
-const ASSIST_DEFAULT: AssistLevel = 'novice';
 /**
  * KEY BUMPED ('.assist' → '.assist2') when Novice became the default the
  * player actually meets: anyone who had ever opened the panel carried a stored
@@ -170,13 +161,14 @@ const ASSIST_DEFAULT: AssistLevel = 'novice';
 const ASSIST_KEY = 'horizondrive.assist2';
 
 function isAssistLevel(v: unknown): v is AssistLevel {
-  return v === 'novice' || v === 'casual' || v === 'sport' || v === 'simulation';
+  return ASSIST_IDS.includes(v as AssistLevel);
 }
 
 /** Optional assist API published by VehiclePhysics beyond `IVehiclePhysics`. */
 interface PhysicsAssistExt {
   setAssistLevel?(level: AssistLevel): void;
   readonly assistLevel?: string;
+  readonly cornerAssist?: Pick<CornerAssist, 'targetSpeed' | 'direction' | 'brake' | 'throttleScale'>;
 }
 
 /**
@@ -443,6 +435,10 @@ export class HUD implements IHUD {
   private readonly shift: HTMLElement;
   private readonly pips: HTMLElement[] = [];
   private readonly speedCell: Cell;
+  private readonly bend: ClsCell;
+  private readonly bendAction: Cell;
+  private readonly bendSpeed: Cell;
+  private lastBendSpeed = 0;
   private readonly gearBox: HTMLElement;
   private readonly gearCell: Cell;
   private readonly pedThr: HTMLElement;
@@ -767,6 +763,12 @@ export class HUD implements IHUD {
 
     // ═══ CLUSTER ═══════════════════════════════════════════════════════
     const br = mk('div', 'hd-br', safe);
+    const bend = mk('div', 'hd-panel hd-bend', br);
+    this.bend = new ClsCell(bend, 'hd-panel hd-bend');
+    mk('i', 'hd-turn', bend);
+    this.bendAction = new Cell(mk('span', 'action', bend));
+    this.bendSpeed = new Cell(mk('span', 'target hd-num', bend));
+    mk('span', 'units', bend, 'km/h');
     const cluster = mk('div', 'hd-cluster', br);
 
     const side = mk('div', 'hd-side', cluster);
@@ -920,6 +922,7 @@ export class HUD implements IHUD {
 
     const kSec = mk('div', 'hd-set-sec', card);
     mk('div', 'hd-lab', kSec, 'Controls');
+    mk('div', 'hd-set-tip', kSec, 'Tap to adjust your line. Hold for tighter turns.');
     const kGrid = mk('div', 'hd-set-keys', kSec);
     for (let i = 0; i < KEYBINDS.length; i++) {
       const kb = KEYBINDS[i];
@@ -1284,7 +1287,9 @@ export class HUD implements IHUD {
 
     this.bindPad(mk('div', 'hd-tbtn', left, '◀'), 'KeyA', 'a');
     this.bindPad(mk('div', 'hd-tbtn', left, '▶'), 'KeyD', 'd');
-    this.bindPad(mk('div', 'hd-tbtn sm', right, '⏸'), 'Space', ' ');
+    const handbrake = mk('div', 'hd-tbtn sm', right, 'HB');
+    handbrake.setAttribute('aria-label', 'Handbrake');
+    this.bindPad(handbrake, 'Space', ' ');
     this.bindPad(mk('div', 'hd-tbtn brk', right, '▼'), 'KeyS', 's');
     this.bindPad(mk('div', 'hd-tbtn', right, '▲'), 'KeyW', 'w');
   }
@@ -2055,6 +2060,7 @@ export class HUD implements IHUD {
     this.updateCluster(dt, t, mid);
     // The assist readout is permanent, so it is reconciled in every mode.
     if (slow) this.syncAssistFromPhysics();
+    if (mid) this.updateBendCue(full && !this.setOpen, ctx.input.state, t);
     // Timing runs in every mode: it owns the lap/sector bookkeeping, and losing
     // a lap rollover because the player was in minimal mode would corrupt the
     // session bests. It is six short strings at 10 Hz.
@@ -2085,6 +2091,25 @@ export class HUD implements IHUD {
   }
 
   // ── speed / gear / tacho ──────────────────────────────────────────────
+
+  private updateBendCue(visible: boolean, input: GameContext['input']['state'], t: VehicleTelemetry): void {
+    const aid = this.assistExt.cornerAssist;
+    if (!visible || !aid?.targetSpeed || this.assist === 'simulation') {
+      this.bend.set('');
+      return;
+    }
+    const automatic = aid.brake > Math.max(0.025, input.brake);
+    const manual = this.assist === 'sport' && t.speedAbs > aid.targetSpeed + 2;
+    const lifting = input.throttle > 0.1 && aid.throttleScale < 0.9;
+    this.bendAction.set(automatic ? 'Auto brake' : manual ? 'Brake' : lifting ? 'Auto lift' : 'Corner');
+    const warn = automatic || manual;
+    this.bend.set(aid.direction > 0 ? (warn ? 'on warn' : 'on') : (warn ? 'on warn left' : 'on left'));
+    const kmh = Math.round(aid.targetSpeed * 3.6 / 5) * 5;
+    if (this.lastBendSpeed !== kmh) {
+      this.lastBendSpeed = kmh;
+      this.bendSpeed.set(String(kmh));
+    }
+  }
 
   private updateCluster(dt: number, t: VehicleTelemetry, mid: boolean): void {
     // Needle spring: stiff with ~0.55 damping ratio, so a throttle stab flicks

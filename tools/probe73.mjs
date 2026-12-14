@@ -21,7 +21,8 @@
  *   3. `race`, `traffic` and `env` are detached from the physics ctx only:
  *      race would hold the car on the grid while the loop is paused, frozen
  *      rivals would be static obstacles parked on the racing line, and
- *      `env.state.rain` would differ between sessions. Terrain, road and props
+ *      `env.state.rain` would differ between sessions. An explicit --rain
+ *      supplies a fixed value for the lap test only. Terrain, road and props
  *      are the REAL ones — that is the whole point of the lap test.
  *   4. From repeat 1 on, the car is deliberately WRECKED (full lock, full
  *      throttle, handbrake until it is spinning) immediately before each trial,
@@ -45,8 +46,11 @@
  *      (every decision is applied 0.20 s after it is made), refreshes its mind
  *      only four times a second, and aims at a fixed look-ahead with an
  *      optimistic idea of how fast it can take a corner. It drives through
- *      Input's REAL keyboard filter, so the rack ramp, the dead band, the
- *      speed-sensitive travel limit and the snap-back are all in the loop.
+ *      Input's real keyboard filter, including progressive key travel, changes
+ *      of direction and centring. --throttle-only holds Up with no manual brake.
+ *      --precise selects a separate, more careful keyboard driver. It taps
+ *      keys, looks further ahead for braking and limits speed to 130 km/h.
+ *      Use this to test unassisted driving separately from the stress test.
  *
  *        cleanPct   ← the player's complaint, in one number: the percentage of
  *                     the WHOLE circuit completed with all four wheels on
@@ -67,11 +71,8 @@
  *      is exactly the failure a commanded-yaw layer can hide behind if only one
  *      of the two is reported.
  *
- *   N  travel-normalisation check. The steering command physics receives has
- *      already been through Input's speed-sensitive travel limit, so "full
- *      lock" at 200 km/h is not 1.0. This prints what a held key actually
- *      delivers at each test speed. Any arcade authority curve that claims to
- *      be authored "at full lock" has to be read against this column.
+ *   N  travel-normalisation check. Prints the steering demand delivered to
+ *      physics by a held key at each speed on the first selected level.
  *
  *   P  is it still a CAR? Body roll while cornering, the slip a handbrake and a
  *      panic flick can provoke, and a braking distance. A layer that commands
@@ -92,8 +93,11 @@
  *
  *   node tools/probe73.mjs                              (dev server on :5199)
  *   node tools/probe73.mjs --levels=novice,casual --repeats=3
+ *   node tools/probe73.mjs --tests=L --throttle-only --rain=1 --circuit=ashcombe-gp
+ *   node tools/probe73.mjs --tests=L --precise --levels=simulation
  *   node tools/probe73.mjs --set=novice.arcadeYaw=0.8 --tests=D
  *   node tools/probe73.mjs --tests=L --repeats=2 --json=shots/drive/base.json
+ *   CHROME_CHANNEL=chrome node tools/probe73.mjs --url=http://127.0.0.1:4173/ --circuit=monte-carlo --tests=L
  *
  *   # A/B INSIDE ONE PROCESS — same page, same world, interleaved and
  *   # order-reversed. A duplicate label carries its own --set:
@@ -116,7 +120,15 @@ const SET = arg('set', '');
 const START = Number(arg('start', '60'));
 /** Simulated-seconds cap for one lap attempt. */
 const LAPCAP = Number(arg('lapcap', '420'));
+const RAIN = Number(arg('rain', '0'));
+if (!(RAIN >= 0 && RAIN <= 1)) throw new Error('--rain must be between 0 and 1');
+const THROTTLE_ONLY = process.argv.includes('--throttle-only');
+const PRECISE = process.argv.includes('--precise');
 const JSON_OUT = arg('json', '');
+const URL_ = new URL(arg('url', 'http://127.0.0.1:5199/'));
+const circuit = arg('circuit', URL_.searchParams.get('circuit'));
+if (circuit) URL_.searchParams.set('circuit', circuit);
+URL_.searchParams.set('menu', '0');
 
 // This box is shared with another workflow whose capture runs put the load
 // average into the hundreds, and at that point Chromium's own LAUNCH times out
@@ -129,6 +141,7 @@ let p = null;
 for (let attempt = 1; attempt <= 4; attempt++) {
   try {
     b = await chromium.launch({
+      channel: process.env.CHROME_CHANNEL || undefined,
       headless: true,
       timeout: 300000,
       args: ['--use-angle=metal', '--ignore-gpu-blocklist', '--mute-audio'],
@@ -136,9 +149,10 @@ for (let attempt = 1; attempt <= 4; attempt++) {
     p = await b.newPage({ viewport: { width: 900, height: 520 } });
     p.on('console', (m) => { if (m.type() === 'error') console.log('  [page]', m.text()); });
     p.on('pageerror', (e) => console.log('  [page] UNCAUGHT', e.message));
-    await p.goto('http://127.0.0.1:5199/', { waitUntil: 'domcontentloaded', timeout: 120000 });
+    await p.goto(URL_.href, { waitUntil: 'domcontentloaded', timeout: 120000 });
     await p.waitForFunction('!!window.__game', null, { timeout: 300000, polling: 250 });
     await p.waitForFunction('window.__game.frame > 150', null, { timeout: 180000 });
+    if (circuit && await p.evaluate(() => __game.road.circuitId) !== circuit) throw Error('Wrong circuit');
     break;
   } catch (e) {
     console.log(`  [boot] attempt ${attempt} failed: ${String(e).split('\n')[0]}`);
@@ -149,7 +163,7 @@ for (let attempt = 1; attempt <= 4; attempt++) {
 }
 
 const res = await p.evaluate(
-  async ({ LEVELS, REPEATS, TESTS, SET, START, LAPCAP }) => {
+  async ({ LEVELS, REPEATS, TESTS, SET, START, LAPCAP, RAIN, THROTTLE_ONLY, PRECISE }) => {
     const ctx = window.__game;
     const ph = ctx.physics;
     const inp = ctx.input;
@@ -170,7 +184,7 @@ const res = await p.evaluate(
     Object.assign(circuitRig, realCtx);
     circuitRig.race = null;
     circuitRig.traffic = null;
-    circuitRig.env = null;
+    circuitRig.env = { state: { rain: RAIN } };
 
     // padRig: a flat, level, unbounded asphalt plane. Curvature, banking,
     // crown, elevation, surface changes, rivals and barriers are then not
@@ -747,13 +761,13 @@ const res = await p.evaluate(
      * them applied 0.20 s LATE, aiming at a fixed look-ahead with an optimistic
      * corner-speed rule. Identical on every level — the comparison is of cars.
      */
-    const DECIDE = Math.round(0.25 / DT);   // 4 decisions a second
-    const LATE = Math.round(0.20 / DT);     // …acted on 0.20 s after making them
-    const AIM_T = 1.05;                     // look-ahead, seconds of travel
-    const AIM_MIN = 20;                     // …never closer than this, metres
-    const A_OPT = 1.30 * 9.81;              // optimistic corner grip: arrives hot
-    const V_CAP = 200 / 3.6;                // a beginner does not hold it to 300
-    const V_MIN = 13;
+    const DECIDE = Math.round((PRECISE ? 0.10 : 0.25) / DT);
+    const LATE = Math.round((PRECISE ? 0.08 : 0.20) / DT);
+    const AIM_T = PRECISE ? 0.8 : 1.05; // seconds of travel
+    const AIM_MIN = PRECISE ? 13 : 20;  // minimum look-ahead in metres
+    const A_OPT = (PRECISE ? 0.68 : 1.30) * 9.81;
+    const V_CAP = (PRECISE ? 130 : 200) / 3.6;
+    const V_MIN = PRECISE ? 11 : 13;
     const qSteer = new Int8Array(64);
     const qPedal = new Int8Array(64);
 
@@ -781,13 +795,14 @@ const res = await p.evaluate(
       // car with more authority can trade fewer corner departures for more
       // edge-clipping on the open stuff. Those are not the same complaint, so
       // they are not the same number. A "corner" is the circuit's own
-      // definition: local radius under 300 m (5 of them, 65–270 m).
+      // definition: local radius under 300 m.
       let cornerM = 0, cornerClean = 0, offCorner = 0, offOpen = 0;
       let stallDist = 0, stallT = 0;
       let hold = 0, kSteer = 0, kPedal = 0;
+      let steerTicks = DECIDE, pedalTicks = DECIDE, elapsed = 0, gasDecisions = 0;
       let simT = 0;
       let fp1 = '';
-      let ended = 'lap';
+      let ended = 'timeout';
       const MAX = Math.round(LAPCAP / DT);
 
       for (let i = 0; i < MAX; i++) {
@@ -840,7 +855,7 @@ const res = await p.evaluate(
         }
         if (travelled >= LEN) { ended = 'lap'; break; }
 
-        // ── decide (coarse, four times a second) ─────────────────────────
+        // Decide, then queue actual key states with the selected delay.
         if (--hold <= 0) {
           hold = DECIDE;
           const aimD = Math.max(AIM_MIN, spd() * AIM_T);
@@ -852,24 +867,51 @@ const res = await p.evaluate(
           // Component of the aim toward cross(forward, up) — the sign
           // `InputState.steer` is in. Never a bare +X: see the handedness note.
           const right = (dx / L) * -_fwd.z + (dz / L) * _fwd.x;
-          kSteer = right > 0.06 ? 1 : right < -0.06 ? -1 : 0;
-          // Optimistic corner speed from the worst curvature in the next 70 m.
-          let kMax = 1e-5;
-          for (let o = 10; o <= 70; o += 15) {
-            road.sampleAt(wrapS(trackS + o), _scan);
-            const kk = Math.abs(_scan.curvature);
-            if (kk > kMax) kMax = kk;
-          }
-          const vT = Math.max(V_MIN, Math.min(V_CAP, Math.sqrt(A_OPT / kMax)));
           const v = spd();
-          kPedal = v < vT - 2 ? 1 : v > vT + 2 ? -1 : 0;
+          elapsed = 0;
+          if (PRECISE) {
+            // Aim with short taps, allowing for momentum and current rotation.
+            const angle = Math.atan2(right, (_fwd.x * dx + _fwd.z * dz) / L);
+            const demand = angle + 0.27 * ph.angularVelocity.y + 0.08 * _aim.curvature * v
+              + 0.2 * ph.telemetry.driftAngle;
+            const size = Math.abs(demand);
+            kSteer = size < 0.012 ? 0 : Math.sign(demand);
+            steerTicks = Math.round(DECIDE * Math.sqrt(Math.min(1, size / 0.085)));
+            // Brake early at a modest 4.5 m/s². Lift when sliding and pulse
+            // the accelerator through long turns to avoid spinning the tyres.
+            let vT = V_CAP;
+            for (let o = 0; o <= 200; o += 8) {
+              road.sampleAt(wrapS(trackS + o), _scan);
+              const apex2 = A_OPT / Math.max(1e-5, Math.abs(_scan.curvature));
+              vT = Math.min(vT, Math.sqrt(apex2 + 2 * 4.5 * Math.max(0, o - v * 0.65)));
+            }
+            vT = Math.max(V_MIN, vT);
+            kPedal = v < vT - 0.5 ? 1 : v > vT + 1.5 ? -1 : 0;
+            if (kPedal === 1 && Math.abs(ph.telemetry.driftAngle) > 0.04) kPedal = 0;
+            gasDecisions = kPedal === 1 ? gasDecisions + 1 : 0;
+            if (Math.abs(ph.angularVelocity.y) > 0.09 && gasDecisions >= 3) {
+              if (gasDecisions > 4) gasDecisions = 0;
+              else kPedal = 0;
+            }
+            pedalTicks = kPedal === 1 ? DECIDE : Math.round(DECIDE * Math.min(1, 0.5 + Math.abs(v - vT) / 6));
+          } else {
+            kSteer = right > 0.06 ? 1 : right < -0.06 ? -1 : 0;
+            // Optimistic corner speed from the worst curvature in the next 70 m.
+            let kMax = 1e-5;
+            for (let o = 10; o <= 70; o += 15) {
+              road.sampleAt(wrapS(trackS + o), _scan);
+              kMax = Math.max(kMax, Math.abs(_scan.curvature));
+            }
+            const vT = Math.max(V_MIN, Math.min(V_CAP, Math.sqrt(A_OPT / kMax)));
+            kPedal = v < vT - 2 ? 1 : v > vT + 2 ? -1 : 0;
+          }
         }
-        // ── …and act on it 0.20 s later ──────────────────────────────────
-        qSteer[qi] = kSteer;
-        qPedal[qi] = kPedal;
+        qSteer[qi] = elapsed < steerTicks ? kSteer : 0;
+        qPedal[qi] = elapsed < pedalTicks ? kPedal : 0;
+        elapsed++;
         const rd = (qi - LATE + 64) % 64;
         const useS = qSteer[rd];
-        const useP = qPedal[rd];
+        const useP = THROTTLE_ONLY ? 1 : qPedal[rd];
         qi = (qi + 1) % 64;
 
         key('ArrowRight', useS > 0);
@@ -936,7 +978,8 @@ const res = await p.evaluate(
 
     // ═══════════════════════════════════════════════════ run the suite
     const out = {
-      levels: LEVELS, repeats: REPEATS,
+      circuit: road.circuitId, levels: LEVELS, repeats: REPEATS,
+      rain: RAIN, throttleOnly: THROTTLE_ONLY, precise: PRECISE,
       lap: [], radius: [], travel: [], provoke: [], reverse: [], survey: null, hand: null,
     };
     useLevel(LEVELS[0]);
@@ -976,7 +1019,7 @@ const res = await p.evaluate(
     ctx.paused = wasPaused;
     return out;
   },
-  { LEVELS, REPEATS, TESTS, SET, START, LAPCAP },
+  { LEVELS, REPEATS, TESTS, SET, START, LAPCAP, RAIN, THROTTLE_ONLY, PRECISE },
 );
 
 if (res.error) { console.log('ERROR:', res.error); await b.close(); process.exit(1); }
@@ -1010,7 +1053,10 @@ if (res.travel.length) {
 
 const lapLevels = [...new Set(res.lap.map((r) => r.lvl))];
 if (lapLevels.length) {
-  console.log('\n  L  MEDIOCRE DRIVER, FULL LAP OF THE REAL CIRCUIT  (coarse binary keys, 4 decisions/s, each 0.20 s late)');
+  console.log(PRECISE
+    ? '\n  L  PRECISE DRIVER, FULL LAP OF THE REAL CIRCUIT  (binary taps, 10 decisions/s, 0.08 s delay)'
+    : '\n  L  MEDIOCRE DRIVER, FULL LAP OF THE REAL CIRCUIT  (coarse binary keys, 4 decisions/s, each 0.20 s late)');
+  console.log(`     Circuit ${res.circuit} | Rain ${res.rain} | Pedals ${res.throttleOnly ? 'held throttle' : 'delayed driver'}`);
   console.log('     level        cleanPct   corners%   lapPct   off:corner   off:open   meanOff m   maxOff m   sim s   ended     spread');
   for (const lvl of lapLevels) {
     const rs = res.lap.filter((r) => r.lvl === lvl);
@@ -1023,7 +1069,7 @@ if (lapLevels.length) {
     );
   }
   console.log('     cleanPct = % of the WHOLE circuit completed with all four wheels on tarmac. Higher is better.');
-  console.log('     corners% is the same thing restricted to the five bends tighter than 300 m — the part the');
+  console.log('     corners% is the same thing restricted to the bends tighter than 300 m — the part the');
   console.log('     complaint is actually about. off:corner / off:open split the departures the same way.');
   // Where a divergence was born: at the reset (state leaked) or after it.
   for (const lvl of lapLevels) {

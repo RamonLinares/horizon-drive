@@ -9,33 +9,11 @@
  *    brake/handbrake` afterwards, so nothing in here may read `state` back as
  *    if it were authoritative — the filters keep their own accumulators.
  *
- * 2. **Analogue steering from digital keys.** A raw 0/1 key makes a car
- *    undriveable: the tyres get a step input and the chassis never settles.
- *    So a key press drives a *rate-limited ramp* whose slew rate falls with
- *    speed (quick at parking speeds, slow and deliberate at 250 km/h), release
- *    snaps back to centre faster than it ramps in, reversal is faster still
- *    (counter-steer must be immediate), the maximum magnitude is speed-scaled,
- *    and the whole thing goes through a one-pole so the ramp corners are
- *    rounded rather than kinked. Gamepad sticks bypass the ramp and only get
- *    the one-pole.
- *
- *    **The filter is the keyboard half of the driving assists.** On a wheel or
- *    a stick the assist level is about traction and stability control; on a
- *    keyboard, where the only steering signal available is a bit, the *filter*
- *    is what decides whether the car is drivable at all. So the whole profile
- *    (slew rate, release rate, speed-sensitive travel limit, one-pole, dead
- *    band, auto-centring) is switched by `ctx.physics.assistLevel`:
- *      • casual     — slow smooth ramp-in, very fast release, strongly reduced
- *                     travel at speed, a small dead band so a tap does nothing,
- *                     firm auto-centring;
- *      • sport      — the numbers this file has always shipped, plus a gentle
- *                     auto-centring;
- *      • simulation — near-raw: fast ramp, full travel, almost no smoothing,
- *                     no dead band, no auto-centring.
- *    `assistLevel` is NOT in the frozen contract, so it is read defensively off
- *    the same read-only global probe as the speed feed and re-read every tick
- *    (the HUD can switch it live). Absent → casual, matching the project-wide
- *    default: a first-time player on a keyboard is the common case.
+ * 2. A key press follows a progressive ramp. The steering rack in physics
+ *    owns the usable lock and smoothing, so keys, touch and stick can all
+ *    ask for a full turn without stacking travel limits or dead bands.
+ *    The one exception is unassisted Simulation on digital keys, where
+ *    precision at speed has to come from the virtual driver.
  *
  *    **Sign.** `state.steer` is a *semantic* signal, not an axis: positive means
  *    "the driver's right" = `cross(forward, up)` (see the HANDEDNESS block in
@@ -60,133 +38,37 @@
  * 4. Losing window focus clears every held key — otherwise alt-tabbing leaves
  *    the car pinned at full throttle.
  */
+import { ASSIST_DEFAULT, type AssistLevel } from './assists';
 import type { IInput, InputState } from './types';
 import { clamp, damp, lerp, smoothstep } from './types';
 
 // ───────────────────────────────────────────────────────────── tuning
 
-/** Mirrors the physics owner's `setAssistLevel()` argument. */
-type AssistLevel = 'novice' | 'casual' | 'sport' | 'simulation';
-
-/**
- * One steering-filter profile. Every field is per-assist-level because on a
- * keyboard the filter *is* the assist.
- */
-interface SteerProfile {
-  /** Slew rate (units/s) of the ramp at a standstill and at high speed. */
-  rateLow: number;
-  rateHigh: number;
-  /** Speed window (m/s) over which slew rate and travel limit tighten. */
-  speedLo: number;
-  speedHi: number;
-  /** Return-to-centre and reversal rates, as multiples of the ramp-in rate. */
-  releaseMul: number;
-  reverseMul: number;
-  /** Steering travel still available at `speedHi` (1 = full lock). */
-  maxHigh: number;
-  /** One-pole that rounds the ramp corners; higher = crisper. */
-  smooth: number;
-  /**
-   * The same one-pole while returning to centre. Separate because a soft
-   * ramp-in and a fast release are both wanted in casual, and a single rate
-   * cannot do both: the one-pole's own tail, not the ramp, is what decides how
-   * long the last few percent of lock hangs around.
-   */
-  smoothOut: number;
-  /**
-   * Output dead band. A soft gate, not a hard clip: below `deadBand` nothing
-   * comes out, above `DEAD_BAND_WIDTH ×` it the signal is untouched, so a stab
-   * of the key cannot upset the car but real steering keeps its full range.
-   * Keep it small — casual only has 0.30 of travel left at speed, so the gate's
-   * whole skirt has to fit inside a fraction of that or a deliberate lane
-   * correction gets swallowed too (measured: at 0.055 a 150 ms press at
-   * 160 km/h produced 0.02, which reads as unresponsive).
-   */
-  deadBand: number;
-  /**
-   * Auto-centring pull (1/s) with no steer key held, at a standstill. Scaled up
-   * with speed the way self-aligning torque is, and applied on top of the linear
-   * release ramp so the last few percent of lock bleeds off instead of hanging.
-   */
-  centre: number;
+interface DrivingState {
+  readonly telemetry: { readonly speedAbs: number };
+  readonly assistLevel: AssistLevel;
 }
 
-/**
- * SPORT is exactly what this file shipped before the assist work (rate 3.9/1.45
- * over 6–62 m/s, release ×3.4, reversal ×2.1, travel → 0.55, one-pole 26) plus
- * a deliberately gentle 1.5/s centring term. CASUAL takes ~40% off the ramp
- * rate, roughly doubles the absolute release rate, pulls high-speed travel down
- * to 0.30 and closes the speed window earlier (46 m/s, not 62), and adds the
- * dead band. SIMULATION is near-raw.
- *
- * Measured with the headless rig (120 Hz, full-lock press then release):
- *   speed  level       steady  t→90%   |steer| 50 ms after release
- *    0     casual      1.00    0.43 s   0.23
- *    0     sport       1.00    0.27 s   0.57
- *    0     simulation  1.00    0.07 s   0.06
- *   45     casual      0.30    0.36 s   0.00
- *   45     sport       0.65    0.33 s   0.40
- *   45     simulation  1.00    0.08 s   0.12
- */
-const STEER_PROFILES: { readonly [K in AssistLevel]: SteerProfile } = {
-  /**
-   * NOVICE. The important number here is `maxHigh`.
-   *
-   * Casual leaves only 0.30 of steering travel at speed, and that filter sits on
-   * TOP of the physics understeer limit — so a beginner reporting "it will not
-   * turn at high speed" is being refused by two independent systems at once.
-   * This gives back most of the travel (0.52) while keeping the slow ramp, the
-   * fast release and the dead band that are what make digital keys drivable at
-   * all. Handing back lock is only safe because the physics side of this level
-   * carries the grip and the stability moment to use it — see ASSIST_PRESETS
-   * .novice in VehiclePhysics.ts. Do not raise `maxHigh` here without them.
-   */
-  novice: {
-    // Ramp and one-pole both raised hard: at 2.6/15 the rack needed ~1.55 s to
-    // wind on at speed and the car felt like it ignored the key ("it takes a
-    // while until the car actually turns"). Casual gets away with a slow filter
-    // because it is the only thing standing between a digital key and a spin;
-    // Novice has grip, a rear grip bias, a soft tyre limit, TC and the stability
-    // moment doing that job, so the filter can stop being a second brake on
-    // response — it is the CAR that is forgiving, not the rack. Release stays
-    // fast and the dead band stays, which is what keeps keys from twitching it.
-    rateLow: 5.4, rateHigh: 2.5, speedLo: 4, speedHi: 52,
-    releaseMul: 6.5, reverseMul: 3.2, maxHigh: 0.52, smooth: 26, smoothOut: 34,
-    deadBand: 0.03, centre: 7,
-  },
-  casual: {
-    rateLow: 2.45, rateHigh: 0.95, speedLo: 4, speedHi: 46,
-    // The multipliers are relative to a ramp rate that is already ~40% below
-    // sport's, so they have to be larger to make the *absolute* release faster:
-    // 2.45 × 11 = 27/s against sport's 3.9 × 3.4 = 13.3/s at a standstill.
-    releaseMul: 11, reverseMul: 4.5, maxHigh: 0.3, smooth: 15, smoothOut: 34,
-    deadBand: 0.025, centre: 6.5,
-  },
-  sport: {
-    rateLow: 3.9, rateHigh: 1.45, speedLo: 6, speedHi: 62,
-    releaseMul: 3.4, reverseMul: 2.1, maxHigh: 0.55, smooth: 26, smoothOut: 26,
-    deadBand: 0, centre: 1.5,
-  },
-  simulation: {
-    rateLow: 14, rateHigh: 11, speedLo: 6, speedHi: 62,
-    releaseMul: 1.5, reverseMul: 1.5, maxHigh: 1, smooth: 90, smoothOut: 90,
-    deadBand: 0, centre: 0,
-  },
-};
-/** Upper edge of the dead-band skirt, as a multiple of `deadBand`. */
-const DEAD_BAND_WIDTH = 2.5;
-/** Used until (or unless) physics publishes an assist level. */
-const DEFAULT_ASSIST: AssistLevel = 'casual';
-/** Same one-pole, for analogue sticks — just enough to kill the polling steps. */
-const STEER_SMOOTH_PAD = 42;
+// Keyboard travel per second. A quick correction uses the gentle start of
+// the curve. A sustained press has the full steering range for a hairpin.
+const STEER_PROFILES = {
+  novice:     { low: 4.2, high: 2.4, expo: 0.25 },
+  casual:     { low: 4.4, high: 2.65, expo: 0.23 },
+  sport:      { low: 4.35, high: 2.9, expo: 0.26 },
+  simulation: { low: 4.6, high: 3.05, expo: 0.5 },
+} satisfies Record<AssistLevel, { low: number; high: number; expo: number }>;
+
+// The last few digital changes cover a full batch of physics ticks.
+const KEY_HISTORY = 16;
+const LEFT = 1, RIGHT = 2, THROTTLE = 4, BRAKE = 8, HANDBRAKE = 16;
 
 const PEDAL_RATE_ON = 7.5;
-const PEDAL_RATE_OFF = 11;
+const PEDAL_RATE_OFF = 18;
 
-const PAD_DEADZONE = 0.13;
+const PAD_DEADZONE = 0.10;
 const PAD_TRIGGER_DEADZONE = 0.06;
 /** Mild expo: precision near centre without making the stick feel dead. */
-const PAD_EXPO = 0.42;
+const PAD_EXPO = 0.32;
 /** Seconds of pad silence before we hand the "using gamepad" flag back. */
 const PAD_IDLE_TIMEOUT = 2.5;
 /** Gamepad polling period — getGamepads() allocates, so don't do it at 120 Hz. */
@@ -246,7 +128,7 @@ class Latch {
 
 interface TouchSlot {
   id: number;
-  role: 0 | 1 | 2 | 3; // 0 none, 1 steer, 2 throttle, 3 brake
+  role: 0 | 1 | 2 | 3 | 4; // none, steer, throttle, brake, handbrake
   x0: number;
   y0: number;
   x: number;
@@ -294,26 +176,6 @@ export class Input implements IInput {
    * know whether the key is still down, so it reads this instead.
    */
   hornHeld = false;
-  /**
-   * The speed-sensitive steering TRAVEL in force this tick, 0..1 — the fraction
-   * of full lock the driver can currently reach. `state.steer` has already been
-   * multiplied by it on every path (keyboard, pad and touch alike), so this is
-   * the divisor that turns a published command back into "how much of what is
-   * available is being asked for".
-   *
-   * It exists because `VehiclePhysics` needs exactly that ratio: Novice's
-   * commanded-yaw layer authors its authority table against FULL lock, and full
-   * lock is not 1.0 at speed — a held key delivers 0.52 at 200 km/h. The
-   * alternative was a second copy of this curve inside the physics file, which
-   * would have gone quietly stale the first time a `STEER_PROFILE` moved.
-   * Published here instead, read structurally off `ctx.input` exactly as `HUD`
-   * reads `physics.assistLevel` — `InputState` is the frozen contract and is
-   * not the place for it.
-   *
-   * `tools/probe73.mjs --tests=N` prints what a held key actually delivers at
-   * each test speed, which is the end-to-end check on this number.
-   */
-  steerTravel = 1;
   /** Virtual control geometry for the HUD. Never read by the sim. */
   readonly touch: TouchView = {
     enabled: false, steerActive: false, steer: 0,
@@ -323,6 +185,9 @@ export class Input implements IInput {
 
   // ── keyboard
   private keys = new Set<string>();
+  private readonly changeTimes = new Float64Array(KEY_HISTORY);
+  private readonly priorKeys = new Uint8Array(KEY_HISTORY);
+  private nextChange = 0;
 
   // ── filters (never read back from `state`)
   private steerRamp = 0;
@@ -364,22 +229,7 @@ export class Input implements IInput {
   private displayFrame = 0;
   private raf = 0;
 
-  /**
-   * Speed and assist-level feed for the steering filter. The constructor
-   * signature is frozen to `(host)` and `GameContext` is not handed to us, so
-   * both are sampled read-only from the global the integrator publishes.
-   * Absent (boot, tests, harness) it degrades to the low-speed profile and the
-   * default assist level. `assistLevel` is re-read every tick because the HUD
-   * switches it live.
-   */
-  private probe:
-    | { physics?: { telemetry?: { speedAbs: number }; assistLevel?: unknown } }
-    | null = null;
-  private probeTimer = 0;
-  private speed = 0;
-  private assist: AssistLevel = DEFAULT_ASSIST;
-
-  constructor(private host: HTMLElement) {
+  constructor(private host: HTMLElement, private readonly vehicle?: DrivingState) {
     addEventListener('keydown', this.onKeyDown);
     addEventListener('keyup', this.onKeyUp);
     addEventListener('blur', this.onBlur);
@@ -397,6 +247,7 @@ export class Input implements IInput {
       host.addEventListener('pointermove', this.onPointerMove);
       host.addEventListener('pointerup', this.onPointerUp);
       host.addEventListener('pointercancel', this.onPointerUp);
+      host.addEventListener('lostpointercapture', this.onPointerUp);
       for (let i = 0; i < 5; i++) this.slots.push({ id: -1, role: 0, x0: 0, y0: 0, x: 0, y: 0 });
     }
 
@@ -417,12 +268,41 @@ export class Input implements IInput {
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable === true;
   }
 
+  private driveKeys(): number {
+    const k = this.keys;
+    return (k.has('KeyA') || k.has('ArrowLeft') ? LEFT : 0) |
+      (k.has('KeyD') || k.has('ArrowRight') ? RIGHT : 0) |
+      (k.has('KeyW') || k.has('ArrowUp') ? THROTTLE : 0) |
+      (k.has('KeyS') || k.has('ArrowDown') ? BRAKE : 0) |
+      (k.has('Space') ? HANDBRAKE : 0);
+  }
+
+  private rememberKeys(e: KeyboardEvent): void {
+    const i = this.nextChange;
+    this.priorKeys[i] = this.driveKeys();
+    this.changeTimes[i] = e.timeStamp > 1e12 ? performance.now() : e.timeStamp;
+    this.nextChange = (i + 1) % KEY_HISTORY;
+  }
+
+  // A down and up can both arrive during one long render frame. Walk
+  // backwards through only the changes newer than this physics tick.
+  private keysAt(endMs: number): number {
+    let mask = this.driveKeys();
+    for (let n = 1; n <= KEY_HISTORY; n++) {
+      const i = (this.nextChange + KEY_HISTORY - n) % KEY_HISTORY;
+      if (this.changeTimes[i] <= endMs) break;
+      mask = this.priorKeys[i];
+    }
+    return mask;
+  }
+
   private onKeyDown = (e: KeyboardEvent) => {
     if (e.metaKey || this.isTyping(e)) return;
     const c = e.code;
     if (PREVENT.has(c) && !e.ctrlKey && !e.altKey) e.preventDefault();
     if (e.repeat) return;
     if (!this.keys.has(c)) {
+      this.rememberKeys(e);
       switch (c) {
         case 'ShiftLeft': case 'ShiftRight': case 'KeyE': this.lGearUp.press(); break;
         case 'ControlLeft': case 'ControlRight': case 'KeyQ': this.lGearDown.press(); break;
@@ -434,12 +314,11 @@ export class Input implements IInput {
       }
     }
     this.keys.add(c);
-    // Any keyboard activity hands control back from the pad.
-    if (c !== 'MetaLeft' && c !== 'MetaRight') this.padIdle = PAD_IDLE_TIMEOUT;
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
     if (PREVENT.has(e.code) && !e.ctrlKey && !e.altKey && !this.isTyping(e)) e.preventDefault();
+    if (this.keys.has(e.code)) this.rememberKeys(e);
     this.keys.delete(e.code);
   };
 
@@ -452,6 +331,12 @@ export class Input implements IInput {
   /** Drop everything held — keys, pedals, touches, queued presses. */
   private clearHeld(): void {
     this.keys.clear();
+    this.changeTimes.fill(0);
+    this.nextChange = 0;
+    this.padIdle = PAD_IDLE_TIMEOUT;
+    this.padActive = false;
+    this.steerRamp = this.steerOut = 0;
+    this.throttleVal = this.brakeVal = this.handbrakeVal = 0;
     this.padSteer = 0;
     this.padThrottle = 0;
     this.padBrake = 0;
@@ -504,7 +389,7 @@ export class Input implements IInput {
     const b = pad.buttons[button];
     let v = b ? b.value : 0;
     if (v <= 0 && b && b.pressed) v = 1;
-    if (v <= 0 && pad.axes.length > axisFallback) {
+    if (!b && pad.axes.length > axisFallback) {
       // Some pads report triggers as −1..1 axes.
       const a = pad.axes[axisFallback];
       if (a > -0.98 && a < 1.01) v = (a + 1) * 0.5;
@@ -520,12 +405,11 @@ export class Input implements IInput {
     }
     this.padTimer = PAD_POLL;
 
-    const getPads = navigator.getGamepads ? navigator.getGamepads.bind(navigator) : null;
-    if (!getPads) {
+    if (!navigator.getGamepads) {
       this.padActive = false;
       return;
     }
-    const pads = getPads();
+    const pads = navigator.getGamepads();
     let pad: Gamepad | null = null;
     if (this.padIndex >= 0 && this.padIndex < pads.length) pad = pads[this.padIndex];
     if (!pad || !pad.connected) {
@@ -609,8 +493,8 @@ export class Input implements IInput {
     s.x0 = s.x = e.clientX;
     s.y0 = s.y = e.clientY;
     if (e.clientX < w * 0.48) {
-      s.role = e.clientY > h * 0.86 && e.clientX < w * 0.14 ? 3 : 1;
-      if (s.role === 3) this.touchHandbrake = true;
+      s.role = e.clientY > h * 0.86 && e.clientX < w * 0.14 ? 4 : 1;
+      if (s.role === 4) this.touchHandbrake = true;
     } else {
       s.role = e.clientY < h * 0.55 ? 2 : 3;
       if (s.role === 2) this.touchThrottle = true;
@@ -620,6 +504,12 @@ export class Input implements IInput {
     e.preventDefault();
   };
 
+  private touchAxis(slot: TouchSlot): number {
+    const span = Math.max(60, (window.innerWidth || 800) * 0.13);
+    const raw = clamp((slot.x - slot.x0) / span, -1, 1);
+    return raw * (0.7 + 0.3 * Math.abs(raw));
+  }
+
   private onPointerMove = (e: PointerEvent) => {
     if (e.pointerType !== 'touch') return;
     const s = this.slotFor(e.pointerId);
@@ -627,8 +517,7 @@ export class Input implements IInput {
     s.x = e.clientX;
     s.y = e.clientY;
     if (s.role === 1) {
-      const span = Math.max(60, (window.innerWidth || 800) * 0.13);
-      this.touchSteer = clamp((s.x - s.x0) / span, -1, 1);
+      this.touchSteer = this.touchAxis(s);
     }
     e.preventDefault();
   };
@@ -636,98 +525,69 @@ export class Input implements IInput {
   private onPointerUp = (e: PointerEvent) => {
     const s = this.slotFor(e.pointerId);
     if (!s) return;
-    const role = s.role;
     s.id = -1;
     s.role = 0;
-    if (role === 1) this.touchSteer = 0;
-    if (role === 2) this.touchThrottle = false;
-    if (role === 3) {
-      this.touchBrake = false;
-      this.touchHandbrake = false;
+    this.touchBrake = false;
+    this.touchThrottle = false;
+    this.touchHandbrake = false;
+    this.touchSteer = 0;
+    for (const other of this.slots) {
+      if (other.id < 0) continue;
+      if (other.role === 1) this.touchSteer = this.touchAxis(other);
+      if (other.role === 2) this.touchThrottle = true;
+      if (other.role === 3) this.touchBrake = true;
+      if (other.role === 4) this.touchHandbrake = true;
     }
   };
 
   // ───────────────────────────────────────────────── update
 
-  update(dt: number): void {
+  update(dt: number, endMs = Infinity): void {
     const d = clamp(dt, 0, 0.1);
     this.now += d;
     const now = this.now;
     const k = this.keys;
 
-    // Speed + assist feed for the steering filter (read-only, never authoritative).
-    this.probeTimer -= d;
-    if (!this.probe && this.probeTimer <= 0) {
-      this.probeTimer = 0.5;
-      const g = (
-        globalThis as unknown as {
-          __game?: { physics?: { telemetry?: { speedAbs: number }; assistLevel?: unknown } };
-        }
-      ).__game;
-      if (g && g.physics) this.probe = g;
-    }
-    const phys = this.probe?.physics;
-    const tel = phys?.telemetry;
-    this.speed = tel ? tel.speedAbs : 0;
-    // String compare, no allocation, and unknown values keep the last good one.
-    const lvl = phys?.assistLevel;
-    if (lvl === 'novice' || lvl === 'casual' || lvl === 'sport' || lvl === 'simulation') {
-      this.assist = lvl;
-    }
-    const prof = STEER_PROFILES[this.assist];
+    const speed = this.vehicle?.telemetry.speedAbs ?? 0;
+    const level = this.vehicle?.assistLevel ?? ASSIST_DEFAULT;
+    const prof = STEER_PROFILES[level];
 
     this.pollPad(d);
 
     // ── raw demands ────────────────────────────────────────────────────
-    const kThrottle = k.has('KeyW') || k.has('ArrowUp') ? 1 : 0;
-    const kBrake = k.has('KeyS') || k.has('ArrowDown') ? 1 : 0;
-    const kLeft = k.has('KeyA') || k.has('ArrowLeft') ? 1 : 0;
-    const kRight = k.has('KeyD') || k.has('ArrowRight') ? 1 : 0;
-    const kHandbrake = k.has('Space') ? 1 : 0;
+    const drive = this.keysAt(endMs);
+    const kThrottle = drive & THROTTLE ? 1 : 0;
+    const kBrake = drive & BRAKE ? 1 : 0;
+    const kLeft = drive & LEFT ? 1 : 0;
+    const kRight = drive & RIGHT ? 1 : 0;
+    const kHandbrake = drive & HANDBRAKE ? 1 : 0;
     const kLookBack = k.has('KeyB');
 
     const usingPad = this.padActive && this.padIdle < PAD_IDLE_TIMEOUT;
 
     // ── steering ───────────────────────────────────────────────────────
     // POSITIVE = the driver's right = cross(forward, up). See the header.
-    const fast = smoothstep(prof.speedLo, prof.speedHi, this.speed);
-    const travel = lerp(1, prof.maxHigh, fast);
-    // Published for the physics side; see the field's own note.
-    this.steerTravel = travel;
-    let steerOut: number;
-
-    if (usingPad || this.touchSteer !== 0) {
-      // Already analogue: clamp the travel and lightly smooth.
-      const raw = (usingPad ? this.padSteer : this.touchSteer) * travel;
-      this.steerRamp = raw;
-      steerOut = damp(this.steerOut, raw, STEER_SMOOTH_PAD, d);
+    const digital = kRight - kLeft;
+    const stick = usingPad ? this.padSteer : 0;
+    if (this.touchSteer !== 0 || (stick !== 0 && !kLeft && !kRight)) {
+      // A held gamepad trigger must not take steering away from the keys.
+      const raw = this.touchSteer || stick;
+      this.steerOut = damp(this.steerOut, raw, 50, d);
+      this.steerRamp = this.steerOut;
     } else {
-      const target = (kRight - kLeft) * travel;
-      const rateIn = lerp(prof.rateLow, prof.rateHigh, fast);
-      let rate: number;
-      if (target === 0) rate = rateIn * prof.releaseMul;
-      else if (target * this.steerRamp < -1e-4) rate = rateIn * prof.reverseMul;
-      else rate = rateIn;
-      const step = rate * d;
-      const diff = target - this.steerRamp;
-      this.steerRamp += diff > step ? step : diff < -step ? -step : diff;
-      // Auto-centring: an exponential pull to zero on top of the linear release,
-      // stronger with speed the way self-aligning torque is. Only with no key
-      // held, so it can never fight the driver.
-      if (target === 0 && prof.centre > 0) {
-        this.steerRamp = damp(this.steerRamp, 0, prof.centre * (0.4 + 1.8 * fast), d);
-      }
-      this.steerRamp = clamp(this.steerRamp, -1, 1);
-      steerOut = damp(this.steerOut, this.steerRamp, target === 0 ? prof.smoothOut : prof.smooth, d);
-    }
-    // `steerOut` stays the raw filter state — the dead band must not feed back
-    // into the accumulator or the signal cannot climb out of the band.
-    this.steerOut = Math.abs(steerOut) < 1e-4 ? 0 : clamp(steerOut, -1, 1);
-    let steerPub = this.steerOut;
-    if (prof.deadBand > 0) {
-      const a = steerPub < 0 ? -steerPub : steerPub;
-      steerPub *= smoothstep(prof.deadBand, prof.deadBand * DEAD_BAND_WIDTH, a);
-      if (a < 1e-4) steerPub = 0;
+      const rate = lerp(prof.low, prof.high, smoothstep(5, 48, speed));
+      const reversing = digital * this.steerRamp < 0;
+      const limit = d * (digital === 0 ? 7.5 : reversing ? 17 : rate);
+      // Spend the fast part of a reversal returning to zero only.
+      const target = reversing ? 0 : digital;
+      this.steerRamp += clamp(target - this.steerRamp, -limit, limit);
+      const a = Math.abs(this.steerRamp);
+      // In Simulation the physical rack is unrestricted. A digital key
+      // still needs fine travel at speed and full lock when manoeuvring.
+      const travel = level === 'simulation'
+        ? 0.35 + 0.65 / (1 + (speed / 11) ** 3)
+        : 1;
+      this.steerOut = this.steerRamp * lerp(1 - prof.expo, 1, a) * travel;
     }
 
     // ── pedals ─────────────────────────────────────────────────────────
@@ -740,12 +600,19 @@ export class Input implements IInput {
     if (this.touchThrottle) thrTarget = 1;
     if (this.touchBrake) brkTarget = 1;
 
-    this.throttleVal = damp(
-      this.throttleVal, thrTarget, thrTarget > this.throttleVal ? PEDAL_RATE_ON : PEDAL_RATE_OFF, d,
-    );
-    this.brakeVal = damp(
-      this.brakeVal, brkTarget, brkTarget > this.brakeVal ? PEDAL_RATE_ON * 1.3 : PEDAL_RATE_OFF, d,
-    );
+    // With no TC/ABS, a short key press should be a partial pedal. Sticks
+    // and triggers already have continuous travel and need much less delay.
+    const manual = level === 'simulation';
+    const digitalThrottle = kThrottle || this.touchThrottle;
+    const digitalBrake = kBrake || this.touchBrake;
+    this.throttleVal = manual && digitalThrottle
+      ? Math.min(1, this.throttleVal + 2.1 * d)
+      : damp(this.throttleVal, thrTarget, usingPad && !digitalThrottle ? 32 :
+        thrTarget > this.throttleVal ? PEDAL_RATE_ON : PEDAL_RATE_OFF, d);
+    this.brakeVal = manual && digitalBrake
+      ? Math.min(1, this.brakeVal + 3.0 * d)
+      : damp(this.brakeVal, brkTarget, usingPad && !digitalBrake ? 32 :
+        brkTarget > this.brakeVal ? PEDAL_RATE_ON * 1.3 : PEDAL_RATE_OFF, d);
     if (this.throttleVal < 0.004) this.throttleVal = 0;
     if (this.brakeVal < 0.004) this.brakeVal = 0;
     if (this.throttleVal > 0.996) this.throttleVal = 1;
@@ -788,7 +655,7 @@ export class Input implements IInput {
 
     // ── publish (the single write point) ───────────────────────────────
     const s = this.state;
-    s.steer = steerPub;
+    s.steer = this.steerOut;
     s.throttle = this.throttleVal;
     s.brake = this.brakeVal;
     s.handbrake = this.handbrakeVal;
@@ -816,6 +683,7 @@ export class Input implements IInput {
       this.host.removeEventListener('pointermove', this.onPointerMove);
       this.host.removeEventListener('pointerup', this.onPointerUp);
       this.host.removeEventListener('pointercancel', this.onPointerUp);
+      this.host.removeEventListener('lostpointercapture', this.onPointerUp);
     }
     this.keys.clear();
   }

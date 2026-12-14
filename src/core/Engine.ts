@@ -92,7 +92,7 @@ export class Loop {
   alpha = 0;
 
   constructor(
-    private readonly fixed: (dt: number) => void,
+    private readonly fixed: (dt: number, endMs: number) => void,
     private readonly frame: (dt: number, alpha: number) => void,
   ) {}
 
@@ -106,10 +106,13 @@ export class Loop {
       this.last = now;
       const dt = clamp(raw, 0, 0.1);
       this.acc += dt;
+      // Timestamp each tick on the same timeline as keyboard events. If a
+      // hitch overflows the budget, keep the most recent slice of input.
+      const skipped = Math.max(0, this.acc - MAX_SUBSTEPS * PHYSICS_DT);
       let steps = 0;
       while (this.acc >= PHYSICS_DT && steps < MAX_SUBSTEPS) {
-        this.fixed(PHYSICS_DT);
         this.acc -= PHYSICS_DT;
+        this.fixed(PHYSICS_DT, now - (this.acc - skipped) * 1000);
         steps++;
       }
       if (steps === MAX_SUBSTEPS) this.acc = 0; // don't accumulate debt on a hitch

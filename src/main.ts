@@ -185,7 +185,7 @@ async function main() {
   ctx.race = race;
 
   await status('input & audio', 0.86);
-  const input = new Input(host);
+  const input = new Input(host, physics);
   ctx.input = input;
   const audio = new Audio(ctx);
   ctx.audio = audio;
@@ -274,7 +274,7 @@ async function main() {
   const authQuat = new THREE.Quaternion();
   let haveAuth = false;
 
-  const fixed = (dt: number) => {
+  const fixed = (dt: number, endMs: number) => {
     if (ctx.paused) return;
     // The render phase leaves an interpolated transform behind; put the real one
     // back before stepping. A no-op on the 2nd..Nth substep of a batch.
@@ -284,7 +284,7 @@ async function main() {
     }
     prevPos.copy(physics.position);
     prevQuat.copy(physics.quaternion);
-    input.update(dt);
+    input.update(dt, endMs);
     physics.step(dt, input.state);
     authPos.copy(physics.position);
     authQuat.copy(physics.quaternion);

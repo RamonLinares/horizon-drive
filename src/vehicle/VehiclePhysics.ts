@@ -49,40 +49,15 @@
  * because a first-time player on a keyboard is the common case and the
  * underlying model is a 600 hp rear-drive Pacejka sim.
  *
- *   novice      Casual's electronics turned up, plus the two things that make
- *               the CAR forgiving rather than the controls: more grip on both
- *               axles, and more of it at the REAR than the front, so the end
- *               that lets go first is the one that pushes rather than the one
- *               that spins. Nothing steers this car but the driver — but ALONE
- *               it still went off at every corner, because a tyre-derived yaw
- *               rate is capped by grip and the assists agree with the tyres.
- *               So this level also runs a COMMANDED-YAW LAYER (`arcadeYaw`):
- *               an authored speed→yaw-rate table, a bounded yaw moment toward
- *               it, and lateral-slide suppression so the car tracks its nose.
- *               It is the only level that has one; see the block above
- *               `arcadeYawAuthority`. It does not steer the car either — it
- *               changes how much rotation the driver's own input is worth.
- *   casual      strong TC/ESC/ABS, a hard understeer limit that caps the steer
- *               demand at what the front tyres can actually use, reduced power
- *               oversteer, a slower filtered rack with snap-back to centre on
- *               release, a raised grip floor and a direct stability yaw moment.
- *               Very hard to spin.
- *   sport       the handling this file has always had, with mild TC/ESC.
- *               Drifts are possible and catchable.
- *   simulation  every assist off.
+ *   novice      Extra grip, early braking, strong stability support.
+ *   casual      Lighter braking and rotation support, more room to slide.
+ *   sport       Brake cues only, stock tyres and milder interventions.
+ *   simulation  Direct pedals and steering, no assisted forces or ABS.
  *
- * Switching is live and allocation-free: it swaps which preset record the step
- * reads, and rebakes one four-element array of per-axle grip. Casual, Sport and
- * Simulation are the SAME CAR with different electronics — the tyre model,
- * drivetrain, suspension and inertia are identical across all three. Novice is
- * the one level that also changes the tyres, and it is the level whose whole
- * purpose is to be a more forgiving car.
- *
- * Any change here must leave the other three BIT-IDENTICAL, and that is
- * testable rather than hopeful: `tools/probe68.mjs` reproduces exactly across
- * separate sessions, so running it on both builds and diffing the output is the
- * check. It caught nothing on this pass because the new fields are zero on
- * those levels and `g·(1 + 0)` is exactly `g`.
+ * The driver always supplies the steering direction. The three assisted
+ * presets map the full control range to usable tyre lock and damp excess
+ * rotation. `cornerAssist` publishes the approaching bend and pedal changes.
+ * All presets share the same suspension, driveline and chassis.
  *
  * ───────────────────────────────────────────────────────────────────────────
  *  THE STANDING START — what this file expects from `race`
@@ -213,6 +188,8 @@
  * module or instance scope.
  */
 import * as THREE from 'three';
+import { ASSIST_DEFAULT, type AssistLevel } from '../core/assists';
+import { CornerAssist } from './CornerAssist';
 import { createSurfaceSample } from '../core/types';
 import type {
   CarBody,
@@ -547,7 +524,7 @@ const COUNTER_LOCK = 1.1;
 const COUNTER_LOCK_INTO = 0.12;
 /** Partial Ackermann — road cars rarely run 100%. */
 const ACKERMANN = 0.8;
-const STEER_STIFF = 13;
+const STEER_STIFF = 22;
 const SELF_ALIGN_GAIN = 0.06;
 /** …and never more than this fraction of the lock currently available. */
 const SELF_ALIGN_FRAC = 0.18;
@@ -605,151 +582,11 @@ const LOW_LOCK_FLOOR = 14 * DEG;
 const LOW_LOCK_FADE_LO = 9;
 const LOW_LOCK_FADE_HI = 14;
 
-// ─────────────────────────────────────────── commanded yaw (Novice only)
-//
-// THE PROBLEM THIS SOLVES, in the player's words: "the driveability is still
-// really bad, I can't enjoy playing the game if at every turn I am out of the
-// road." Grip, TC, a rear grip bias and a faster rack all helped and none of
-// them fixed it, because none of them addressed the actual mechanism.
-//
-// The mechanism is that everything in this file DERIVES yaw from tyre forces,
-// and the assists then agree with the tyres. `updateSteering`'s understeer
-// limit caps the demand at what the front axle can deliver; ESC's reference
-// yaw is itself clamped by `gripCap = MU_Y·G·1.05 / v`. So when the driver asks
-// for more than the tyres can give, three independent systems all answer "no"
-// and the car understeers off the road. That is correct vehicle dynamics and it
-// is the wrong answer for the level a first-time player meets.
-//
-// The reference this borrows from does not simulate tyre saturation at all: it
-// COMMANDS a yaw rate from an authored speed→authority table, damps the car's
-// yaw toward it, and drives lateral velocity to almost zero so the car tracks
-// its nose. That is why it is drivable on a keyboard. This is that idea added
-// as a LAYER on top of the real model rather than a replacement for it, and it
-// is gated entirely behind `AssistPreset.arcadeYaw`, which is 0 on Casual,
-// Sport and Simulation — those three are bit-for-bit unchanged.
-//
-// It is deliberately NOT a copy of the reference's numbers. Its stated targets
-// are ~8 m of radius at 30 km/h, 21 m at 80, 47 m at 140 and 85 m at 200, which
-// are 0.9 g, 2.4 g, 3.3 g and 3.7 g. A car that pulls 3.7 g is not a car, and
-// "on rails" is the opposite failure to the one being fixed and just as bad.
-// The table below settles at a MEASURED 1.82 / 1.91 / 1.97 g at 80 / 140 / 200
-// against 1.45 / 1.46 / 1.49 g without it — about a third more than the tyres
-// alone, not two and a half times. The honest consequence is that the
-// reference's high-speed radii are NOT matched and are not meant to be:
-// measured full-lock radii are 29 / 84 / 165 m against its 21 / 47 / 85.
-//
-// What that third buys, on the lap test with a deliberately mediocre driver
-// (`probe73 --tests=L`), is the complaint itself: clean coverage of the five
-// corners tighter than 300 m goes from 54.8% to 89.4%, corner departures from
-// 12 to 7, and the worst distance from the centreline anywhere on the circuit
-// from 11.3 m to 4.5 m. What it costs is on the OPEN road, where departures go
-// from 8 to 23 — brief edge-touches from a car that now answers a coarse
-// correction faster than a laggy driver can settle it. That trade was chosen
-// deliberately and the two halves are reported separately so it stays visible.
-//
-// And it is still a car (`probe73 --tests=P`): 4.4° of body roll cornering,
-// the handbrake still breaks it loose to 29°, braking is bit-identical.
-//
-// Two actuators, and both are needed:
-//
-//   1. a bounded yaw MOMENT toward the commanded rate. A moment is not limited
-//      by the tyres, which is the entire point — it is what beats the grip cap.
-//      It is a moment rather than a direct write to `angularVelocity` so the
-//      car keeps its yaw inertia and can still be fought.
-//   2. lateral-slide SUPPRESSION, a bounded force along the body lateral axis
-//      that removes most of whatever sideways velocity the car has. Rotation
-//      without this is just a car pointing into a corner while it slides wide.
-//      Its sign is taken from the measured `vLat` itself rather than authored,
-//      so it cannot be handed the wrong way round — see the note in
-//      `applyArcadeYaw`.
-
-/**
- * Yaw rate, rad/s, that a FULL steering command is worth at `v` m/s. Authored,
- * exactly like the reference's table.
- *
- * IT IS THE REFERENCE'S CURVE AT 0.80 OF ITS MAGNITUDE — the shape copied
- * exactly, the level scaled — and both halves of that were forced by a player
- * verdict on the previous table: "it still oversteers at low speed and
- * understeers at high speeds". They were right, and it was a curve-SHAPE
- * problem. The old table ran 1.25 / 0.95 / 0.50 / 0.30 at 30 / 80 / 140 / 200,
- * which is a 76% collapse over a range where the reference falls 45%:
- *
- *     km/h   old    reference   ratio to its own 30 km/h value
- *                               old      reference    here
- *       30   1.25      1.10     1.000      1.000      1.000
- *       80   0.95      1.05     0.760      0.955      0.955
- *      140   0.50      0.82     0.400      0.745      0.745
- *      200   0.30      0.65     0.240      0.591      0.591
- *
- * So the fix is not a new mechanism, it is this table with the reference's
- * ratios and a single scale chosen so the car is not the reference's 3.3 g at
- * 140. Measured full-lock radii (`probe73 --tests=D`), before → after, with the
- * reference's own target last:
- *
- *     km/h   before    after   reference
- *       30      5.5      5.5       8      UNCHANGED — see below, it is not this
- *                                         table's to fix
- *       80     29.1     30.4      21      slightly wider, and that IS the fix:
- *                                         the flat top of the reference's shape
- *      140     84.1     76.2      47      the "understeers at speed" half
- *      200    165.0    144.9      85      authority 0.336 → 0.383 rad/s
- *
- * THE LOW-SPEED HALF OF THE COMPLAINT IS NOT IN THIS TABLE, and an hour was
- * spent proving it before anything was changed. At 30 km/h and full lock the
- * car sits at δ = 40.9° of steer — its GEOMETRIC maximum — with 18.3° of front
- * slip against an axle that peaks at 10.7°. It pivots in 5.5 m because that is
- * the tightest circle the front geometry describes, not because the table asked
- * for it: the table asked for 1.25 rad/s and the tyres delivered 1.50. Lowering
- * the 30 km/h entry from 1.25 to 0.88 changed the measured radius by 0.0 m,
- * exactly as that reading predicts. The only lever that reaches it is the
- * DAMPING half of the layer, which is faded out below 14 m/s — and dropping
- * that fade to 6–14 m/s does calm it (5.5 → 6.2 m) at a cost the lap test would
- * not accept: three separate tables measured 48–50% of the circuit clean with
- * `ARCADE_DAMP_LO = 6` against 84–94% at 14, and none of the three completed a
- * lap. Whoever takes this on next should look at the low-speed steer lock
- * (`ARCADE_STEER_OPEN`, `steerCap`), not here.
- *
- * THE TOP OF THE TABLE IS WHERE THE LAP TEST STOPS BEING A GUIDE. It used to be
- * tapered hard on the evidence that a coarse, laggy driver limit-cycles against
- * high-speed authority, and the taper is what the player was feeling as
- * understeer. Undoing it costs `probe73 --tests=L`: corner-clean 89.4% → 79.1%,
- * worst excursion 4.5 → 8.2 m. That cost was NOT accepted on faith — it was
- * checked for monotonicity, and it is not monotonic, which is the single most
- * important thing recorded here:
- *
- *   · a table differing from the old one ONLY at 200 km/h, and only by 5%
- *     (165 → 157 m), scored 79.5% in the corners and STALLED the lap — worse
- *     than this table, which moves four times as much;
- *   · `casual`, which `verify74 --tests=INERT` proves is bit-identical to the
- *     car it has always been, scores 55.7% on the same test and also stalls;
- *   · across eight measured configurations the metric was bimodal — either
- *     ~83% with a completed lap or ~50% with the lap unfinished — with no
- *     ordering by authority at all.
- *
- * It is DETERMINISTIC (it reproduces to the bit, which is why it has been
- * trusted) but it is CHAOTIC in the physics: one bang-bang driver on one
- * circuit, where a single stuck-against-a-barrier event decides the number.
- * 89.4% was never a level to hold, it was one sample of a rough surface.
- *
- * `verify74 --tests=SWEEP` is the instrument that was built for exactly this —
- * a different control law, eight places around the circuit, six driver
- * qualities, and an off-road metric read off the tyre model's own surface with
- * no centreline in it — and it is what this table was finally judged on. Same
- * table before and after, novice:
- *
- *     eight places      onRoad%              corner%   off   edgeMax m   best of 8
- *       before      85.5 [34.9…96.6]           86.1    3.4      4.2         5
- *       after       89.4 [78.9…95.4]           85.9    3.8      4.5         6
- *
- *     six drivers       onRoad%              corner%   off   edgeMax m   best of 6
- *       before      86.9 [77.5…91.8]           56.8    4.8     11.3         5
- *       after       87.1 [81.8…90.5]           51.4    3.7     11.1         6
- *
- * The number that matters is the WORST place: 34.9% → 78.9%. The old table had
- * a segment it could not drive, and the reshape is what fixed it. Tune the top
- * of this table against `--tests=D` and that panel, and read `probe73
- * --tests=L` as one more driver rather than as the gate.
- */
+// ─────────────────────────────────────────── commanded yaw
+// Desired yaw rate (rad/s) at full input, indexed by speed (m/s). The three
+// assisted modes blend a bounded moment towards this rate with tyre forces.
+// A separate lateral force helps the velocity vector follow the nose. Both
+// fade out for deliberate slides and are disabled in reverse and mid-air.
 function arcadeYawAuthority(v: number): number {
   if (v <= 8.333) return lerp(0, 0.88, smoothstep(0.7, 8.333, v));
   if (v <= 22.222) return lerp(0.88, 0.84, (v - 8.333) / (22.222 - 8.333));
@@ -758,100 +595,21 @@ function arcadeYawAuthority(v: number): number {
   return lerp(0.52, 0.48, clamp((v - 55.556) / (69.4 - 55.556), 0, 1));
 }
 
-/**
- * Input shaping, and the reason a small input already changes direction
- * decisively. `|s|·0.48 + √|s|·0.52` is the reference's curve verbatim: at 25%
- * of travel it returns 38%, at 50% it returns 61%. On a keyboard the command is
- * a ramp from 0 to 1, so this is what removes the dead half-second in which the
- * old car "had not started turning yet".
- *
- * It is faded toward LINEAR with speed, which the reference does not do. The
- * two weights always sum to 1, so full lock is worth exactly the same at every
- * speed and the authority table above still means what it says — what changes
- * is only what a PARTIAL or BRIEF input is worth. At 200 km/h a quarter-second
- * tap gets through Input's ramp to about 0.63 of the available travel, and the
- * √ curve turns that into 0.71 of full authority; on a road whose median radius
- * is 1344 m that is a car that darts at every correction, and it showed up as
- * open-road departures in the lap test while the corners were fine. Linear at
- * speed, √ where turn-in matters.
- *
- * MEASURED AND REJECTED: bending the top end the other way, a third weight on
- * |s|² so that a twitch at 200 km/h is worth less than proportional while a
- * committed input still gets everything the table promises. It reads as the
- * obvious answer to "the coarse driver limit-cycles on the straights" and it
- * is not: at `V0 = 25` the |s|² weight is already 0.32 by 140 km/h, which is
- * corner speed on this circuit, and it took 17% off turn-in exactly where the
- * complaint lives. `--tests=L` went 48.2% → 64.7% clean overall but the five
- * tight corners went 69.3% → 43.8% and the worst excursion 9.6 m → 34.4 m.
- * If it is tried again it must be on its OWN speed band starting above 150
- * km/h, not on this one.
- */
-const ARCADE_SHAPE_SQRT_LO = 0.52;
-const ARCADE_SHAPE_SQRT_HI = 0.15;
-const ARCADE_SHAPE_V0 = 25;
-const ARCADE_SHAPE_V1 = 50;
 /** Yaw moment gain, N·m per (rad/s of error × kg·m² of yaw inertia). */
 const ARCADE_YAW_RESPONSE = 12;
 /** …and its ceiling, N·m. 22 kN·m is ~9 rad/s² — brisk, and bounded. */
 const ARCADE_YAW_MAX = 22000;
-/**
- * The DAMPING half — the moment acting to REDUCE a rotation the driver is no
- * longer asking for — is faded out below the speed at which the tyres out-turn
- * the authority table, so a car-park manoeuvre keeps the 3.1 m radius its tyres
- * actually deliver instead of being held to the table's rate.
- *
- * Above that band it runs at FULL gain, and that was measured, not assumed. It
- * was first shipped at half gain on the reasoning that damping hard would make
- * a released key snap the car straight and read as a rail. It did the opposite:
- * a car that keeps rotating after the driver has stopped asking overshoots, and
- * with a coarse driver that has a fifth of a second of lag it limit-cycles. Half
- * gain scored 86.9% of the circuit clean with 56 departures; full gain scored
- * 91.3% with 34, holding a tighter line on every measure (mean offset 1.65 m →
- * 1.31 m, worst 10.4 m → 7.8 m). The "rail" worry was real but it is answered
- * by `probe73 --tests=P`, not by detuning the tracking: at full gain the
- * handbrake still breaks the car loose to 29°.
- *
- * THE BAND MOVED DOWN, 14–20 m/s → 6–14, and that is the actual fix for "it
- * oversteers at low speed". With the fade starting at 14 m/s there was NO
- * damping at all at 30 km/h, so the authority table was simply not the binding
- * constraint down there — the front tyres were, at 18° of slip and 40° of lock,
- * and the car pivoted in 5.5 m while the table asked for 6.7. Rewriting the
- * table's bottom entry could never have changed that; only letting the damping
- * half reach 30 km/h could, and it does: 5.5 m → 7.2 m, which is between the
- * old car and the reference's 8 m target.
- *
- * 6 m/s is the floor because that is where the tyres' own radius is genuinely
- * better than anything the table can express: at 12 km/h (3.3 m/s) the fade is
- * still fully out and the car keeps its measured 3.1 m car-park radius.
- */
-const ARCADE_DAMP_LO = 14;
-const ARCADE_DAMP_HI = 20;
-/**
- * Fraction of the car's natural sideways slide that SURVIVES the suppression.
- * 0 would be the reference's answer and would be glued; 1 is no layer at all.
- * 0.35 leaves about 1.7° of body slip at 140 km/h while the removed 65% is what
- * supplies the extra centripetal force — visible, and not sloppy.
- */
-const ARCADE_SLIP_KEEP = 0.35;
+// Fade the damping of existing rotation near parking speeds.
+const ARCADE_DAMP_LO = 3;
+const ARCADE_DAMP_HI = 12;
+// Fraction of lateral velocity left alone with maximum support.
+const ARCADE_SLIP_KEEP = 0.14;
 /** Rate the surviving slide is pulled to, 1/s. */
 const ARCADE_SLIP_RESPONSE = 9;
-/**
- * …and faded in over this speed band, because at parking speed it COSTS
- * agility. Measured: suppressing the slide at 30 km/h took the full-lock radius
- * from 5.5 m to 6.5 m, not by opposing the turn directly but by removing the
- * slip angle that `driftIntent` reads, which withdrew the counter-steer lock
- * boost and left the rack at 30.8° instead of 42.2°. Below a walking-pace
- * corner there is nothing to fix anyway — the tyres out-turn the authority
- * table down there by a factor of two.
- */
-const ARCADE_SLIP_LO = 7;
-const ARCADE_SLIP_HI = 15;
-/**
- * Ceiling on the phantom lateral force, in g. This is the number that decides
- * how far past the tyres the layer can go: the tyres give ~1.4 g on this level,
- * so 1.0 puts the hard ceiling at ~2.4 g against a table that asks for ~2.1.
- * Raising it past ~1.2 is where the car stops reading as a car.
- */
+// Preserve the natural turning circle below parking speeds.
+const ARCADE_SLIP_LO = 4;
+const ARCADE_SLIP_HI = 12;
+// Maximum lateral acceleration from the yaw assistance alone, in g.
 const ARCADE_SLIP_MAX_G = 1.0;
 /**
  * How much of the layer a deliberate slide stands down, 0..1. Novice's
@@ -860,35 +618,18 @@ const ARCADE_SLIP_MAX_G = 1.0;
  * overridden by the handbrake is a rail by definition.
  */
 const ARCADE_PROVOKE = 0.8;
-/**
- * The understeer limit is opened by this much on an arcade level. Not to buy a
- * tighter line — the layer buys that — but so the front tyres do more of the
- * work and the phantom force does less: with the rack still clamped to 3.8° at
- * 140 km/h the axles contribute almost nothing and every newton of cornering
- * would be synthetic. Bounded, and the front slip angle it produces is reported
- * by `probe73 --tests=D` against the axle's 10.7° peak.
- *
- * 1.45 was measured first and is too much: it took the front slip angle at
- * 80 km/h to 10.02°, i.e. onto the peak, which is where the response stops
- * being linear and the level starts buying its radius with the understeer it
- * exists to remove. 1.25 keeps the fronts inside their working range at every
- * test speed. This is the same trap the `understeerLimit` note warns about,
- * met from the other side.
- */
+// Let the front tyres carry their share of an assisted turn. Test against
+// front slip and path radius together with tools/probe73.mjs --tests=D.
 const ARCADE_STEER_OPEN = 1.25;
 /** Below this the car manoeuvres on its tyres alone — pit-lane feel is untouched. */
-const ARCADE_MIN_SPEED = 2;
+const ARCADE_MIN_SPEED = 8.5;
 
 // ───────────────────────────────────────────────────────── assists
 //
-// Four named presets, switched live through `setAssistLevel`. Almost every
-// number here scales an assist, the steering rate limit or the speed-sensitive
-// steering cap, and none of those touches the tyre model, the drivetrain or the
-// suspension — Casual, Sport and Simulation really are the same car with
-// different electronics. The two exceptions are `gripBoost` and `gripBiasR`,
-// which do reach the tyres; both are inert (1 and 0) on all three of those.
+// The assists and the physical steering rack read the same active preset.
+// Only Novice and Casual increase grip or favour the rear axle.
 
-export type AssistLevel = 'novice' | 'casual' | 'sport' | 'simulation';
+export type { AssistLevel } from '../core/assists';
 
 interface AssistPreset {
   /** Master switches. */
@@ -905,34 +646,17 @@ interface AssistPreset {
   readonly escGain: number;
   readonly escMaxTorque: number;
   readonly escDeadband: number;
-  /**
-   * Direct stability yaw moment, N·m per rad/s of yaw error, and its ceiling.
-   * Braking one wheel is a weak tool once the car is properly sideways; a
-   * bounded yaw moment is what actually makes a spin hard to provoke. Zero on
-   * anything but Casual.
-   */
+  /** Body slip in radians allowed before the stability controller acts. */
+  readonly slipAngle: number;
+  /** Stability moment in N·m per rad/s of yaw error, then the ceiling in N·m. */
   readonly escYawGain: number;
   readonly escYawMax: number;
-  /**
-   * How completely a deliberate slide stands the assists down, 0..1. At 1 the
-   * driver owns the car once `driftIntent` is up (Sport/Simulation); at 0.15
-   * the electronics keep most of their authority however hard you provoke them.
-   */
+  /** Fractions of control released for power slides and handbrake entries. */
   readonly driftRelease: number;
-  /**
-   * How far the HANDBRAKE alone stands the electronics down, 0..1 — the slide
-   * license. `driftRelease` answers "does a slide the car has already developed
-   * survive the assists"; this one answers "may the driver deliberately start
-   * one". Kept separate so Novice and Casual stay nearly impossible to spin
-   * with steering and throttle alone — the two inputs a beginner uses by
-   * accident — while the handbrake, which nobody pulls at speed by accident,
-   * remains a real invitation to rotate. Applied through `hbIntent`, which
-   * lingers for ~0.7 s after release so the slide can develop before the
-   * electronics re-arm; `driftIntent`'s own slow disarm carries it from there.
-   */
   readonly handbrakeRelease: number;
-  /** Rack rate multiplier, and the extra rate granted when returning to centre. */
+  /** Rack rate, attenuation of excess steering and return-to-centre rate. */
   readonly steerRate: number;
+  readonly steerDamping: number;
   readonly centreRate: number;
   /** Multiplier on the speed-sensitive lock's high-speed asymptote. */
   readonly steerCap: number;
@@ -955,263 +679,72 @@ interface AssistPreset {
    * kerbs sample at or above 1, so the floor never binds there on any level.
    */
   readonly gripFloor: number;
-  /**
-   * Multiplier on tyre grip, and on the understeer limit's own force budget so
-   * the two stay consistent. 1 on every level that models a real car.
-   *
-   * This is the only honest way to reduce the "it will not turn at speed"
-   * complaint. The understeer limit caps the steer demand at
-   * delta = mu*g*limit*(L + K*v^2)/v^2, which falls as 1/v^2 — that is correct
-   * vehicle dynamics, and raising `understeerLimit` past 1 does not buy a
-   * tighter line, it just saturates the front axle and gives REAL understeer.
-   * Raising grip raises the achievable lateral acceleration itself, so the limit
-   * opens and the car actually follows the extra lock.
-   */
+  /** Scale both tyre forces and usable steering lock, then bias the rear. */
   readonly gripBoost: number;
-  /**
-   * REAR grip bias: the rear axle's tyre grip is `gripBoost·(1 + gripBiasR)`
-   * while the front stays at `gripBoost`. 0 on every level that models a real
-   * car, so those levels are bit-for-bit unchanged (`x·(1 + 0)` is exactly `x`).
-   *
-   * This is the lever that decides WHICH END LETS GO FIRST, which is a different
-   * question from how much grip there is, and it is the classic answer to a car
-   * that oversteers: give the rear axle more to give. It works on both failure
-   * modes a beginner meets — the rear saturating longitudinally under power, and
-   * the rear unloading on a lift — because both are the rear running out of
-   * friction while the front still has some.
-   *
-   * Deliberately ONE-SIDED. Taking grip off the front instead would tighten
-   * `understeerLimit`'s own force budget (`aMax` is a front-axle number) and hand
-   * back the very lock the level exists to provide, so the front keeps exactly
-   * the grip it had and only the rear moves.
-   *
-   * Measured on the skidpad (probe68), sweeping it alone at gripBoost 1.24:
-   *
-   *     gripBiasR   power-on peak drift °   panic-flick °   40 m/s radius m
-   *       0.10             4.10                 4.43            105.7
-   *       0.18             3.53                 4.24            107.3
-   *       0.26             3.21                 4.12            108.4
-   *       0.34             3.50                 4.04            109.1
-   *
-   * It stops paying at about 0.26 and turns back on itself by 0.34 — past that
-   * the car is simply understeering, which is the failure at the other end. The
-   * price is the radius column: every point of rear bias is a point of steady-
-   * state understeer, and the level buys it back with `gripBoost`.
-   */
   readonly gripBiasR: number;
-  /**
-   * COMMANDED-YAW LAYER, 0..1. 0 on every level that derives its yaw from tyre
-   * forces alone, which is Casual, Sport and Simulation — and 0 means the code
-   * returns before it touches anything, so those three are bit-for-bit the car
-   * they were. See the block above `arcadeYawAuthority` for what it does and
-   * why the reference's radii are deliberately not matched.
-   *
-   * It scales the two ACTUATORS (the yaw moment and the slide suppression), not
-   * the commanded rate: at 0.5 the layer pulls half as hard toward the same
-   * target rather than aiming at half of it, which is the meaning that makes a
-   * partial value useful for tuning.
-   */
+  /** Yaw moment and lateral force strength (0..1), then high-speed target scale. */
   readonly arcadeYaw: number;
-  /**
-   * How far ESC's reference-yaw ceiling is raised toward what the commanded-yaw
-   * layer is entitled to ask for at this speed, 0..1. See the long note at
-   * `gripCap` in `updateBrakes`: at 0 the ceiling is the physical grip cap and
-   * ESC brakes the outer front wheel through every corner a commanded-yaw level
-   * makes; at 1 it never fights the layer at all and the level loses a yaw
-   * damper the layer's own tracking does not fully replace.
-   *
-   * It has no effect whatever unless `arcadeYaw > 0`, and on the three levels
-   * where that is 0 the ceiling expression is `gripCap` unchanged — same
-   * expression, same rounding — so they stay bit-identical.
-   */
-  readonly escArcadeCeil: number;
-  /**
-   * A SECOND multiplier on `arcadeYawAuthority`, faded in over 80 → 140 km/h so
-   * it touches only the top of the curve. It exists because the two ends of the
-   * table fail in different columns of `probe73 --tests=L` — the bottom end
-   * shows up as `off:corner`, the top as `off:open` — and a single uniform
-   * scale cannot be swept against both at once. `--set=novice".arcadeAuthHi=0.8`
-   * is the A/B that separates them.
-   */
   readonly arcadeAuthHi: number;
-  /**
-   * LOW-SPEED LOCK TRIM, 0..1 — the answer to "it oversteers at low speed".
-   *
-   * The car has more geometric lock at low speed than its front tyres can use.
-   * Measured at 30 km/h and full lock (verify74 --tests=RADIUS): the rack sits
-   * at its geometric maximum of 40.9° and the front axle is carrying 18.3° of
-   * slip against a peak of 10.7°. That axle is not gripping, it is SCRUBBING —
-   * past the peak of the Magic Formula a tyre gives back force as you ask for
-   * more, and it does so non-monotonically, so the front end both washes out
-   * and snaps back as the load moves. A player reads that as the car rotating
-   * unpredictably, i.e. as oversteer, and it is; the mechanism is just at the
-   * other end of the car from where the word points.
-   *
-   * The lever is the LOCK, not the commanded-yaw table. That was measured
-   * rather than assumed: dropping the table's 30 km/h entry from 1.25 to
-   * 0.88 rad/s moved the achieved radius by 0.0 m, and with the whole arcade
-   * layer switched off the radius is still 5.5 m. The tyres set that circle.
-   *
-   * So this scales a trim that is subtracted from the speed-sensitive lock and
-   * driven by the front axle's OWN slip error — `peakAlpha`, the slip at which
-   * the lateral Magic Formula actually peaks at this wheel's current load,
-   * grip and surface, recomputed every step from the same numbers the tyre
-   * force is. There is no target angle written down anywhere: retune the tyre
-   * model, change `gripBoost`, drive onto grass, and the limit follows. It is
-   * an integrator, so it converges to "front axle exactly at its peak" instead
-   * of settling short of it the way a proportional trim would.
-   *
-   * 0 on Casual, Sport and Simulation — and 0 skips the whole block, so those
-   * three levels evaluate the identical expression for `maxSteer` they always
-   * did and are bit-for-bit unchanged.
-   */
+  /** Enable front-axle slip feedback at full lock below 50 km/h. */
   readonly lowSpeedSlipCap: number;
 }
 
 const ASSIST_PRESETS: Readonly<Record<AssistLevel, AssistPreset>> = {
-  /**
-   * DEFAULT, and the level a first-time player actually meets. Casual was still
-   * losing people on two specific complaints, and they pull in opposite
-   * directions, which is why this is a preset and not a tweak to Casual:
-   *
-   *   "it understeers at high speed"  — the understeer limit collapses the
-   *     usable steer angle as 1/v^2. Correct for a real car, miserable for a
-   *     beginner. Answered with grip (gripBoost, so the limit's own force
-   *     budget rises with it) and a higher speed-sensitive lock (steerCap 0.92
-   *     against Casual's 0.75), NOT by letting the driver ask past the front
-   *     axle — that would give real understeer and a worse car.
-   *
-   *   "it oversteers when I accelerate too hard" — power oversteer. Answered at
-   *     the source: TC intervenes at 4.5% driven slip instead of 6%, with half
-   *     again the gain and a deeper cut, powerTrim takes 85% of drive torque at
-   *     a full power-on slide, and the stability yaw moment is ~55% stronger.
-   *
-   * driftRelease is 0.05: the electronics keep essentially all their authority
-   * however hard the car is provoked. That is the point of this level — a player
-   * who cannot yet catch a slide should not be able to start one.
-   *
-   * ── PASS 06: make the CAR forgiving, not the steering ─────────────────────
-   * A lane-keeping assist was removed on the player's instruction ("no
-   * artificial steering intervention that fights the player"), and the brief
-   * that replaced it was: the car itself should resist both failure modes.
-   * `gripBoost` 1.18 → 1.26 and `gripBiasR` 0 → 0.22 are that answer. All
-   * numbers from `tools/probe68.mjs` — a flat skidpad, fixed 120 Hz stepping,
-   * game loop paused, every trial repeated with the level order reversed and
-   * the car deliberately wrecked in between, and every repeat returning the
-   * identical value:
-   *
-   *                                        before   after    casual
-   *   steady 40 m/s full lock, lateral g    1.373   1.410     1.154
-   *     …and the radius it turns, metres    107.3   106.0     129.6
-   *   power-on mid-corner, peak drift °      5.80    3.39     17.05
-   *     …the part the throttle step added    3.96    2.31     15.72
-   *   speed 15→45 m/s at steer 0.7, drift °  2.57    2.10     18.43
-   *   panic flick at 35 m/s, drift in/out °  4.69/   4.22/     4.01/
-   *                                          4.32    3.87      3.35
-   *   lift-off + 45% brake, peak drift °    12.18   13.13     11.61
-   *   response: key to 0.3 g / to 90% lock  0.183/  0.183/    0.300/
-   *     (through Input's real filter), s     0.225   0.225     0.350
-   *
-   * So it turns TIGHTER than it did (the high-speed understeer fix is improved,
-   * not spent), power oversteer is down 42%, and the two ways a beginner
-   * provokes a slide with the steering — carrying speed in, and flicking it —
-   * are down 18% and 10%. Response is bit-identical: `gripBiasR` cannot touch
-   * it, because it changes what the REAR tyres can do and the rack is upstream
-   * of all of it.
-   *
-   * WHAT IT COST, and it is the honest half of the trade: a lift-and-brake
-   * mid-corner rotates 8% further (12.18° → 13.13°), because the car is now
-   * cornering at 1.397 g instead of 1.355 g when the driver lifts and there is
-   * simply more to give up. It is still not a spin — peak yaw 0.62 rad/s, and
-   * the angle is already falling by the end of the step — and per unit of
-   * cornering load it rotates 10% LESS than Casual does. Neither ESC lever
-   * touches it: escYawGain 6000→9000 moved the peak from 12.86° to 12.98°, and
-   * escGain 11000→15000 to 12.93°, i.e. nothing. Steady-state body slip also
-   * drops from 2.59° to 1.97° at 20 m/s, which is what a rear grip bias IS; it
-   * is the closest thing here to the "numb" risk and it was kept to ~24%.
-   *
-   * NOTE — a lever that was measured and rejected. Softening the lateral tyre's
-   * Magic-Formula shape factor C_Y on this level (a wider, flatter peak, so the
-   * limit arrives as a push rather than a snap) is the obvious third move and it
-   * is WRONG for this car. C_Y 1.42 → 1.26 changed power-on peak drift from
-   * 4.42° to 4.52° and lift-off from 11.74° to 12.00° — the wrong way — while
-   * costing 1.3% of lateral g. The reason is that nothing on this level ever
-   * REACHES the post-peak region: the understeer limit caps the demand at the
-   * front axle's peak, and measured at full lock the front runs at 6.6–8.6° of
-   * slip against a 10.7° peak — 9.4° even on a low-grip surface with the demand
-   * budgeted for dry tarmac. All a softer C does is thin the 4–9° mid-range the
-   * axles actually live in, which takes grip off the rear. Do not re-add it
-   * without first showing an axle past its peak.
-   */
   novice: {
     tc: true, abs: true, esc: true,
     tcSlip: 0.045, tcSlipDrift: 0.50, tcGain: 6.0, tcMaxCut: 0.95,
-    escGain: 11000, escMaxTorque: 2000, escDeadband: 0.04,
+    escGain: 11000, escMaxTorque: 2000, escDeadband: 0.055, slipAngle: 0.065,
     escYawGain: 6000, escYawMax: 4800,
     driftRelease: 0.05,
     handbrakeRelease: 0.85,
-    steerRate: 0.98, centreRate: 2.8, steerCap: 0.92,
+    steerDamping: 0.975, steerRate: 0.98, centreRate: 2.8, steerCap: 0.92,
     understeerLimit: 1.0, powerTrim: 0.85, gripFloor: 0.9, gripBoost: 1.26,
     gripBiasR: 0.22,
     arcadeYaw: 1,
-    escArcadeCeil: 0,
-    arcadeAuthHi: 1,
+    arcadeAuthHi: 0.72,
     lowSpeedSlipCap: 1,
   },
-  /**
-   * The old default. A first-time player on a keyboard has digital steering and no
-   * analogue throttle; this is the level that has to be playable with that.
-   * It must be very hard to spin, and it is: the understeer limit caps the steer
-   * demand at 3.9° of road wheel at 30 m/s (against 18° of available lock), the
-   * stability moment answers any residual yaw error, and power oversteer is
-   * trimmed at the source.
-   */
   casual: {
     tc: true, abs: true, esc: true,
     tcSlip: 0.06, tcSlipDrift: 0.50, tcGain: 4.2, tcMaxCut: 0.92,
-    escGain: 9000, escMaxTorque: 1500, escDeadband: 0.06,
+    escGain: 9000, escMaxTorque: 1500, escDeadband: 0.07, slipAngle: 0.078,
     escYawGain: 5200, escYawMax: 4200,
     driftRelease: 0.15,
     handbrakeRelease: 0.9,
-    steerRate: 0.62, centreRate: 2.4, steerCap: 0.75,
-    understeerLimit: 0.95, powerTrim: 0.62, gripFloor: 0.75, gripBoost: 1,
-    gripBiasR: 0,
-    arcadeYaw: 0,
-    escArcadeCeil: 0,
-    arcadeAuthHi: 1,
+    steerDamping: 0.97, steerRate: 1.0, centreRate: 1.9, steerCap: 0.92,
+    understeerLimit: 1.05, powerTrim: 0.78, gripFloor: 0.75, gripBoost: 1.07,
+    gripBiasR: 0.10,
+    arcadeYaw: 0.38,
+    arcadeAuthHi: 0.7,
     lowSpeedSlipCap: 0,
   },
-  /** The handling this file has always had, mild TC/ESC — drifts catchable. */
   sport: {
     tc: true, abs: true, esc: true,
-    tcSlip: 0.13, tcSlipDrift: 0.55, tcGain: 2.2, tcMaxCut: 0.85,
-    escGain: 5200, escMaxTorque: 900, escDeadband: 0.14,
-    escYawGain: 0, escYawMax: 0,
-    driftRelease: 1, handbrakeRelease: 1, steerRate: 1, centreRate: 1, steerCap: 1,
-    understeerLimit: 0, powerTrim: 0, gripFloor: 0, gripBoost: 1,
+    tcSlip: 0.082, tcSlipDrift: 0.55, tcGain: 4.3, tcMaxCut: 0.89,
+    escGain: 5200, escMaxTorque: 900, escDeadband: 0.12, slipAngle: 0.109,
+    escYawGain: 4800, escYawMax: 3600,
+    driftRelease: 0.28, handbrakeRelease: 1, steerDamping: 0.96, steerRate: 1.08, centreRate: 1.6, steerCap: 1,
+    understeerLimit: 1.27, powerTrim: 0.64, gripFloor: 0, gripBoost: 1,
     gripBiasR: 0,
-    arcadeYaw: 0,
-    escArcadeCeil: 0,
-    arcadeAuthHi: 1,
+    arcadeYaw: 0.28,
+    arcadeAuthHi: 0.72,
     lowSpeedSlipCap: 0,
   },
   /** Assists off. 600 hp, rear wheels, and the driver's own reflexes. */
   simulation: {
     tc: false, abs: false, esc: false,
     tcSlip: 0.13, tcSlipDrift: 0.55, tcGain: 0, tcMaxCut: 0,
-    escGain: 0, escMaxTorque: 0, escDeadband: 0.14,
+    escGain: 0, escMaxTorque: 0, escDeadband: 0.12, slipAngle: 0.125,
     escYawGain: 0, escYawMax: 0,
-    driftRelease: 1, handbrakeRelease: 1, steerRate: 1.12, centreRate: 1, steerCap: 1,
+    driftRelease: 1, handbrakeRelease: 1, steerDamping: 0, steerRate: 1.12, centreRate: 1, steerCap: 1,
     understeerLimit: 0, powerTrim: 0, gripFloor: 0, gripBoost: 1,
     gripBiasR: 0,
     arcadeYaw: 0,
-    escArcadeCeil: 0,
     arcadeAuthHi: 1,
     lowSpeedSlipCap: 0,
   },
 };
 
-const ABS_SLIP = 0.2;
 const UNDERSTEER_GRADIENT = 0.0022;
 /** Launch-clutch traction trim: depth of cut and the slip excess that reaches it. */
 const LAUNCH_TC_DEPTH = 0.75;
@@ -1846,6 +1379,7 @@ export class VehiclePhysics implements IVehiclePhysics {
   private readonly driveT = new Float64Array(4);
   private readonly brakeT = new Float64Array(4);
   private readonly absMul = new Float64Array(4);
+  private readonly brakeCapacity = new Float64Array(4);
   private readonly grip = new Float64Array(4);
   private readonly sDrag = new Float64Array(4);
   private readonly sRough = new Float64Array(4);
@@ -1871,28 +1405,13 @@ export class VehiclePhysics implements IVehiclePhysics {
 
   // ── steering / assist state ───────────────────────────────────────────
   private steerAngle = 0;
-  private steerVel = 0;
+  private readonly steerRoad = mkRoadSample();
   private tcCut = 0;
   /** Worst driven-wheel slip beyond the TC threshold, from the previous step. */
   private driveSlipExcess = 0;
   private driftIntent = 0;
-  /**
-   * Latched handbrake intent, 0..1 — rises in ~70 ms while the lever is held,
-   * decays at 1.5/s after release so the electronics stay stood down through
-   * the second in which the slide the driver just asked for actually develops.
-   * Consumed via `A.handbrakeRelease` in ESC, TC and the arcade layer.
-   */
+  /** Lever input lingers briefly, then only a powered slide renews the release. */
   private hbIntent = 0;
-  /**
-   * The slide license itself: granted by `hbIntent`, and once granted it RENEWS
-   * while the slide it started is still live (`driftIntent` high). Without the
-   * renewal the license expires ~0.7 s after the lever is released while the
-   * car is still sideways, TC pinches the sustaining throttle out, and every
-   * handbrake entry decays into a straight line — measured on the drift-shot
-   * harness: 19° mid-entry, 1° by the shutter. Expires on its own the moment
-   * the slide ends, because `min(license, driftIntent)` follows driftIntent
-   * down its 2.2/s disarm.
-   */
   private slideLicense = 0;
   /** Sign of the slide the assists are currently standing down for: −1, 0, +1. */
   private driftSign = 0;
@@ -1923,6 +1442,7 @@ export class VehiclePhysics implements IVehiclePhysics {
   private accelBody = new THREE.Vector3();
   private gsample: SurfaceSample = createSurfaceSample();
   private roadSample: RoadSample = mkRoadSample();
+  readonly cornerAssist = new CornerAssist(mkRoadSample());
   /** Road frame re-sampled at the *query point's* own arc length. */
   private wheelRoad: RoadSample = mkRoadSample();
   /**
@@ -1962,8 +1482,8 @@ export class VehiclePhysics implements IVehiclePhysics {
   private readonly holdQuat = new THREE.Quaternion();
   private holdValid = false;
   // ── assists ───────────────────────────────────────────────────────────
-  private _assistLevel: AssistLevel = 'casual';
-  private A: AssistPreset = ASSIST_PRESETS.casual;
+  private _assistLevel: AssistLevel = ASSIST_DEFAULT;
+  private A: AssistPreset = ASSIST_PRESETS[ASSIST_DEFAULT];
   /** Stability yaw moment computed by the ESC, applied during force accumulation. */
   private escYaw = 0;
 
@@ -2051,6 +1571,7 @@ export class VehiclePhysics implements IVehiclePhysics {
       this.normal.push(new THREE.Vector3(0, 1, 0));
       this.strutTop.push(new THREE.Vector3());
       this.absMul[i] = 1;
+      this.brakeCapacity[i] = 0;
       this.grip[i] = 1;
       this.sDrag[i] = 1;
     }
@@ -2072,19 +1593,14 @@ export class VehiclePhysics implements IVehiclePhysics {
     return this._assistLevel;
   }
 
-  /**
-   * Switch assist preset live. Allocation-free and safe at any point in the
-   * frame: it swaps which record `step` reads and lets the existing damped
-   * assist states (tcCut, absMul, driftIntent) converge to the new authority
-   * over their own time constants, so there is no discontinuity in the car.
-   * An unrecognised level is ignored rather than throwing, and the stored level
-   * is what `assistLevel` reports — the HUD reads it back to confirm.
-   */
+  /** Clear all controller outputs on a live change, preserving the car's pose and speed. */
   setAssistLevel(level: AssistLevel): void {
-    const preset = ASSIST_PRESETS[level];
-    if (!preset) return;
+    if (!Object.hasOwn(ASSIST_PRESETS, level)) return;
     this._assistLevel = level;
-    this.A = preset;
+    this.A = ASSIST_PRESETS[level];
+    this.tcCut = this.driveSlipExcess = this.escYaw = this.slipLockTrim = 0;
+    this.absMul.fill(1);
+    this.cornerAssist.reset();
     this.applyPresetTyres();
   }
 
@@ -2177,28 +1693,44 @@ export class VehiclePhysics implements IVehiclePhysics {
       brake = input.throttle;
     }
     const handbrake = clamp(input.handbrake, 0, 1);
+    const level = this.assistLevel;
+    // On the two automatic presets, brake taps should still slow the car
+    // while the player holds the accelerator. Leave the grid launch alone.
+    if (!holding && (level === 'novice' || level === 'casual')) {
+      throttle *= 1 - smoothstep(0.08, 0.7, brake);
+    }
 
     // ── THE handedness conversion, and the only one in the file ──────────
     // `InputState.steer` is RIGHT-positive by the frozen contract; everything
     // inside this class works in +Y-rotation space, where positive carries the
     // nose toward local +X — which is the visual LEFT. See the header block.
-    const steerCmd = YAW_TO_RIGHT * clamp(input.steer, -1, 1);
+    const steer = YAW_TO_RIGHT * clamp(input.steer, -1, 1);
+    this.updateDriftIntent(dt, steer, driftAngle, handbrake, throttle);
+    const steerCmd = steer * this.correctionGain(steer, vFwd, driftAngle, handbrake);
 
-    this.updateDriftIntent(dt, steerCmd, driftAngle, handbrake, throttle);
-    // The slide license also stands the REAR GRIP BIAS down (Novice only —
-    // every other level has gripBiasR 0 and skips this). The bias exists to
-    // make the rear axle the one that never lets go, which is exactly right
-    // until the driver pulls the handbrake and exactly wrong after: with it in
-    // force a provoked slide self-straightens to ~4° however far the
-    // electronics stand down — measured on the drift harness. Two float writes
-    // per step, and with the license at 0 the value written is bit-identical
-    // to what applyPresetTyres baked.
+    // Keep driver pedals authoritative for gear selection and deliberate
+    // slides. Only forward, grounded driving on the circuit gets a preview.
+    const aid = this.cornerAssist;
+    const here = this.roadSample;
+    if (level !== 'simulation' && this.roadValid && !holding && !this.reverseMode &&
+        vFwd > 6 && !t.airborne && handbrake < 0.02 && this.slideLicense < 0.15 &&
+        this.ctx.race?.state.phase !== 'finished' && _up.y > 0.6 &&
+        _fwd.dot(here.tangent) > 0.6 &&
+        Math.abs(_v1.copy(this.position).sub(here.position).dot(here.right)) < here.halfWidth) {
+      const wet = Math.max(rain, this.ctx.road.surfaceWetness ?? 0, (this.sWet[0] + this.sWet[1]) * 0.5);
+      aid.update(dt, level, this.ctx.road, here, this.roadS, speedAbs, clamp(wet, 0, 1));
+      throttle *= aid.throttleScale;
+      brake = Math.max(brake, aid.brake);
+    } else {
+      aid.reset();
+    }
+    // Let a deliberate handbrake entry break the extra rear grip.
     if (this.A.gripBiasR > 0) {
       const rearG = this.A.gripBoost * (1 + this.A.gripBiasR * (1 - this.slideLicense));
       this.axleGrip[2] = rearG;
       this.axleGrip[3] = rearG;
     }
-    this.updateSteering(dt, steerCmd, speedAbs);
+    this.updateSteering(dt, steerCmd, speedAbs, rain);
     this.updateSuspension(dt);
     this.updateAntiRoll();
 
@@ -2222,17 +1754,10 @@ export class VehiclePhysics implements IVehiclePhysics {
     // the slide the lock just started.
     const engineTorque = this.updateDrivetrain(
       dt, throttle, holding ? 1 : Math.max(input.clutch, handbrake), speedAbs);
-    this.updateBrakes(dt, holding ? 1 : brake, handbrake, speedAbs, holding ? 0 : throttle);
+    this.updateBrakes(dt, holding ? 1 : brake, handbrake, speedAbs, holding ? 0 : throttle, driftAngle);
     if (this.A.tc) this.applyTractionControl(dt, throttle, driftAngle);
-    else {
-      // Release the cut on its own time constant rather than dropping it, so
-      // switching to Simulation mid-corner hands the torque back smoothly, and
-      // clear the slip signal the launch clutch reads so it cannot go stale.
-      this.tcCut = damp(this.tcCut, 0, 11, dt);
-      this.driveSlipExcess = 0;
-    }
 
-    // ── force accumulation ────────────────────────────────────────────
+    // Accumulate forces after resolving controls and brake torques.
     this.forceAccum.set(0, -MASS * G, 0);
     this.torqueAccum.set(0, 0, 0);
     this.impactAccum = 0;
@@ -2835,13 +2360,38 @@ export class VehiclePhysics implements IVehiclePhysics {
   // ═════════════════════════════════════════════════ steering
 
   /**
-   * `steerIn` here is the steering command in +Y-ROTATION space (already through
-   * YAW_TO_RIGHT), which is the same space as `driftAngle` — that is the whole
-   * point of converting once in `step`. Comparing a right-positive input against
-   * a +Y-space drift angle, as this used to, inverted every countersteer test in
-   * the file: the assists stood down when the driver steered INTO the slide and
-   * fought them when they tried to catch it.
+   * Soften a held turn once its projected direction crosses the upcoming
+   * tangent. Blend toward actual travel so a sliding car can keep turning
+   * even when its nose has already rotated. No centring target, direction
+   * change or steering input is generated here.
    */
+  private correctionGain(steer: number, forward: number, beta: number, handbrake: number): number {
+    const strength = this.A.steerDamping;
+    if (steer === 0 || strength === 0 || !this.roadValid || forward < ARCADE_MIN_SPEED ||
+        handbrake > 0.04 || this.slideLicense > 0.1) return 1;
+    const here = this.roadSample;
+    if (_fwd.dot(here.tangent) < 0.7) return 1;
+    const lat = _v1.copy(this.position).sub(here.position).dot(here.right);
+    const onRoad = 1 - smoothstep(here.halfWidth, here.halfWidth + 3, Math.abs(lat));
+    const grip = 1 - smoothstep(0.13, 0.24, Math.abs(beta));
+    if (onRoad === 0 || grip === 0) return 1;
+    const sign = Math.sign(steer);
+    const preview = forward * 0.28;
+    this.ctx.road.sampleAt(this.roadS + preview, this.steerRoad);
+    const ahead = this.steerRoad.tangent.dot(here.right);
+    const course = this.velocity.dot(here.right) / forward;
+    const angle = lerp(_fwd.dot(here.right), course, 0.8) - 0.24 * this.angularVelocity.y;
+    const overshoot = -sign * (angle - ahead);
+    // A lateral speed budget keeps a deliberate lane change accessible
+    // at town speeds without twitchiness at the end of a long straight.
+    const laneChange = clamp(2.85 / forward, 0.056, 0.24);
+    const tolerance = lerp(laneChange, 0.056, smoothstep(0, 0.05, Math.abs(ahead)));
+    const reserve = smoothstep(0, tolerance, overshoot);
+    // Give full lock while the velocity still points out of the bend.
+    const turning = smoothstep(-0.06, 0, -sign * course);
+    return 1 - strength * smoothstep(ARCADE_MIN_SPEED, 18, forward) * onRoad * grip * reserve * turning;
+  }
+
   private updateDriftIntent(
     dt: number,
     steerIn: number,
@@ -2852,10 +2402,10 @@ export class VehiclePhysics implements IVehiclePhysics {
     // Countersteer detected: the driver is steering the same sign as the drift
     // angle (i.e. toward where the car is actually going).
     const hb = clamp(handbrake, 0, 1);
-    this.hbIntent = damp(this.hbIntent, hb, hb > this.hbIntent ? 14 : 1.5, dt);
+    this.hbIntent = damp(this.hbIntent, hb, hb > this.hbIntent ? 14 : 5, dt);
     const ad = Math.abs(driftAngle);
-    // See the field: granted by the handbrake, renewed by the live slide.
-    this.slideLicense = Math.max(this.hbIntent, Math.min(this.slideLicense, this.driftIntent));
+    const sustaining = this.driftIntent * smoothstep(0.25, 0.65, throttle);
+    this.slideLicense = Math.max(this.hbIntent, Math.min(this.slideLicense, sustaining));
     const ds = Math.sign(driftAngle);
     // Latch which way the car is sliding. `driftIntent` decays over ~0.45 s, so
     // the sign has to outlive the instant the slip angle crosses zero or the
@@ -2866,32 +2416,19 @@ export class VehiclePhysics implements IVehiclePhysics {
     if (ds !== 0 && Math.sign(steerIn) === ds) {
       target = smoothstep(0.06, 0.26, ad) * Math.min(1, Math.abs(steerIn) * 2);
     }
-    // Power oversteer: the tail is out, the rears are spinning and the throttle
-    // is pinned. That is a deliberate slide whether or not the wheel has caught
-    // up with it yet, and the assists must stand down for it.
+    // Power oversteer can keep a handbrake slide alive after lever release.
     const rearSpin = Math.max(this.kapRelax[2], this.kapRelax[3]);
     const power =
       smoothstep(0.18, 0.7, rearSpin) * smoothstep(0.5, 0.9, throttle) * smoothstep(0.04, 0.18, ad);
     if (power > target) target = power;
     if (handbrake > target) target = handbrake;
-    // NOTE (pass 04): the review asked for the assists to re-arm once a slide
-    // has become a spin — holding the handbrake pins `driftIntent` at 1, so ESC
-    // authority is exactly zero however far the car has come round. The premise
-    // is correct but the remedy is inert, and it was measured rather than
-    // assumed: withdrawing the stand-down past 55° of slip angle changed the
-    // time spent beyond 60° from 0.67 s to 0.66 s and the peak yaw rate from
-    // 2.09 to 2.07 rad/s, in both the hands-off and throttle-held spins. Past
-    // ~55° neither of ESC's tools has any yaw authority left — braking one
-    // front wheel does nothing to a car travelling sideways, and cutting torque
-    // only removes thrust the saturated rears were not converting anyway. The
-    // change was therefore dropped instead of shipped unverified.
     // Quick to arm, slow to disarm: an assist that snaps back mid-slide is
     // worse than no assist at all.
     this.driftIntent = damp(this.driftIntent, target, target > this.driftIntent ? 9 : 2.2, dt);
   }
 
   /** `steerIn` is in +Y-rotation space — see `updateDriftIntent`. */
-  private updateSteering(dt: number, steerIn: number, speed: number): void {
+  private updateSteering(dt: number, steerIn: number, speed: number, rain: number): void {
     const A = this.A;
     // Speed-sensitive lock: 34° parked → 16.5° at 125 km/h → ~12° at 250 km/h.
     // `steerCap` scales the high-speed asymptote only, so parked lock (and the
@@ -2919,7 +2456,7 @@ export class VehiclePhysics implements IVehiclePhysics {
       // lock, so a trim earned in a hairpin cannot follow the car onto the
       // straight, and backing off the wheel hands the lock straight back.
       //
-      // The second gate is the diagnosis restated: the fault is that the car
+      // The second gate only permits trim when the car
       // "sits at its GEOMETRIC maximum" and scrubs, so the trim may only wind on
       // while the rack really is against that maximum. Below it the driver has
       // lock in hand and taking more away would be an assist fighting a corner
@@ -2948,88 +2485,37 @@ export class VehiclePhysics implements IVehiclePhysics {
     // the slip angle, and steering the SAME sign is countersteer.
     const si = clamp(steerIn, -1, 1);
     const opposing = this.driftSign !== 0 && Math.sign(si) === this.driftSign;
-    const counterBoost = 1 + (opposing ? COUNTER_LOCK : COUNTER_LOCK_INTO) * this.driftIntent;
-    let target = si * maxSteer * counterBoost;
-
-    // Self-aligning torque fed back as a mild centring bias. This is what makes
-    // the car catch its own slides without an "on rails" assist. Its authority
-    // has to scale with the lock that is actually available: a fixed 3.4° is a
-    // tenth of the rack parked and nearly half of it at 250 km/h, which reads
-    // as the car quietly refusing to turn in at speed.
+    const counterBoost = 1 + (opposing ? COUNTER_LOCK : COUNTER_LOCK_INTO) *
+      this.driftIntent * smoothstep(6, 14, speed);
+    // Map the whole control to useful tyre lock. A hard clamp *after*
+    // multiplying used to saturate the rack at a fraction of stick travel.
+    // The limit comes from the bicycle model, a = v²·δ/(L + K·v²).
+    if (A.understeerLimit > 0) {
+      const wet = Math.max(rain, 0.5 * (this.sWet[0] + this.sWet[1]));
+      const aMax = MU_Y * G * A.understeerLimit * A.gripBoost * (1 - 0.26 * wet);
+      const useful = aMax * (WHEELBASE / Math.max(4, speed * speed) + UNDERSTEER_GRADIENT)
+        * lerp(1, ARCADE_STEER_OPEN, A.arcadeYaw);
+      maxSteer = Math.min(maxSteer, useful);
+    }
     const align = clamp(this.alignTorque / SELF_ALIGN_REF, -1, 1);
     const alignAuth = Math.min(SELF_ALIGN_GAIN, maxSteer * SELF_ALIGN_FRAC);
-    target += align * alignAuth * (1 - Math.min(1, Math.abs(si)));
-    // The ceiling has to clear the boosted demand, or the extra lock granted
-    // above would be handed straight back here.
-    const lockCeil = maxSteer * (1 + COUNTER_LOCK * this.driftIntent) * 1.1;
-    target = clamp(target, -lockCeil, lockCeil);
-
-    // NOTE (pass 06): a lane-keeping assist lived here on Novice and has been
-    // REMOVED at the player's request — "no artificial steering intervention
-    // that fights the player". Nothing steers this car but the driver. The two
-    // failures it was covering for are answered by the CAR instead: `gripBoost`
-    // and `gripBiasR` in ASSIST_PRESETS.novice. It was not doing the job anyway
-    // — measured on the real circuit with a deliberately clumsy driver
-    // (tools/probe69.mjs), taking it out moved the mean lateral offset from
-    // 0.134 to 0.131 carriageway half-widths and the worst slip angle from 8.3°
-    // to 7.7°, i.e. the car holds its line very slightly BETTER without it.
-
-    // ── understeer limit (assists) ───────────────────────────────────────
-    // Steady-state bicycle model: a = v²·δ/(L + K·v²), so the steer angle that
-    // asks for exactly `limit × the tyres' peak lateral` is
-    // δ = μ·g·limit·(L + K·v²)/v². Asking for more than that does not make the
-    // car turn harder — the fronts are already saturated — it only loads the
-    // rear axle up until it lets go, which on a keyboard is a spin. Capping the
-    // demand is what makes Casual understeer at the limit instead of snapping
-    // round: measured, full lock and full throttle at 37.7 m/s reaches 8.5° of
-    // slip angle and stays there, against 68.8° (Sport) and 88.7° (Simulation).
-    if (A.understeerLimit > 0) {
-      // gripBoost is in here too, or the limit would withhold the very lock the
-      // extra grip just made usable and the level would still feel like it refuses to turn.
-      // It is deliberately the FRONT number: this is a front-axle budget, and
-      // `gripBiasR` only ever adds to the rear (see the field's own note).
-      const aMax = MU_Y * G * A.understeerLimit * A.gripBoost;
-      // Multiplied by the same countersteer boost the lock ceiling gets: the
-      // limit exists to stop the driver ASKING for a slide, and it must not then
-      // withhold the lock needed to catch one. At full driftIntent it opens to
-      // 2.1× — measured against the alternative, a hard cap left a Casual car
-      // that did get loose with 3.9° of correction at 30 m/s, which is not enough.
-      // …and opened on a level that commands its own yaw rate. NOT to buy a
-      // tighter line — the commanded-yaw layer buys that, and asking past the
-      // front axle for one would give real understeer exactly as the note above
-      // says. It is so the TYRES do more of the cornering and the layer's
-      // phantom lateral force does less: at 140 km/h the unopened cap is 3.8° of
-      // road wheel, at which the axles contribute almost nothing and every
-      // newton would be synthetic. `lerp(1, X, 0)` is exactly 1, so every level
-      // with `arcadeYaw` at 0 keeps the identical clamp it had.
-      const dMax =
-        ((aMax * (WHEELBASE + UNDERSTEER_GRADIENT * speed * speed)) / Math.max(4, speed * speed)) *
-        counterBoost *
-        lerp(1, ARCADE_STEER_OPEN, A.arcadeYaw);
-      if (dMax < maxSteer) target = clamp(target, -dMax, dMax);
-    }
+    // Never let tyre feedback pull the wheel past centre on release.
+    // The rack models a driver holding a commanded angle, even at zero.
+    const demand = si * maxSteer * counterBoost;
+    const feedback = Math.abs(demand) * 0.3;
+    const aligning = align * alignAuth * (1 - Math.abs(si));
+    const target = demand + clamp(aligning, -feedback, feedback);
 
     const err = target - this.steerAngle;
     const returning = err * this.steerAngle < 0;
-    // Snap-back to centre. With digital keys there is no analogue release, so a
-    // hand off the key has to unwind the rack briskly or the car keeps turning
-    // after the driver has stopped asking.
-    const releasing = Math.abs(si) < 0.06 ? A.centreRate : 1;
-    // Rack rate. The speed term takes it to 0.6 rad/s, which needs 0.45 s to
-    // wind on the countersteer the boost just made available — far too slow to
-    // catch anything. Slides get their rate back along with their lock.
-    // `steerRate` is the assist's steering filter: below 1 the rack is slower and
-    // smoother, which is what makes digital keyboard steering drivable.
-    const rateCap =
-      lerp(2.2, 0.6, smoothstep(4, 55, speed)) *
-      (returning ? 1.7 : 1) *
-      (1 + 0.9 * this.driftIntent) *
-      A.steerRate *
-      releasing;
-    const wanted = clamp(err * STEER_STIFF, -rateCap, rateCap);
-    this.steerVel = damp(this.steerVel, wanted, 30, dt);
-    this.steerAngle += this.steerVel * dt;
-    this.steerAngle = clamp(this.steerAngle, -STEER_MAX_LOW * 1.4, STEER_MAX_LOW * 1.4);
+    // Keep the rack rate finite, but stop at the requested angle. The old
+    // velocity integrator could keep winding on lock after a key was up.
+    const release = returning && Math.abs(si) < 0.06;
+    const rateCap = lerp(2.6, 0.82, smoothstep(4, 55, speed)) *
+      (returning ? 1.65 : 1) * (1 + 0.9 * this.driftIntent) * A.steerRate;
+    const response = STEER_STIFF * (release ? A.centreRate : returning ? 1.4 : 1);
+    const motion = clamp(damp(0, err, response, dt), -rateCap * dt, rateCap * dt);
+    this.steerAngle = clamp(this.steerAngle + motion, -STEER_MAX_LOW * 1.4, STEER_MAX_LOW * 1.4);
 
     // Ackermann split across the front axle.
     const d = this.steerAngle;
@@ -3083,7 +2569,8 @@ export class VehiclePhysics implements IVehiclePhysics {
       const pedal = this.reverseMode ? input.throttle : input.brake;
       if (pedal < 0.15) this.dirArmed = true;
       const clear = this.reverseMode ? vFwd > -0.6 : vFwd < 0.6;
-      if (this.dirArmed && pedal > 0.5 && clear) {
+      const drive = this.reverseMode ? input.brake : input.throttle;
+      if (this.dirArmed && pedal > 0.5 && drive < 0.15 && clear) {
         this.reverseHold += dt;
         if (this.reverseHold > (this.reverseMode ? 0.22 : 0.28)) {
           this.reverseHold = 0;
@@ -3394,7 +2881,10 @@ export class VehiclePhysics implements IVehiclePhysics {
 
   // ═════════════════════════════════════════════════ brakes & assists
 
-  private updateBrakes(dt: number, brake: number, handbrake: number, speedAbs: number, throttle: number): void {
+  private updateBrakes(
+    dt: number, brake: number, handbrake: number,
+    speedAbs: number, throttle: number, driftAngle: number,
+  ): void {
     const A = this.A;
     const b = clamp(brake, 0, 1);
     this.escYaw = 0;
@@ -3407,158 +2897,57 @@ export class VehiclePhysics implements IVehiclePhysics {
       const front = i < 2;
       let t = b * (front ? BRAKE_TORQUE_F : BRAKE_TORQUE_R);
 
-      // ABS: release a wheel that is locking, restore it slowly. Applied only
-      // above walking pace so it cannot stop the car from being held still.
-      if (A.abs && b > 0.05 && speedAbs > 3) {
-        const locking = this.kapRelax[i] < -ABS_SLIP && this.grounded[i];
-        const target = locking ? 0.4 : 1;
-        const rate = locking ? 34 : 9;
-        this.absMul[i] = damp(this.absMul[i], target, rate, dt);
+      // Track the load each wheel can carry. A fixed minimum pressure can
+      // keep an unloaded rear wheel locked for an entire wet stop. The last
+      // contact's longitudinal peak gives a starting pressure, then slip
+      // feedback bleeds pressure quickly and restores it more gradually.
+      if (A.abs && b > 0.05 && speedAbs > 3 && this.grounded[i]) {
+        const slip = this.reverseMode ? this.kapRelax[i] : -this.kapRelax[i];
+        const bleed = smoothstep(0.09, 0.24, slip);
+        const capacity = this.brakeCapacity[i] / t;
+        const target = Math.min(1, capacity * 1.08) * (1 - 0.84 * bleed);
+        this.absMul[i] = damp(this.absMul[i], target, target < this.absMul[i] ? 64 : 14, dt);
+        t *= this.absMul[i];
       } else {
-        this.absMul[i] = damp(this.absMul[i], 1, 12, dt);
+        this.absMul[i] = 1;
       }
-      t *= this.absMul[i];
       if (!front) t += handbrake * HANDBRAKE_TORQUE;
       if (hold > 0) t = Math.max(t, hold * (front ? HOLD_TORQUE_F : HOLD_TORQUE_R));
       this.brakeT[i] = t;
     }
 
-    if (!A.esc || speedAbs < 8) return;
+    if (!A.esc || speedAbs < 6 || this.reverseMode) return;
 
-    // ESC-lite: compare yaw rate against the bicycle-model reference, capped by
-    // the grip-limited yaw rate, then trim with a single brake. Implemented as
-    // real brake torque rather than a phantom yaw moment, and scaled out by
-    // driftIntent so deliberate slides survive.
-    //
-    // BOTH SIDES OF THIS COMPARISON ARE NOW IN +Y-ROTATION SPACE. They were not:
-    // the measured yaw was right-positive (`−ω.y`) while the reference was built
-    // from `steerAngle`, which is a +Y rotation — so the two disagreed by a sign
-    // and the error in a steady corner was ~2× the reference instead of ~0. ESC
-    // therefore fired continuously, and at up to 900 N·m on ONE FRONT WHEEL
-    // chosen by the same inverted sign — the INNER one — which adds yaw into the
-    // corner rather than removing it. That is a large part of "the car is quite
-    // undrivable", and it was invisible because both halves looked plausible.
-    const yawY = this.angularVelocity.y;
-    const refRaw = (speedAbs * this.steerAngle) / (WHEELBASE + UNDERSTEER_GRADIENT * speedAbs * speedAbs);
-    // NOTE: this ceiling is a CONSTANT and does not know about `gripBoost`, so on
-    // a boosted level the car can out-corner the reference it is judged against —
-    // the same shape of mistake `aMax` in the understeer limit was fixed for. It
-    // was measured rather than assumed, because the failure would be ESC braking
-    // the outer front of a car that is merely cornering hard. It does not bite:
-    // at 1.26 boost the ceiling sits at 1.397 g and the deadband adds 0.04 rad/s
-    // on top, which at 20 m/s is another 0.082 g, while the level's own measured
-    // maximum is 1.384 g there. probe70 G reports the `oversteer` branch never
-    // firing on Novice in steady cornering at 14, 20 or 30 m/s. The retune in
-    // fact REDUCED total ESC yaw intervention, because a car that follows the
-    // reference needs less help: peak moment 1730 → 1197 N·m at 14 m/s, 157 → 53
-    // at 20, and 100% of steps → 0% at 30. Revisit if `gripBoost` ever passes
-    // ~1.35, where the ceiling and the deadband stop covering it.
-    //
-    // ─────────────────────────────────────────────────────────────────────────
-    // MEASURED, AND DELIBERATELY LEFT FIGHTING — read this before you fix it
-    // ─────────────────────────────────────────────────────────────────────────
-    // That "revisit" arrived by a route the note above did not anticipate:
-    // `arcadeYaw`. A commanded-yaw level exists precisely to beat a grip cap, so
-    // on Novice every ordinary corner is a car yawing 18–55% faster than the
-    // constant says is possible, and ESC answers it. `verify74 --tests=ESC`:
-    // the `oversteer` branch fires on 100% of steps at 80, 140 and 200 km/h and
-    // puts 804–1289 N·m of brake on the OUTER FRONT WHEEL. `--tests=RAIL` prices
-    // it: full lock and the throttle buried settles at 95 km/h and 40.6 m with
-    // 970 N·m of ESC brake standing on the car, against 229 km/h and 301 m with
-    // the layer off. That is a large, permanent drag on the most loaded tyre.
-    //
-    // `escArcadeCeil` raises the ceiling toward the authority table so ESC stops
-    // fighting, and IT SHIPS AT 0 — the fight is left in — because raising it
-    // was measured, four ways, and it is not drag, it is a load-bearing yaw
-    // damper for a driver with lag. `probe73 --tests=L`, one table throughout,
-    // varying only this:
-    //
-    //     escArcadeCeil    clean%   corner%   lap%    outcome
-    //         0             83.9      79.1     100    completed, 263 s
-    //         0.35          46.9      52.9      51.8  never finished
-    //         0.7           46.1      68.9      51.1  never finished
-    //         1             28.5      69.0      33.2  stalled at 84 s
-    //
-    // The mechanism is not subtle in hindsight. ESC's outer-front brake is the
-    // only thing in this file that removes yaw from a car the layer is actively
-    // commanding INTO a corner; the layer's own damping half only acts once the
-    // driver has stopped asking. Take the brake away and a coarse correction has
-    // nothing opposing it until the driver notices, which with a fifth of a
-    // second of lag is a limit cycle. The previous attempt on this saw the same
-    // thing (93.8% → 45.4%) and blamed the authority table; re-scaling the table
-    // does NOT recover it, which is what the four rows above establish and what
-    // that attempt could not, having changed both at once.
-    //
-    // So: the ~17% of authority ESC eats is REAL and it is paid for on purpose.
-    // The reshaped `arcadeYawAuthority` above is tuned against a car that has
-    // this drag in it. If you ever raise `escArcadeCeil`, the table must come
-    // down with it and `--tests=L` alone will not tell you by how much — see the
-    // note there about that metric being chaotic. Use `verify74 --tests=SWEEP`.
-    //
-    // On Casual, Sport and Simulation `A.arcadeYaw` is 0, so this is `gripCap`
-    // exactly as it always was — same expression, same rounding, and `verify74
-    // --tests=INERT` is what proves the three levels are bit-identical rather
-    // than this sentence. The raw table value is used rather than the faded
-    // `auth` that `applyArcadeYaw` actually commands (which stands the layer
-    // down on grass and during a deliberate drift): on a poor surface the
-    // ceiling is then slightly generous and ESC slightly late, which is the safe
-    // direction to be wrong in.
-    const gripCap = (MU_Y * G * 1.05) / speedAbs;
-    const ceiling =
-      A.arcadeYaw > 0 && A.escArcadeCeil > 0
-        ? gripCap +
-          A.escArcadeCeil *
-            Math.max(
-              0,
-              arcadeYawAuthority(speedAbs) *
-                lerp(1, A.arcadeAuthHi, smoothstep(22.222, 38.889, speedAbs)) -
-                gripCap,
-            )
-        : gripCap;
-    const ref = clamp(refRaw, -ceiling, ceiling);
-    const err = yawY - ref;
-    // Back out of a slide the driver is clearly asking for — as far as the
-    // preset allows. A linear (1 − driftIntent) still left ~75% authority at the
-    // moment a drift is being established, which is exactly when it kills it;
-    // fading over the first third of driftIntent, and again on full throttle,
-    // lets a power-oversteer slide be held while still catching an accidental
-    // one. On Casual `driftRelease` keeps most of the authority regardless.
-    // The handbrake is the slide license on every level: `hbIntent` lifts the
-    // effective release toward `handbrakeRelease` while it is held and for the
-    // ~0.7 s after, which is when the slide it asked for actually develops.
-    const rel = Math.max(A.driftRelease, A.handbrakeRelease * this.slideLicense);
-    const authority =
-      (1 - rel * smoothstep(0.05, 0.4, this.driftIntent)) *
-      (1 - rel * handbrake) *
-      (1 - rel * 0.75 * smoothstep(0.55, 0.95, throttle));
-    if (authority < 0.05) return;
-    const mag = Math.abs(err) - A.escDeadband;
-    if (mag <= 0) return;
+    // Yaw and body slip share the +Y convention. A positive sideslip means
+    // the nose has turned too far right, so a positive moment catches it.
+    // Wait for excess rotation or actual sideslip. Braking an inside wheel
+    // on every turn-in used to undo the driver's requested acceleration.
+    const yaw = this.angularVelocity.y;
+    const ref = speedAbs * this.steerAngle / (WHEELBASE + UNDERSTEER_GRADIENT * speedAbs ** 2);
+    const tyreYaw = MU_Y * G * A.gripBoost / speedAbs;
+    const cap = A.arcadeYaw > 0
+      ? lerp(tyreYaw, this.yawLimit(speedAbs), smoothstep(ARCADE_MIN_SPEED, 13, speedAbs))
+      : tyreYaw;
+    const requested = clamp(ref, -cap, cap);
+    const excess = Math.max(0, Math.abs(yaw) - Math.max(0, requested * Math.sign(yaw)) - A.escDeadband);
+    const slip = Math.max(0, Math.abs(driftAngle) - A.slipAngle);
+    const correction = Math.sign(driftAngle) * slip * 3.8 - Math.sign(yaw) * excess;
+    if (Math.abs(correction) < 0.001) return;
+    const authority = (1 - A.handbrakeRelease * this.slideLicense) * (1 - handbrake);
+    this.escYaw = clamp(correction * A.escYawGain, -A.escYawMax, A.escYawMax) * authority;
 
-    // Direct stability yaw moment (Casual only). Braking one wheel is a weak
-    // tool the moment the car is genuinely sideways — the front tyre being
-    // braked is already saturated — so the preset that has to make a spin
-    // *nearly impossible* gets a bounded moment opposing the yaw error as well.
-    // Signs: `err > 0` is too much +Y yaw, so the correcting moment is −Y.
-    if (A.escYawGain > 0) {
-      const yawTq = Math.min(A.escYawMax, mag * A.escYawGain) * authority;
-      this.escYaw = err > 0 ? -yawTq : yawTq;
+    // Brake only a loaded outside wheel during a developing spin. Keep
+    // within the tyre's remaining brake capacity, including driver braking.
+    if (slip > 0 && yaw * correction < 0) {
+      const i = yaw > 0 ? 0 : 1;
+      const available = Math.max(0, 0.86 * this.brakeCapacity[i] - this.brakeT[i]);
+      const torque = Math.min(A.escMaxTorque, Math.abs(correction) * A.escGain);
+      this.brakeT[i] += Math.min(available, torque * authority * smoothstep(0, 0.09, slip));
     }
+  }
 
-    const torque = Math.min(A.escMaxTorque, mag * A.escGain) * authority;
-    const oversteer = Math.abs(yawY) > Math.abs(ref) && err * yawY > 0;
-    if (oversteer) {
-      // Yawing too fast — brake the OUTER front wheel to pull the nose back.
-      // Yawing toward +X puts the turn centre on the +X side, so the outer wheel
-      // is the −X one, index 0.
-      const outerFront = yawY > 0 ? 0 : 1;
-      this.brakeT[outerFront] += torque;
-    } else if (throttle < 0.6) {
-      // Ploughing on — brake the inner rear to tighten the line. Inner is the
-      // side the reference yaw is heading toward: +Y demand ⇒ +X side ⇒ index 3.
-      const innerRear = ref > 0 ? 3 : 2;
-      this.brakeT[innerRear] += torque * 0.7;
-    }
+  private yawLimit(speed: number): number {
+    return arcadeYawAuthority(speed) * lerp(1, this.A.arcadeAuthHi, smoothstep(22.222, 38.889, speed));
   }
 
   /**
@@ -3574,24 +2963,7 @@ export class VehiclePhysics implements IVehiclePhysics {
   }
 
   /**
-   * The steering travel currently available, 0..1, read from Input rather than
-   * mirrored. `InputState` is the frozen contract so it cannot carry this;
-   * `Input` publishes it as a plain field and it is read structurally, exactly
-   * as `HUD` reads `physics.assistLevel`. Absent (a bare harness, a test rig,
-   * a future host that swaps Input out) it degrades to 1, which means "the
-   * command is already full scale" — the layer then under-commands slightly at
-   * speed rather than doing anything surprising.
-   */
-  private steerTravelNow(): number {
-    const src = this.ctx.input as unknown as { steerTravel?: unknown } | null | undefined;
-    const t = src ? src.steerTravel : undefined;
-    return typeof t === 'number' && t > 0.05 && t <= 1 ? t : 1;
-  }
-
-  /**
-   * THE COMMANDED-YAW LAYER. Novice only — see the block above
-   * `arcadeYawAuthority` for why it exists and what it deliberately does not do.
-   *
+   * Assist rotation in proportion to this mode's `arcadeYaw`.
    * `steerIn` arrives in +Y-ROTATION space (already through `YAW_TO_RIGHT`), the
    * same space as `angularVelocity.y`, so the two are compared directly and
    * there is no sign conversion in here at all. That is on purpose: this file
@@ -3629,28 +3001,16 @@ export class VehiclePhysics implements IVehiclePhysics {
     // lateral force with no contact patch to react through.
     if (!(this.grounded[0] || this.grounded[1] || this.grounded[2] || this.grounded[3])) return;
 
-    // ── the commanded rate ───────────────────────────────────────────────
-    // Normalise the command by the travel actually available, so the authored
-    // table means what it says: a held key is `1` at 30 km/h but only 0.52 at
-    // 200, and without this the level would quietly lose half its authority at
-    // exactly the speed it is needed.
-    const n = clamp(steerIn / this.steerTravelNow(), -1, 1);
-    const an = Math.abs(n);
-    // The two weights sum to 1 at every speed, so |n| = 1 always maps to 1 and
-    // the authority table is unaffected — only partial inputs are.
-    const wq = lerp(ARCADE_SHAPE_SQRT_LO, ARCADE_SHAPE_SQRT_HI, smoothstep(ARCADE_SHAPE_V0, ARCADE_SHAPE_V1, speedAbs));
-    const shaped = (n < 0 ? -1 : 1) * (an * (1 - wq) + Math.sqrt(an) * wq);
     // Stand down on a poor surface — the raw surface grip, before this level's
     // floor and boost, so grass is still grass — and on a slide the driver is
     // deliberately holding.
     const surf = (this.grip[0] + this.grip[1] + this.grip[2] + this.grip[3]) * 0.25;
-    const provoked = Math.max(this.driftIntent, clamp(handbrake, 0, 1));
+    const provoked = Math.max(this.slideLicense, clamp(handbrake, 0, 1));
     const auth =
-      arcadeYawAuthority(speedAbs) *
-      lerp(1, A.arcadeAuthHi, smoothstep(22.222, 38.889, speedAbs)) *
+      this.yawLimit(speedAbs) *
       lerp(0.72, 1, clamp(surf, 0, 1)) *
       (1 - lerp(ARCADE_PROVOKE, 1, this.slideLicense) * provoked);
-    const desired = shaped * auth;
+    const desired = steerIn * auth;
 
     // ── 1. bounded yaw moment ────────────────────────────────────────────
     const yawY = this.angularVelocity.y;
@@ -3666,7 +3026,11 @@ export class VehiclePhysics implements IVehiclePhysics {
     const gain = damping
       ? ARCADE_YAW_RESPONSE * smoothstep(ARCADE_DAMP_LO, ARCADE_DAMP_HI, speedAbs)
       : ARCADE_YAW_RESPONSE;
-    const m = clamp(I_YAW * err * gain, -ARCADE_YAW_MAX, ARCADE_YAW_MAX) * A.arcadeYaw;
+    const weight = A.arcadeYaw * smoothstep(ARCADE_MIN_SPEED, 13, vFwd);
+    // Give the handbrake room to start a slide. Recover some damping as
+    // body slip passes 20 degrees so the tail remains catchable.
+    const release = provoked * lerp(0.68, 0.55, smoothstep(0.35, 0.8, Math.abs(this.telemetry.driftAngle)));
+    const m = clamp(I_YAW * err * gain, -ARCADE_YAW_MAX, ARCADE_YAW_MAX) * weight * (1 - release);
     this.torqueAccum.addScaledVector(_up, m);
 
     // ── 2. lateral-slide suppression ─────────────────────────────────────
@@ -3678,7 +3042,7 @@ export class VehiclePhysics implements IVehiclePhysics {
     const keep = lerp(ARCADE_SLIP_KEEP, 1, provoked);
     const take = (1 - keep) * smoothstep(ARCADE_SLIP_LO, ARCADE_SLIP_HI, speedAbs);
     const fMax = ARCADE_SLIP_MAX_G * MASS * G;
-    const f = clamp(-MASS * vLat * take * ARCADE_SLIP_RESPONSE, -fMax, fMax) * A.arcadeYaw;
+    const f = clamp(-MASS * vLat * take * ARCADE_SLIP_RESPONSE, -fMax, fMax) * weight;
     this.forceAccum.addScaledVector(_right, f);
   }
 
@@ -3710,7 +3074,7 @@ export class VehiclePhysics implements IVehiclePhysics {
     // source is the only thing that stops it — brakes cannot subtract thrust.
     if (A.powerTrim > 0) {
       const os =
-        A.powerTrim *
+        A.powerTrim * smoothstep(4, 10, this.telemetry.speedAbs) *
         (1 - relTc) *
         smoothstep(0.06, 0.24, Math.abs(driftAngle)) *
         smoothstep(0.35, 0.85, throttle) *
@@ -3757,6 +3121,7 @@ export class VehiclePhysics implements IVehiclePhysics {
         // A wheel in the air has no peak; report the nominal one for its axle so
         // the low-speed lock trim reads a sane number over a crest.
         this.peakAlpha[i] = ALPHA_PEAK * this.axleGrip[i];
+        this.brakeCapacity[i] = 0;
         w.spin = this.spin[i];
         w.slipRatio = 0;
         w.slipAngle = 0;
@@ -3917,6 +3282,9 @@ export class VehiclePhysics implements IVehiclePhysics {
       const dTdw = ((r * r * dFdk * aX) / vRef) * (1 - stringW) + r * r * STRING_CX * stringW;
       const iw = this.iSpin[i];
       const denom = iw + dt * dTdw;
+      // Brake torque is applied to bare wheel inertia, tyre reaction to
+      // the implicit inertia above. Express peak grip on the brake side.
+      this.brakeCapacity[i] = (Dx * r * iw) / denom;
 
       const rr = CRR * Fz * r * this.sDrag[i];
       let ws = this.spin[i] + (dt * (this.driveT[i] - fx * r)) / denom;
@@ -5211,6 +4579,7 @@ export class VehiclePhysics implements IVehiclePhysics {
       this.driveT[i] = 0;
       this.brakeT[i] = 0;
       this.absMul[i] = 1;
+      this.brakeCapacity[i] = 0;
       this.grip[i] = 1;
       this.sDrag[i] = 1;
       this.sRough[i] = 0;
@@ -5255,7 +4624,7 @@ export class VehiclePhysics implements IVehiclePhysics {
     this.curEngineTorque = 0;
     this.curShaftOut = 0;
     this.steerAngle = 0;
-    this.steerVel = 0;
+    this.cornerAssist.reset();
     this.tcCut = 0;
     this.driveSlipExcess = 0;
     this.driftIntent = 0;

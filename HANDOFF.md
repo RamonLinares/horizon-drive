@@ -59,6 +59,8 @@ capture evidence is committed under `docs/evidence/`.
 Gamepad and touch driving are supported. Four assist levels exist: Novice,
 Casual, Sport, and Simulation. A new installation defaults to **Novice**; the
 chosen value persists under the current local-storage key managed by `HUD.ts`.
+See [Driving assists](docs/assists.md) for mode behaviour, keyboard tips and
+repeatable handling checks.
 
 ## Architecture and lifecycle
 
