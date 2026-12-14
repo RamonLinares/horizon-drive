@@ -138,6 +138,11 @@ const LEFT_X = -RIGHT_X;
  * and the cockpit camera's eye point below is placed from it too.
  */
 const DRIVER_X = LEFT_X * 0.37;
+// Offset the short stalk toward the driver so the full mirror fits
+// between the road sightline and the timing panel in the cockpit view.
+const MIRROR_X = DRIVER_X * .665;
+const MIRROR_Y = .672;
+const MIRROR_Z = .01;
 const PAX_X = RIGHT_X * 0.37;
 /**
  * Cockpit-camera eye point, lateral. 45 mm inboard of the seat centre (see the
@@ -2473,6 +2478,44 @@ function densifyPoly(poly: number[], step = 0.022): number[] {
   return out;
 }
 
+/** Both screens are modelled as two half-apertures, extended past v=1
+ * to clip the shell. Preserve the skipped indices in the ribbon. Joining
+ * across that gap would run a strip of trim from roof to bonnet directly
+ * through the driver's view. The two sides meet exactly at x=0. */
+function apertureRings(poly: number[], side: number, lane: [number, number][]) {
+  const n = poly.length >> 1;
+  const rings = new Array<number[][] | undefined>(n);
+  const V_M = 2.6; // rough metres per unit v, for isotropic offsets
+  for (let i = 0; i < n; i++) {
+    const z = poly[i * 2];
+    const va = poly[i * 2 + 1];
+    const p = poly[((i + n - 1) % n) * 2];
+    const pv = poly[((i + n - 1) % n) * 2 + 1];
+    const q = poly[((i + 1) % n) * 2];
+    const qv = poly[((i + 1) % n) * 2 + 1];
+    const atCentre = va >= 1;
+    if (atCentre && pv >= 1 && qv >= 1) continue;
+    let tz = q - p;
+    let tv = (qv - pv) * V_M;
+    const l = Math.hypot(tz, tv) || 1;
+    tz /= l; tv /= l;
+    // 2-D normal; pick the sign that points out of the aperture
+    let nzz = tv;
+    let nvv = -tz / V_M;
+    if (pointInPoly(poly, z + nzz * 0.02, va + nvv * 0.02)) { nzz = -nzz; nvv = -nvv; }
+    const ring: number[][] = [];
+    for (const [t, off] of lane) {
+      const zz = z + nzz * t;
+      const vv = atCentre ? 1 : clamp(va + nvv * t, 0.02, 1);
+      surfPoint(zz, vv * side, _sp1);
+      surfNormal(zz, vv * side, _snv);
+      ring.push([atCentre ? 0 : _sp1.x + _snv.x * off, _sp1.y + _snv.y * off, _sp1.z + _snv.z * off, i / n, t]);
+    }
+    rings[i] = ring;
+  }
+  return rings;
+}
+
 /**
  * `addSeal` writes a channel section along an aperture boundary.
  *
@@ -2494,45 +2537,19 @@ function addSeal(S: Surf, poly: number[], side: number, mOut: number, mIn: numbe
     area2 += poly[j * 2] * poly[i * 2 + 1] - poly[i * 2] * poly[j * 2 + 1];
   }
   const ccw = area2 > 0;
-  const pts: number[][][] = [];
-  const V_M = 2.6; // rough metres per unit v, for isotropic offsets
-  for (let i = 0; i < n; i++) {
-    const z = poly[i * 2];
-    const va = poly[i * 2 + 1];
-    if (va >= 0.999) continue;
-    const p = poly[((i + n - 1) % n) * 2];
-    const pv = poly[((i + n - 1) % n) * 2 + 1];
-    const q = poly[((i + 1) % n) * 2];
-    const qv = poly[((i + 1) % n) * 2 + 1];
-    let tz = q - p;
-    let tv = (qv - pv) * V_M;
-    const l = Math.hypot(tz, tv) || 1;
-    tz /= l; tv /= l;
-    // 2-D normal; pick the sign that points out of the aperture
-    let nzz = tv;
-    let nvv = -tz / V_M;
-    if (pointInPoly(poly, z + nzz * 0.02, va + nvv * 0.02)) { nzz = -nzz; nvv = -nvv; }
-    const ring: number[][] = [];
-    const lane: [number, number][] = [
-      [0.024, -0.0015],   // out over the skin, covering the subdivided cut
-      [0.008, -0.006],    // the visible reveal
-      [-0.004, -0.013],
-      [-0.016, -0.023],
-      [-0.028, -0.0305],  // meets the tub, well inside the staircase
-    ];
-    for (const [t, off] of lane) {
-      const zz = z + nzz * t;
-      const vv = clamp(va + nvv * t, 0.02, 0.999);
-      surfPoint(zz, vv * side, _sp1);
-      surfNormal(zz, vv * side, _snv);
-      ring.push([_sp1.x + _snv.x * off, _sp1.y + _snv.y * off, _sp1.z + _snv.z * off, i / n, t]);
-    }
-    pts.push(ring);
-  }
+  const lane: [number, number][] = [
+    [0.024, -0.0015],   // out over the skin, covering the subdivided cut
+    [0.008, -0.006],    // the visible reveal
+    [-0.004, -0.013],
+    [-0.016, -0.023],
+    [-0.028, -0.0305],  // meets the tub, well inside the staircase
+  ];
+  const pts = apertureRings(poly,side,lane);
   const k = pts.length;
   for (let i = 0; i < k; i++) {
     const a = pts[i];
     const b = pts[(i + 1) % k];
+    if (!a || !b) continue;
     for (let j = 0; j < a.length - 1; j++) {
       const m = j === 0 ? mOut : mIn;
       if ((side > 0) === ccw) S.quad(a[j], a[j + 1], b[j + 1], b[j], m);
@@ -2573,8 +2590,6 @@ function addSeal(S: Surf, poly: number[], side: number, mOut: number, mIn: numbe
  * thing the reviews asked for ("no black frit border, no rubber seal").
  */
 function addInnerTrim(S: Surf, poly: number[], side: number, m: number): void {
-  const n = poly.length >> 1;
-  const V_M = 2.6;
   // (offset across the outline in the aperture plane, offset along the surface
   // normal). Negative normal offsets are into the cabin, so every ring here is
   // deeper than the tub at −0.030 and the glass at −0.009 / −0.018.
@@ -2584,32 +2599,7 @@ function addInnerTrim(S: Surf, poly: number[], side: number, m: number): void {
     [0.018, -0.0375],
     [0.060, -0.0305],
   ];
-  const rings: number[][][] = [];
-  for (let i = 0; i < n; i++) {
-    const z = poly[i * 2];
-    const va = poly[i * 2 + 1];
-    if (va >= 0.999) continue;
-    const p = poly[((i + n - 1) % n) * 2];
-    const pv = poly[((i + n - 1) % n) * 2 + 1];
-    const q = poly[((i + 1) % n) * 2];
-    const qv = poly[((i + 1) % n) * 2 + 1];
-    let tz = q - p;
-    let tv = (qv - pv) * V_M;
-    const l = Math.hypot(tz, tv) || 1;
-    tz /= l; tv /= l;
-    let nzz = tv;
-    let nvv = -tz / V_M;
-    if (pointInPoly(poly, z + nzz * 0.02, va + nvv * 0.02)) { nzz = -nzz; nvv = -nvv; }
-    const ring: number[][] = [];
-    for (const [t, off] of lane) {
-      const zz = z + nzz * t;
-      const vv = clamp(va + nvv * t, 0.02, 0.999);
-      surfPoint(zz, vv * side, _sp1);
-      surfNormal(zz, vv * side, _snv);
-      ring.push([_sp1.x + _snv.x * off, _sp1.y + _snv.y * off, _sp1.z + _snv.z * off, i / n, t]);
-    }
-    rings.push(ring);
-  }
+  const rings = apertureRings(poly,side,lane);
   // The trim is inside a closed cabin and its material is double-sided, so the
   // winding only has to be self-consistent for the smoothing pass, not correct
   // for a particular side.
@@ -2617,6 +2607,7 @@ function addInnerTrim(S: Surf, poly: number[], side: number, m: number): void {
   for (let i = 0; i < k; i++) {
     const a = rings[i];
     const b = rings[(i + 1) % k];
+    if (!a || !b) continue;
     for (let j = 0; j < a.length - 1; j++) {
       if (side > 0) S.quad(a[j], a[j + 1], b[j + 1], b[j], m);
       else S.quad(a[j + 1], a[j], b[j], b[j + 1], m);
@@ -3206,14 +3197,10 @@ function addMirrors(S: Surf, glass: Surf): void {
     // mirror face on the rear opening, normal pointing back at the driver
     const b0 = shellRings[0];
     const gc = [cx, cy, zBack - 0.004, 0.5, 0.5];
-    for (let j = 0; j < b0.length; j++) {
-      const k = (j + 1) % b0.length;
-      glass.tri(
-        [cx + (b0[k][0] - cx) * 0.88, cy + (b0[k][1] - cy) * 0.88, zBack - 0.002, 0, 0],
-        [cx + (b0[j][0] - cx) * 0.88, cy + (b0[j][1] - cy) * 0.88, zBack - 0.002, 1, 0],
-        gc, 1,
-      );
-    }
+    const face = b0.map(([x,y]) => [
+      cx+(x-cx)*.88, cy+(y-cy)*.88, zBack-.002, .5-(x-cx)/.16, .5+(y-cy)/.10,
+    ]);
+    for (let j = 0; j < face.length; j++) glass.tri(face[(j+1)%face.length], face[j], gc, 1);
     // indicator repeater strip on the outboard flank of the pod
     addBox(S, cx + sx * 0.074, cy - 0.022, baseZ - 0.004, 0.008, 0.008, 0.038, MS_BRIGHT, 2);
   }
@@ -3691,9 +3678,9 @@ interface Cockpit {
 
 function buildSteeringWheel(): Surf {
   const S = new Surf();
-  const RIM = 0.172;
-  const TUBE = 0.0165;
-  const N = 44;
+  const RIM = .158;
+  const TUBE = .0165;
+  const N = 72;
   const rail: THREE.Vector3[] = [];
   const up: THREE.Vector3[] = [];
   for (let i = 0; i <= N; i++) {
@@ -3715,24 +3702,24 @@ function buildSteeringWheel(): Surf {
   addSweep(S, rail, up, sect, MI_LEATHER, true);
   // three spokes (flat bottom design: 3 o'clock, 9 o'clock, 6 o'clock)
   for (const a of [0, Math.PI, -Math.PI / 2]) {
-    const r0 = 0.040;
-    const r1 = RIM - 0.010;
+    const lower = a < 0;
+    const r0 = .031, r1 = lower ? RIM*.56 : RIM-.005;
     const A: THREE.Vector3[] = [
-      new THREE.Vector3(Math.cos(a) * r0, -0.006, Math.sin(a) * r0),
-      new THREE.Vector3(Math.cos(a) * ((r0 + r1) * 0.5), -0.010, Math.sin(a) * ((r0 + r1) * 0.5)),
-      new THREE.Vector3(Math.cos(a) * r1, -0.002, Math.sin(a) * r1),
+      new THREE.Vector3(Math.cos(a)*r0, -.006, Math.sin(a)*r0),
+      new THREE.Vector3(Math.cos(a)*((r0+r1)*.5), -.003, Math.sin(a)*((r0+r1)*.5) + (lower ? 0 : .021)),
+      new THREE.Vector3(Math.cos(a)*r1, -.002, Math.sin(a)*r1 + (lower ? 0 : .011)),
     ];
     const U = [new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 1, 0)];
     // Satin gunmetal, not powder-coat cage black: at cockpit-camera distance the
     // spokes are the one place the wheel can show a metal identity against the
     // leather rim — "brushed-metal spokes" is a named critic ask.
-    addSweep(S, A, U, roundRect(0.026, 0.010, 0.006, 2), MI_METAL, true, true);
+    addSweep(S, A, U, roundRect(.014,.007,.004,2), MI_METAL, true, true);
   }
   // hub / airbag boss
   const boss: number[][][] = [];
   for (let i = 0; i <= 4; i++) {
     const t = i / 4;
-    const rr = roundRect(0.052 * (1 - t * 0.18), 0.044 * (1 - t * 0.18), 0.018, 3);
+    const rr = roundRect(.039 * (1 - t * .18), .033 * (1 - t * .18), .014, 3);
     const ring: number[][] = [];
     for (const p of rr) ring.push([p[0], -0.020 + t * 0.032, p[1], t, 0]);
     boss.push(ring);
@@ -3750,17 +3737,24 @@ function buildSteeringWheel(): Surf {
   }
   const top = boss[boss.length - 1];
   for (let j = 1; j < top.length - 1; j++) S.tri(top[0], top[j + 1], top[j], MI_PLASTIC);
-  // paddle shifters
   for (const sx of [-1, 1]) {
+    // Split chevron from the nose, recessed thumb controls and paddles.
+    const tip = (x: number,z: number) => [sx*x,.0126,z,0,0];
+    S.quad(tip(0,-.004),tip(.022,.007),tip(.007,.006),tip(0,.003),MI_LINER);
+    S.quad(tip(0,-.010),tip(.016,-.001),tip(.004,-.005),tip(0,-.006),MI_BELT);
+    addBox(S,sx*.105,.004,.018,.019,.005,.014,MI_CARBON);
+    addBox(S,sx*.112,.010,.018,.006,.003,.008,MI_BELT);
+    for (const z of [.013,.023]) addBox(S,sx*.096,.010,z,.005,.002,.0035,MI_PLASTIC);
     addBoxM(
       S,
-      new THREE.Matrix4().makeTranslation(sx * 0.085, -0.048, 0.006).multiply(new THREE.Matrix4().makeRotationZ(sx * 0.22)),
-      0.014, 0.048, 0.006, MI_CARBON, 2,
+      new THREE.Matrix4().makeTranslation(sx*.107,-.028,.032).multiply(new THREE.Matrix4().makeRotationY(sx*.13)),
+      .011,.004,.042,MI_CARBON,2,
     );
   }
   // 12-o'clock centre marker: red stitching-band material, the classic race-car
   // rim stripe — one small hue accent that instantly reads "steering wheel".
-  addBox(S, 0, 0.006, RIM - 0.002, 0.014, 0.004, 0.010, MI_BELT, 2);
+  const stripe = sect.map(([a,b]) => [a*1.04,b*1.04]);
+  addSweep(S,rail.slice(N/4-1,N/4+2),up.slice(N/4-1,N/4+2),stripe,MI_BELT,true,true);
   return S;
 }
 
@@ -4074,11 +4068,11 @@ function buildCockpit(): Cockpit {
   addBox(S, -0.075, 0.070 + DASH, 0.278, 0.016, 0.016, 0.008, MI_METAL, 1);
 
   // ── rear-view mirror ──────────────────────────────────────────────────────
-  addBox(S, 0, 0.684, 0.052, 0.014, 0.030, 0.034, MI_PLASTIC, 2);
+  addBox(S, MIRROR_X, MIRROR_Y+.034, MIRROR_Z+.022, .009, .032, .022, MI_PLASTIC, 2);
   addBoxM(
     S,
-    new THREE.Matrix4().makeTranslation(0, 0.650, 0.010).multiply(new THREE.Matrix4().makeRotationX(-0.10)),
-    0.125, 0.036, 0.014, MI_PLASTIC, 3,
+    new THREE.Matrix4().makeTranslation(MIRROR_X, MIRROR_Y, MIRROR_Z).multiply(new THREE.Matrix4().makeRotationX(-0.10)),
+    .109, .032, .014, MI_PLASTIC, 3,
   );
   // Mirror FACE: dark plastic, NOT interior metal. The metal slot on this
   // rear-facing plate was the mystery object in every night chase frame — a
@@ -4087,8 +4081,8 @@ function buildCockpit(): Cockpit {
   // from behind the car at night is dark glass.
   addBoxM(
     S,
-    new THREE.Matrix4().makeTranslation(0, 0.650, -0.006).multiply(new THREE.Matrix4().makeRotationX(-0.10)),
-    0.118, 0.030, 0.003, MI_PLASTIC, 2,
+    new THREE.Matrix4().makeTranslation(MIRROR_X, MIRROR_Y, MIRROR_Z-.016).multiply(new THREE.Matrix4().makeRotationX(-0.10)),
+    .103, .026, .003, MI_PLASTIC, 2,
   );
 
   // ── sill plates ───────────────────────────────────────────────────────────
@@ -5433,30 +5427,27 @@ function buildHeroCar(opts: CarBuildOptions, tier: 'low' | 'medium' | 'high' | '
   for (const id of swBuilt.order) swMats.push(M.interior[id] ?? M.interior[MI_PLASTIC]);
   const swMesh = new THREE.Mesh(G(swBuilt.geometry), swMats);
   swMesh.castShadow = false;
-  out.steerWheelPivot.position.set(DRIVER_X, 0.365, 0.105);
+  out.steerWheelPivot.position.set(DRIVER_X, 0.374, 0.105);
   out.steerWheelPivot.rotation.x = -1.20;
   out.steerWheelPivot.add(swMesh);
   out.bodyGroup.add(out.steerWheelPivot);
   // steering column
-  const colGeo = new THREE.CylinderGeometry(0.028, 0.034, 0.24, 12, 1, true);
+  const colGeo = new THREE.CylinderGeometry(.022,.027,.154,16,1,true);
   bakeUniformAO(colGeo, 0.34);
   const colMesh = new THREE.Mesh(G(colGeo), M.interior[MI_PLASTIC]);
-  colMesh.position.set(DRIVER_X, 0.311, 0.195);
-  colMesh.rotation.x = Math.PI / 2 - 1.20;
+  colMesh.position.set(DRIVER_X,.344,.180);
+  colMesh.rotation.x = -1.20;
   out.bodyGroup.add(colMesh);
 
-  // instruments (emissive)
-  const insBuilt = buildInstruments().build(45);
-  const insMesh = new THREE.Mesh(G(insBuilt.geometry), M.instrument);
-  insMesh.castShadow = false;
-  insMesh.frustumCulled = false;
-  out.bodyGroup.add(insMesh);
-
-  // Textured dial faces + centre-screen skin (PASS 01) — sit BEHIND the
-  // emissive rings/ticks/needles (larger z = away from the driver) and in
-  // front of the flat cluster/stack plastic, so the binnacle reads as two
-  // drawn instruments rather than "a flat blue decal below the wheel".
-  if (M.dialFace) {
+  // The fallback rings and fixed needles cover the numbers on the
+  // textured cluster. Use them only when the builder has no dial atlas.
+  if (!M.dialFace) {
+    const insBuilt = buildInstruments().build(45);
+    const insMesh = new THREE.Mesh(G(insBuilt.geometry), M.instrument);
+    insMesh.castShadow = false;
+    insMesh.frustumCulled = false;
+    out.bodyGroup.add(insMesh);
+  } else {
     const uvPlane = (
       w: number, h: number, u0: number, v0: number, u1: number, v1: number,
     ): THREE.PlaneGeometry => {
@@ -5468,12 +5459,11 @@ function buildHeroCar(opts: CarBuildOptions, tier: 'low' | 'medium' | 'high' | '
       return g;
     };
     // dial faces: two 176 px squares centred at (96,128) and (288,128).
-    // u is swapped (u0 > u1): the planes are turned 180° about Y to face the
-    // driver, which mirrors the texture horizontally; the swap mirrors it
-    // back so the redline arc stays at the end of the sweep.
+    // The cockpit looks along +Z, so screen right is local -X. The
+    // half-turn of the plane already puts its U axis in that direction.
     const dialUV: [number, number, number][] = [
-      [-0.058, 184 / 512, 8 / 512],
-      [0.058, 376 / 512, 200 / 512],
+      [-0.058, 8 / 512, 184 / 512],
+      [0.058, 200 / 512, 376 / 512],
     ];
     for (const [dx, u0, u1] of dialUV) {
       const g = uvPlane(0.098, 0.098, u0, 40 / 256, u1, 216 / 256);
@@ -5484,8 +5474,7 @@ function buildHeroCar(opts: CarBuildOptions, tier: 'low' | 'medium' | 'high' | '
       m.frustumCulled = false;
       out.bodyGroup.add(m);
     }
-    // centre screen: covers the emissive slab 1.8 mm behind it (same u-swap)
-    const sg = uvPlane(0.108, 0.070, 504 / 512, 52 / 256, 392 / 512, 204 / 256);
+    const sg = uvPlane(0.108, 0.070, 392 / 512, 52 / 256, 504 / 512, 204 / 256);
     const sm = new THREE.Mesh(G(sg), M.dialFace);
     sm.position.set(0, 0.150 + DASH_LIFT, 0.2887);
     sm.rotation.set(0.30, Math.PI, 0);
@@ -5573,6 +5562,8 @@ export class VehicleModel implements IVehicleModel {
   private bodyGroup!: THREE.Group;
   private wingGroup!: THREE.Group;
   private steerWheelPivot!: THREE.Group;
+  private readonly needles: THREE.Mesh[] = [];
+  private rearMirror?: THREE.Mesh;
 
   private wheelRoot: THREE.Object3D[] = [];
   private wheelSteer: THREE.Object3D[] = [];
@@ -5614,58 +5605,10 @@ export class VehicleModel implements IVehicleModel {
     const tier = ctx.quality.tier;
 
     this.cameraAnchor.position.set(0, 0.80, -0.60);
-    // Driver eye. THE PASS-03 COCKPIT FRAME HAD NO INTERIOR IN IT BECAUSE THE EYE
-    // WAS 110 mm TOO HIGH, not because the interior does not exist. Three critics
-    // filed "no dash, no wheel, no binnacle, no seats"; all of that geometry is
-    // built below (`buildCockpit`, `buildSteeringWheel`, `buildInstruments`) and
-    // was simply out of frame under the bottom edge. The arithmetic, with the
-    // rig's 38–48° vertical cockpit lens (≈24 px/deg at 1080p):
-    //
-    //   dash crown  y = 0.341, z = +0.270  →  from (0.600, −0.470) that is
-    //                atan(0.259 / 0.740) = 19.3° below the eye = pixel ~1064,
-    //                i.e. the top of the dash was 16 px from the frame edge and
-    //                everything else was off-screen. What filled the frame
-    //                instead was the roof liner, the A-pillar and the road seen
-    //                over the cowl — exactly what the reviews describe.
-    //   at y = 0.492 the same point is 11.4° down = pixel ~875, so the dash
-    //                occupies the bottom fifth, the wheel rim crown (0.427) sits
-    //                4.7° down at pixel ~713, and the binnacle reads between them.
-    //
-    // 0.492 is also the anatomically correct number, which is the real check: the
-    // seat cushion crowns at y = −0.148, so this is a 0.640 m seated eye height,
-    // dead centre of the 0.62–0.68 m human range. 0.600 was 0.748 m — nobody is
-    // that tall sitting down, and it is why the view read as a roof-mounted
-    // camera. |x| also comes in from 0.37 to 0.325: the windscreen aperture is
-    // only ±0.576 wide, so at the full seat offset the NEAR pillar (the one on the
-    // driver's outboard side) sat 17° off-axis and ate a third of the frame ("the
-    // aperture is a lopsided hole"). 0.325 buys 4° of that back while keeping the
-    // wheel and binnacle just off centre, where a real driver sees them. Sides are
-    // deliberately not named in that argument — it is about the magnitude, and the
-    // side comes from DRIVER_X.
-    //
-    // HANDEDNESS (this pass). The x was −0.325 because the cabin was built at
-    // −0.37 in the belief that −x was the car's left. −x is the driver's RIGHT,
-    // so the cockpit camera was sitting in the passenger's seat looking out over
-    // a mirrored dash. It is now DRIVER_X pulled 45 mm inboard along RIGHT_X, so
-    // the eye moves with the seat by construction and cannot drift apart from it
-    // again. The magnitude (0.325) and the near-pillar clearance argument above
-    // are unchanged; only the side is.
-    // ROUND 3, +30 mm up / +30 mm forward (0.492 → 0.522, −0.455 → −0.425).
-    // The pass-02 cockpit frame shows the rim crown crossing mid-frame and the
-    // driver's own seat bolster + pillar filling the left third: the presentation
-    // critic asks for "wheel in the lower quarter, bolster out of frame". The
-    // magnitude is deliberately a third of the pass-03 overshoot (0.600, which
-    // emptied the frame of interior entirely); at 0.522 the eye is a 0.670 m
-    // seated height — top of the human range, not above it — and the dash top
-    // drops ~3° in frame while the near bolster falls below the frame edge.
-    // WAVE 4: eye 40 mm further BACK (−0.425 → −0.465) and 13 mm up. The pass
-    // frames crop the instrument cluster at the bottom edge — the binnacle
-    // subtends too much angle from an eye 0.43 m off the wheel. Pulling the
-    // head back toward the seat (real seating puts the eye ~0.55 m from the
-    // rim) shrinks the wheel in frame and lifts the whole binnacle above the
-    // frame edge. Still comfortably inside the rig's cabin envelope
-    // (y 0.44..0.64, z −0.86..−0.24).
-    this.cockpitAnchor.position.set(COCKPIT_EYE_X, 0.535, -0.465);
+    // Looking along +Z puts the driver on +X. Keep the eye 45 mm inboard
+    // of the seat to clear the left pillar. The setback keeps the gauges
+    // visible through the steering wheel under the narrow cockpit lens.
+    this.cockpitAnchor.position.set(COCKPIT_EYE_X, 0.535, -0.577);
     this.object.add(this.cameraAnchor, this.cockpitAnchor);
 
     // ── materials ───────────────────────────────────────────────────────────
@@ -5865,6 +5808,7 @@ export class VehicleModel implements IVehicleModel {
     const mirrorMat = new THREE.MeshPhysicalMaterial({
       color: 0xdfe4ea, metalness: 1, roughness: 0.035, envMapIntensity: 1.6, side: THREE.DoubleSide,
     });
+    mirrorMat.name = 'cockpit.side';
     patchPaintKnee(mirrorMat);
     const shadeMat = new THREE.MeshPhysicalMaterial({
       color: 0x0a0e10, metalness: 0, roughness: 0.05, ior: 1.52, transparent: true, opacity: 0.88,
@@ -6376,6 +6320,39 @@ export class VehicleModel implements IVehicleModel {
     this.object.add(carBuild.group);
     for (const g of carBuild.geometries) this.geometries.push(g);
 
+    // One tapered pointer per dial. Shared geometry and finish, independent
+    // pivots. The driver's left dial is road speed, the right is engine speed.
+    const pointer = new THREE.BufferGeometry();
+    pointer.setAttribute('position', new THREE.Float32BufferAttribute([
+      -.006,-.0017,0, .040,0,0, -.006,.0017,0,
+    ], 3));
+    pointer.computeVertexNormals();
+    const red = new THREE.MeshBasicMaterial({ color:0xff361b, side:THREE.DoubleSide });
+    red.color.multiplyScalar(1.7);
+    this.materials.push(red);
+    this.geometries.push(pointer);
+    for (const dx of [.058,-.058]) {
+      const needle = new THREE.Mesh(pointer,red);
+      needle.position.set(DRIVER_X+dx, .152+DASH_LIFT, .144);
+      this.needles.push(needle);
+      this.bodyGroup.add(needle);
+    }
+
+    // Keep the outside of the housing matte. Only the driver sees the
+    // rear-facing camera on the thin glass below the top of the windscreen.
+    if (ctx.renderer && 'device' in ctx.renderer) {
+      const pane = new THREE.PlaneGeometry(.205,.051);
+      const screen = new THREE.MeshBasicMaterial({ color:0x15191c });
+      screen.name = 'cockpit.rear';
+      this.materials.push(screen);
+      this.geometries.push(pane);
+      const mirror = this.rearMirror = new THREE.Mesh(pane,screen);
+      mirror.position.set(MIRROR_X,MIRROR_Y-.00036,MIRROR_Z-.01965);
+      mirror.rotation.set(-.10,Math.PI,0);
+      mirror.visible = false;
+      this.bodyGroup.add(mirror);
+    }
+
     // ── headlight spots ─────────────────────────────────────────────────────
     // The pool on the road was a hard-edged ellipse with a crisp boundary. The
     // right fix is a projected cookie with a hotspot and a cutoff shelf, and
@@ -6547,6 +6524,12 @@ export class VehicleModel implements IVehicleModel {
     // (dot of each displacement with RIGHT_AXIS) — see the pass report.
     this.steerVis = damp(this.steerVis, t.steerAngle, 22, d);
     this.steerWheelPivot.rotation.y = this.steerVis * STEER_RATIO;
+    // The dial artwork spans 270 degrees, starting at seven-thirty.
+    this.needles[0].rotation.z = (1.5*clamp(t.speedAbs*3.6/320,0,1)-.25)*Math.PI;
+    this.needles[1].rotation.z = (1.5*clamp(t.rpm/8000,0,1)-.25)*Math.PI;
+    if (this.rearMirror) {
+      this.rearMirror.visible = this.ctx.cameraRig?.mode === 2 && 'device' in this.ctx.renderer;
+    }
 
     // ── brake disc glow ─────────────────────────────────────────────────────
     // Gated on real speed and decayed four times faster. At the old 0.24 rate a

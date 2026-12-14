@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { createEventBus, detectQuality, Loop, PerfGovernor } from './core/Engine';
-import type { GameContext } from './core/types';
+import type { GameContext, IPostFX, QualitySettings } from './core/types';
 import { clamp } from './core/types';
 import { prepareWorld } from './core/prepare';
 import { initTextures } from './core/Textures';
@@ -43,16 +43,45 @@ const revealBoot = (): void => {
 const status = (msg: string, pct: number) => {
   bootStatus.textContent = msg;
   bootBar.style.width = `${Math.round(pct * 100)}%`;
-  return new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+  // Yield through paint without spending a second whole refresh waiting
+  // for every step. Heavy builders start in the following task.
+  return new Promise<void>(resolve => requestAnimationFrame(() => window.setTimeout(resolve, 0)));
 };
+
+/** Unsupported browsers never import the native module (including WebGPU
+ * globals in shader layouts). A stalled adapter or pipeline request mustn't
+ * hold the circuit picker hostage. Clean up if it resolves after timeout. */
+async function prepareGPU(quality: QualitySettings) {
+  const preference = new URLSearchParams(location.search).get('renderer');
+  const automatic = quality.tier === 'high' || quality.tier === 'ultra';
+  if (!navigator.gpu || preference === 'webgl' || (!automatic && preference !== 'webgpu')) return null;
+  let expired = false, timer = 0;
+  const timeout = new Promise<null>(resolve => {
+    timer = window.setTimeout(() => {
+      expired = true;
+      console.warn('WebGPU initialization timed out. Using WebGL.');
+      resolve(null);
+    }, 8000);
+  });
+  const ready = import('./render/gpu/Native').then(m => m.prepareNative(quality)).then(native => {
+    if (expired) { native?.display.dispose(); return null; }
+    return native;
+  }).catch(error => {
+    console.warn('WebGPU initialization failed. Using WebGL.', error);
+    return null;
+  });
+  try { return await Promise.race([ready,timeout]); }
+  finally { window.clearTimeout(timer); }
+}
 
 async function main() {
   // ── circuit select ────────────────────────────────────────────────────
   //
-  // Prepare only circuit-independent data and the selected base terrain
-  // in the background. The menu still owns persistence and the final choice.
+  // Prepare shared assets and the selected terrain and road in the
+  // background. The menu still owns persistence and the final choice.
   const quality = detectQuality();
   const preparation = prepareWorld(quality);
+  const nativeReady = prepareGPU(quality);
   const circuit = await showMainScreen({ onExit: revealBoot, onSelect: preparation.select });
   preparation.select(circuit); // also covers direct links that skip the menu
   revealBoot();
@@ -63,7 +92,32 @@ async function main() {
   const events = createEventBus();
 
   await status('creating renderer', 0.05);
-  const renderer = createRenderer(host, quality);
+  let native = await nativeReady;
+  let renderer = native?.display ?? createRenderer(host, quality);
+  let recovering = false;
+  let replaceDisplay: (() => Promise<void>) | undefined;
+  const reopen = (error: unknown) => {
+    console.error('WebGL recovery requires reopening this circuit.', error);
+    const target = new URL(location.href);
+    target.searchParams.delete('menu');
+    target.searchParams.set('renderer', 'webgl');
+    target.searchParams.set('circuit', circuit);
+    location.replace(target.href);
+  };
+  const recover = (error: unknown) => {
+    if (recovering || !native) return;
+    recovering = true;
+    if (!replaceDisplay) { reopen(error); return; }
+    console.warn('WebGPU interrupted. Switching to WebGL.', error);
+    void replaceDisplay().catch(reopen);
+  };
+  if (native) {
+    const display = native.display;
+    host.appendChild(display.domElement);
+    const device = display.device;
+    device.lost.then(info => { if (!display.disposed) recover(info.message || info.reason); });
+    device.addEventListener('uncapturederror', event => recover(event.error.message));
+  }
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.18, 12000);
   camera.position.set(0, 4, 10);
@@ -88,19 +142,26 @@ async function main() {
   scene.add(env.object);
 
   await status('sculpting terrain', 0.28);
-  const terrain = new Terrain(ctx, await preparation.finish());
+  const prepared = await preparation.finish();
+  const terrain = new Terrain(ctx, prepared.fields, true);
   ctx.terrain = terrain;
   scene.add(terrain.object);
 
   await status('laying tarmac', 0.42);
-  const road = new RoadNetwork(ctx);
+  const road = new RoadNetwork(ctx, prepared.design);
   ctx.road = road;
   scene.add(road.object);
+  const shaded = terrain.finishGrading(preparation.shade);
 
   await status('planting world', 0.55);
+  // Individual GPU culling can afford a denser planting using the same
+  // seeded species, habitat masks, venue exclusions and clearance tests.
+  if (native && (quality.tier === 'ultra' || quality.tier === 'high')) {
+    quality.treeDensity = Math.min(1.6, quality.treeDensity * 1.24);
+  }
   const scatter = new Scatter(ctx);
   scene.add(scatter.object);
-  const props = new Props(ctx);
+  const props = new Props(ctx, prepared.zinc);
   scene.add(props.object);
 
   await status('assembling car', 0.68);
@@ -138,8 +199,7 @@ async function main() {
   uiHost.appendChild(hud.element);
 
   await status('compiling shaders', 0.94);
-  const post = new PostFX(ctx);
-
+  await shaded;
   // Put the car on the grid.
   race.restart();
 
@@ -147,20 +207,44 @@ async function main() {
   // on the first terrain update and otherwise miss the entire warm-up.
   cameraRig.update(0, ctx);
   terrain.update(0, ctx.camera);
-  await post.warmUp();
+  if (native) {
+    // Props has now registered the venue's floodlights. Bake their field
+    // before native bindings are created, including for direct links.
+    env.update(0, ctx.camera);
+    native.display.device.pushErrorScope('validation');
+  }
+  let post: IPostFX & { warmUp(): Promise<void> };
+  try {
+    post = native ? native.create(ctx, {
+      terrain, scatter, env, props: props.object, effects: vehicleFX.object,
+    }) : new PostFX(ctx);
+    await post.warmUp();
+    if (native) {
+      const error = await native.display.device.popErrorScope();
+      if (error) throw Error(error.message);
+    }
+  } catch (error) {
+    if (!native) throw error;
+    recover(error);
+    return;
+  }
   await status('ready', 1);
 
   // ── resize ────────────────────────────────────────────────────────────
   const governor = new PerfGovernor();
   const dp = new THREE.Vector2();
   const resize = () => {
-    ctx.width = window.innerWidth;
-    ctx.height = window.innerHeight;
+    if (recovering) return;
+    ctx.width = Math.max(1,window.innerWidth);
+    ctx.height = Math.max(1,window.innerHeight);
     ctx.camera.aspect = ctx.width / ctx.height;
     ctx.camera.updateProjectionMatrix();
-    governor.minScale = minimumRenderScale(quality);
-    governor.scale = Math.max(governor.minScale, governor.scale);
-    applyResolution(renderer, quality, governor.scale);
+    if (native) native.display.fit();
+    else {
+      governor.minScale = minimumRenderScale(quality);
+      governor.scale = Math.max(governor.minScale, governor.scale);
+      applyResolution(renderer, quality, governor.scale);
+    }
     renderer.getDrawingBufferSize(dp);
     post.setSize(dp.x, dp.y);
   };
@@ -208,6 +292,7 @@ async function main() {
   };
 
   const frame = (dt: number, alpha: number) => {
+    if (recovering) return;
     ctx.dt = dt;
     ctx.time += dt;
     ctx.frame++;
@@ -216,7 +301,7 @@ async function main() {
       physics.position.lerpVectors(prevPos, authPos, alpha);
       physics.quaternion.slerpQuaternions(prevQuat, authQuat, alpha);
     }
-    if (!ctx.paused && governor.update(dt)) resize();
+    if (!native && !ctx.paused && governor.update(dt)) resize();
 
     if (!ctx.paused) {
       env.update(dt, ctx.camera);
@@ -233,10 +318,42 @@ async function main() {
     }
     hud.update(dt, ctx);
     post.update(dt, ctx);
-    post.render(dt);
+    try { post.render(dt); }
+    catch (error) {
+      if (!native) throw error;
+      recover(error);
+    }
   };
 
   const loop = new Loop(fixed, frame);
+  // Device loss can happen well into a lap. Only replace GPU resources.
+  // Stop the accumulator so neither physics nor race time advances through
+  // shader compilation. Input and HUD listen on the host, not the canvas.
+  replaceDisplay = async () => {
+    loop.stop();
+    audio.suspendForPause();
+    bootEl.classList.remove('done');
+    revealBoot();
+    await status('restoring graphics', .2);
+    post.dispose();
+    renderer.domElement.remove();
+    native = null;
+    const gl = createRenderer(host, quality);
+    renderer = ctx.renderer = gl;
+    env.enableWebGL(gl);
+    scatter.useCPUVisibility();
+    post = new PostFX(ctx);
+    await status('preparing shaders', .64);
+    await post.warmUp();
+    (window as any).__post = post;
+    recovering = false;
+    resize();
+    await status('ready', 1);
+    bootEl.classList.add('done');
+    await Promise.allSettled(bootEl.getAnimations().map(a => a.finished));
+    if (!ctx.paused) audio.resumeFromPause();
+    loop.start();
+  };
   loop.start();
 
   // Audio needs a gesture.

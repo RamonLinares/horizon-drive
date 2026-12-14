@@ -1,0 +1,1116 @@
+{
+  "measured": "2026-12-14",
+  "release": {
+    "commit": "427a4495a60c",
+    "renderer": "webgl",
+    "sha256": {
+      "index-Cu1CTvD7.js": "ce7b1d5a69413876842d927a049f933af690200386f41b4fc5d7aa4109efe7dc",
+      "prepare.worker-DJvjjNGx.js": "e6ab1cd8ad6d88fda2fc1f28f48a9ecf3ac56d899bd5f59e4b54409447b94139"
+    },
+    "adapter": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)"
+  },
+  "candidate": {
+    "base": "427a4495a60c",
+    "state": "local WebGPU changes",
+    "sha256": {
+      "Native-npBiFr_m.js": "d87a84589d964e2a79f9cce8aae379a3f59f5314081959839044f47ce77e9526",
+      "index-BYzwkU7E.js": "37ea09073afb054ec7d762944d5fa6eff03ecd804e3b3feec555bb2353342413",
+      "prepare.worker-DxqgLOYr.js": "e08e26542fca1c8f53bc9daaabb14d00172a348ce43b980fff1e19757d386c43"
+    },
+    "adapter": "apple metal-3"
+  },
+  "hardware": {
+    "cpu": "Apple M4",
+    "cores": 10,
+    "memoryGiB": 24
+  },
+  "browser": "Chrome 158.0.8127.108 headless with Metal on macOS 27.0.1",
+  "raceSettings": {
+    "tool": "tools/racebench.mjs",
+    "tier": "ultra",
+    "viewport": [
+      1920,
+      1080
+    ],
+    "dpr": 1,
+    "output": [
+      1920,
+      1080
+    ],
+    "adaptive": false,
+    "warmupSeconds": 6,
+    "speedTargetKmh": 205,
+    "camera": "chase",
+    "gpuSampleInterval": 5,
+    "unit": "ms unless named",
+    "raceTimeUnit": "s"
+  },
+  "releaseGP": {
+    "phase": "finished",
+    "lap": 3,
+    "time": 633.42,
+    "seconds": 627.41,
+    "frames": 21042,
+    "fps": 33.54,
+    "frameMs": 29.82,
+    "median": 29.3,
+    "p95": 40.7,
+    "p99": 49.8,
+    "raf95": 50,
+    "over50ms": 201,
+    "offTrackFrames": 186,
+    "programs": 99,
+    "slowestCompleteWindow": {
+      "lap": 3,
+      "endSecond": 481.68,
+      "endMetres": 2840.58,
+      "fps": 19.45,
+      "maxMs": 78.8
+    },
+    "calls": 393,
+    "triangles": 1515420,
+    "errors": 0
+  },
+  "openingNote": "First 50 timed seconds after warm-up. Two release runs and the start of each WebGPU race. Racing lines, traffic and system load differed. Off-track frames and end progress describe only the short WebGL runs.",
+  "opening": {
+    "ashcombe-gp": {
+      "release": {
+        "seconds": 50.02,
+        "frames": 1912,
+        "fps": 38.22,
+        "p95": 31.4,
+        "p99": 35.6,
+        "over50ms": 1,
+        "offTrackFrames": 0,
+        "progress": 0.25
+      },
+      "candidate": {
+        "seconds": 50.02,
+        "frames": 3001,
+        "fps": 60,
+        "p95": 18.6,
+        "p99": 19.1,
+        "over50ms": 0
+      },
+      "releaseRepeat": {
+        "seconds": 50.03,
+        "frames": 2145,
+        "fps": 42.87,
+        "p95": 29.9,
+        "p99": 38.9,
+        "over50ms": 1,
+        "rafOver20Count": 838,
+        "maxMs": 82.2,
+        "offTrackFrames": 156,
+        "progress": 0.13,
+        "warnings": [
+          "[props] 3 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+        ],
+        "meanHostBusyPct": 26
+      }
+    },
+    "ashcombe-club": {
+      "release": {
+        "seconds": 50.02,
+        "frames": 1269,
+        "fps": 25.37,
+        "p95": 52.5,
+        "p99": 138.4,
+        "over50ms": 85,
+        "offTrackFrames": 0,
+        "progress": 0.29
+      },
+      "candidate": {
+        "seconds": 50.01,
+        "frames": 3001,
+        "fps": 60,
+        "p95": 17.6,
+        "p99": 18.1,
+        "over50ms": 0
+      },
+      "releaseRepeat": {
+        "seconds": 50.03,
+        "frames": 1040,
+        "fps": 20.79,
+        "p95": 81.3,
+        "p99": 104.9,
+        "over50ms": 377,
+        "rafOver20Count": 1012,
+        "maxMs": 204.7,
+        "offTrackFrames": 0,
+        "progress": 0.37,
+        "warnings": [
+          "[props] 2 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+        ],
+        "meanHostBusyPct": 42.9
+      }
+    },
+    "thornbury-night": {
+      "release": {
+        "seconds": 50,
+        "frames": 1372,
+        "fps": 27.44,
+        "p95": 50.9,
+        "p99": 59.3,
+        "over50ms": 71,
+        "offTrackFrames": 0,
+        "progress": 0.39
+      },
+      "candidate": {
+        "seconds": 50.01,
+        "frames": 3001,
+        "fps": 60,
+        "p95": 17.6,
+        "p99": 18,
+        "over50ms": 0
+      },
+      "releaseRepeat": {
+        "seconds": 50.01,
+        "frames": 1017,
+        "fps": 20.34,
+        "p95": 63,
+        "p99": 84.1,
+        "over50ms": 368,
+        "rafOver20Count": 1015,
+        "maxMs": 173.7,
+        "offTrackFrames": 0,
+        "progress": 0.41,
+        "warnings": [
+          "[props] 1 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width",
+          "[CascadedShadows] no shadow depth texture after 240 frames — the caster pass is not running. Check renderer.shadowMap.enabled and that the cascade lights are still in the scene graph."
+        ],
+        "meanHostBusyPct": 44.6
+      }
+    },
+    "marchbank-autodrome": {
+      "release": {
+        "seconds": 50.01,
+        "frames": 2451,
+        "fps": 49.01,
+        "p95": 25.2,
+        "p99": 27.9,
+        "over50ms": 2,
+        "offTrackFrames": 0,
+        "progress": 0.34
+      },
+      "candidate": {
+        "seconds": 50.02,
+        "frames": 3001,
+        "fps": 60,
+        "p95": 17.8,
+        "p99": 18.9,
+        "over50ms": 0
+      },
+      "releaseRepeat": {
+        "seconds": 50,
+        "frames": 1488,
+        "fps": 29.76,
+        "p95": 44.5,
+        "p99": 52.8,
+        "over50ms": 29,
+        "rafOver20Count": 1345,
+        "maxMs": 160.5,
+        "offTrackFrames": 0,
+        "progress": 0.34,
+        "warnings": [
+          "[props] 1 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+        ],
+        "meanHostBusyPct": 32.8
+      }
+    },
+    "monte-carlo": {
+      "release": {
+        "seconds": 50.02,
+        "frames": 2251,
+        "fps": 45,
+        "p95": 27.5,
+        "p99": 30.5,
+        "over50ms": 3,
+        "offTrackFrames": 0,
+        "progress": 0.42
+      },
+      "candidate": {
+        "seconds": 50.02,
+        "frames": 3001,
+        "fps": 60,
+        "p95": 19.1,
+        "p99": 19.6,
+        "over50ms": 0
+      },
+      "releaseRepeat": {
+        "seconds": 50.01,
+        "frames": 1516,
+        "fps": 30.31,
+        "p95": 38.7,
+        "p99": 42.5,
+        "over50ms": 4,
+        "rafOver20Count": 1378,
+        "maxMs": 179.9,
+        "offTrackFrames": 0,
+        "progress": 0.42,
+        "warnings": [
+          "[props] 1 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+        ],
+        "meanHostBusyPct": 26.6
+      }
+    }
+  },
+  "full": {
+    "ashcombe-gp": {
+      "phase": "finished",
+      "lap": 3,
+      "time": 624.16,
+      "seconds": 618.14,
+      "frames": 37090,
+      "fps": 60,
+      "frameMs": 16.67,
+      "median": 16.7,
+      "p95": 18.7,
+      "p99": 19.3,
+      "raf95": 16.7,
+      "rafOver20Count": 0,
+      "rafMaxMs": 16.8,
+      "over20ms": 43,
+      "over50ms": 0,
+      "maxMs": 25.4,
+      "slowestWindow": 59.97,
+      "offTrackFrames": 0,
+      "programs": 33,
+      "slowestCompleteWindow": {
+        "lap": 1,
+        "endSecond": 11.02,
+        "endMetres": 262.69,
+        "fps": 59.97,
+        "maxMs": 19.2
+      },
+      "calls": 453,
+      "triangles": 1555562,
+      "errors": 0,
+      "gpuSamples": {
+        "count": 7418,
+        "meanMs": 10.29,
+        "p95Ms": 11.9,
+        "p99Ms": 12.6,
+        "maxMs": 14.16,
+        "overBudget": 0
+      },
+      "invalidGpuSamples": 0,
+      "plants": 118814,
+      "peakVisible": 18013,
+      "geometry": {
+        "prefetched": 108,
+        "predictedHits": 108,
+        "demand": 0,
+        "evicted": 0,
+        "geometryMB": 63,
+        "peakGeometryMB": 63
+      },
+      "heapMB": [
+        138,
+        183
+      ],
+      "meanHostBusyPct": 18.8,
+      "warnings": [
+        "[props] 3 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+      ]
+    },
+    "ashcombe-club": {
+      "phase": "finished",
+      "lap": 5,
+      "time": 645.76,
+      "seconds": 639.74,
+      "frames": 38295,
+      "fps": 59.86,
+      "frameMs": 16.71,
+      "median": 16.7,
+      "p95": 17.8,
+      "p99": 18.3,
+      "raf95": 16.8,
+      "rafOver20Count": 74,
+      "rafMaxMs": 66.7,
+      "over20ms": 104,
+      "over50ms": 6,
+      "maxMs": 57.9,
+      "slowestWindow": 50.44,
+      "offTrackFrames": 0,
+      "programs": 33,
+      "slowestCompleteWindow": {
+        "lap": 4,
+        "endSecond": 434.58,
+        "endMetres": 1635.72,
+        "fps": 50.44,
+        "maxMs": 57.9
+      },
+      "calls": 446,
+      "triangles": 1517142,
+      "errors": 0,
+      "gpuSamples": {
+        "count": 7659,
+        "meanMs": 10.56,
+        "p95Ms": 12.1,
+        "p99Ms": 13,
+        "maxMs": 50.53,
+        "overBudget": 18
+      },
+      "invalidGpuSamples": 0,
+      "plants": 90592,
+      "peakVisible": 16961,
+      "geometry": {
+        "prefetched": 86,
+        "predictedHits": 86,
+        "demand": 0,
+        "evicted": 0,
+        "geometryMB": 58,
+        "peakGeometryMB": 58
+      },
+      "heapMB": [
+        129,
+        155
+      ],
+      "meanHostBusyPct": 24.4,
+      "warnings": [
+        "[props] 2 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+      ]
+    },
+    "thornbury-night": {
+      "phase": "finished",
+      "lap": 5,
+      "time": 711.2,
+      "seconds": 705.21,
+      "frames": 42314,
+      "fps": 60,
+      "frameMs": 16.67,
+      "median": 16.7,
+      "p95": 18.4,
+      "p99": 19,
+      "raf95": 16.7,
+      "rafOver20Count": 0,
+      "rafMaxMs": 16.8,
+      "over20ms": 2,
+      "over50ms": 0,
+      "maxMs": 20.3,
+      "slowestWindow": 59.98,
+      "offTrackFrames": 0,
+      "programs": 33,
+      "slowestCompleteWindow": {
+        "lap": 2,
+        "endSecond": 271.77,
+        "endMetres": 4481.62,
+        "fps": 59.98,
+        "maxMs": 19.2
+      },
+      "calls": 346,
+      "triangles": 1143624,
+      "errors": 0,
+      "gpuSamples": {
+        "count": 8462,
+        "meanMs": 10.21,
+        "p95Ms": 11.9,
+        "p99Ms": 12.4,
+        "maxMs": 14.35,
+        "overBudget": 0
+      },
+      "invalidGpuSamples": 0,
+      "plants": 74265,
+      "peakVisible": 15487,
+      "geometry": {
+        "prefetched": 51,
+        "predictedHits": 51,
+        "demand": 0,
+        "evicted": 0,
+        "geometryMB": 60,
+        "peakGeometryMB": 60
+      },
+      "heapMB": [
+        139,
+        164
+      ],
+      "meanHostBusyPct": 19.9,
+      "warnings": [
+        "[props] 1 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+      ]
+    },
+    "marchbank-autodrome": {
+      "phase": "finished",
+      "lap": 4,
+      "time": 638.96,
+      "seconds": 632.96,
+      "frames": 37979,
+      "fps": 60,
+      "frameMs": 16.67,
+      "median": 16.7,
+      "p95": 18.6,
+      "p99": 19.3,
+      "raf95": 16.7,
+      "rafOver20Count": 0,
+      "rafMaxMs": 16.8,
+      "over20ms": 23,
+      "over50ms": 0,
+      "maxMs": 20.7,
+      "slowestWindow": 59.96,
+      "offTrackFrames": 0,
+      "programs": 33,
+      "slowestCompleteWindow": {
+        "lap": 3,
+        "endSecond": 472.67,
+        "endMetres": 6160.13,
+        "fps": 59.96,
+        "maxMs": 20
+      },
+      "calls": 420,
+      "triangles": 1217343,
+      "errors": 0,
+      "gpuSamples": {
+        "count": 7595,
+        "meanMs": 9.94,
+        "p95Ms": 11.6,
+        "p99Ms": 12.3,
+        "maxMs": 15.47,
+        "overBudget": 0
+      },
+      "invalidGpuSamples": 0,
+      "plants": 78468,
+      "peakVisible": 15689,
+      "geometry": {
+        "prefetched": 87,
+        "predictedHits": 87,
+        "demand": 0,
+        "evicted": 0,
+        "geometryMB": 61,
+        "peakGeometryMB": 61
+      },
+      "heapMB": [
+        135,
+        157
+      ],
+      "meanHostBusyPct": 18.1,
+      "warnings": [
+        "[props] 1 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+      ]
+    },
+    "monte-carlo": {
+      "phase": "finished",
+      "lap": 4,
+      "time": 534.75,
+      "seconds": 528.73,
+      "frames": 31724,
+      "fps": 60,
+      "frameMs": 16.67,
+      "median": 16.7,
+      "p95": 18.1,
+      "p99": 19.1,
+      "raf95": 16.7,
+      "rafOver20Count": 1,
+      "rafMaxMs": 33.4,
+      "over20ms": 31,
+      "over50ms": 0,
+      "maxMs": 39.2,
+      "slowestWindow": 59.81,
+      "offTrackFrames": 0,
+      "programs": 33,
+      "slowestCompleteWindow": {
+        "lap": 1,
+        "endSecond": 106.19,
+        "endMetres": 3278.94,
+        "fps": 59.81,
+        "maxMs": 39.2
+      },
+      "calls": 377,
+      "triangles": 1879553,
+      "errors": 0,
+      "gpuSamples": {
+        "count": 6345,
+        "meanMs": 10.17,
+        "p95Ms": 11.9,
+        "p99Ms": 12.7,
+        "maxMs": 15.07,
+        "overBudget": 0
+      },
+      "invalidGpuSamples": 0,
+      "plants": 40261,
+      "peakVisible": 9486,
+      "geometry": {
+        "prefetched": 60,
+        "predictedHits": 60,
+        "demand": 0,
+        "evicted": 0,
+        "geometryMB": 129,
+        "peakGeometryMB": 129
+      },
+      "heapMB": [
+        202,
+        280
+      ],
+      "meanHostBusyPct": 20.5,
+      "warnings": [
+        "[props] 1 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+      ]
+    }
+  },
+  "totals": {
+    "laps": 21,
+    "km": 122.21,
+    "frames": 187402,
+    "measuredSeconds": 3124.78,
+    "fps": 59.97,
+    "gpuSamples": 37479,
+    "overBudget": 18,
+    "invalidGpuSamples": 0,
+    "rafOver20Count": 75,
+    "over20ms": 203,
+    "over50ms": 6,
+    "offTrackFrames": 0,
+    "predicted": 392,
+    "demand": 0
+  },
+  "retinaSettings": {
+    "tool": "tools/racebench.mjs",
+    "tier": "ultra",
+    "viewport": [
+      1512,
+      900
+    ],
+    "dpr": 2,
+    "output": [
+      2268,
+      1350
+    ],
+    "adaptive": true,
+    "warmupSeconds": 6,
+    "speedTargetKmh": 205,
+    "camera": "chase",
+    "gpuSampleInterval": 5,
+    "unit": "ms unless named",
+    "raceTimeUnit": "s"
+  },
+  "retina": {
+    "ashcombe-gp": {
+      "phase": "racing",
+      "lap": 1,
+      "time": 84.01,
+      "seconds": 78.02,
+      "frames": 4575,
+      "fps": 58.64,
+      "frameMs": 17.05,
+      "median": 16.7,
+      "p95": 18.5,
+      "p99": 29.6,
+      "raf95": 16.8,
+      "rafOver20Count": 97,
+      "rafMaxMs": 50.1,
+      "over20ms": 177,
+      "over50ms": 0,
+      "maxMs": 48,
+      "slowestWindow": 53.99,
+      "offTrackFrames": 0,
+      "programs": 33,
+      "slowestCompleteWindow": {
+        "lap": 1,
+        "endSecond": 61.13,
+        "endMetres": 2832.7,
+        "fps": 53.99,
+        "maxMs": 48
+      },
+      "calls": 432,
+      "triangles": 1498020,
+      "errors": 0,
+      "gpuSamples": {
+        "count": 913,
+        "meanMs": 11.01,
+        "p95Ms": 15.3,
+        "p99Ms": 23.4,
+        "maxMs": 40.17,
+        "overBudget": 31
+      },
+      "invalidGpuSamples": 0,
+      "plants": 118814,
+      "peakVisible": 17097,
+      "geometry": {
+        "prefetched": 109,
+        "predictedHits": 58,
+        "demand": 0,
+        "evicted": 0,
+        "geometryMB": 63,
+        "peakGeometryMB": 63
+      },
+      "heapMB": [
+        138,
+        164
+      ],
+      "meanHostBusyPct": 24.6,
+      "warnings": [
+        "[props] 3 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+      ],
+      "output": [
+        2268,
+        1350
+      ],
+      "scales": [
+        0.65,
+        1
+      ],
+      "lastInternal": [
+        1776,
+        1057
+      ],
+      "bursts": 20
+    },
+    "ashcombe-club": {
+      "phase": "racing",
+      "lap": 1,
+      "time": 83.98,
+      "seconds": 78.03,
+      "frames": 4466,
+      "fps": 57.23,
+      "frameMs": 17.47,
+      "median": 16.7,
+      "p95": 20.8,
+      "p99": 35.3,
+      "raf95": 16.8,
+      "rafOver20Count": 171,
+      "rafMaxMs": 133.3,
+      "over20ms": 240,
+      "over50ms": 12,
+      "maxMs": 138.9,
+      "slowestWindow": 46.77,
+      "offTrackFrames": 0,
+      "programs": 33,
+      "slowestCompleteWindow": {
+        "lap": 1,
+        "endSecond": 36.07,
+        "endMetres": 1210.09,
+        "fps": 49.84,
+        "maxMs": 138.9
+      },
+      "calls": 425,
+      "triangles": 1386313,
+      "errors": 0,
+      "gpuSamples": {
+        "count": 892,
+        "meanMs": 11.06,
+        "p95Ms": 17.5,
+        "p99Ms": 30.9,
+        "maxMs": 67.7,
+        "overBudget": 54
+      },
+      "invalidGpuSamples": 0,
+      "plants": 90592,
+      "peakVisible": 12291,
+      "geometry": {
+        "prefetched": 86,
+        "predictedHits": 75,
+        "demand": 0,
+        "evicted": 0,
+        "geometryMB": 58,
+        "peakGeometryMB": 58
+      },
+      "heapMB": [
+        129,
+        152
+      ],
+      "meanHostBusyPct": 29.7,
+      "warnings": [
+        "[props] 2 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+      ],
+      "output": [
+        2268,
+        1350
+      ],
+      "scales": [
+        0.65,
+        0.93
+      ],
+      "lastInternal": [
+        1474,
+        878
+      ],
+      "bursts": 27
+    },
+    "thornbury-night": {
+      "phase": "racing",
+      "lap": 1,
+      "time": 83.33,
+      "seconds": 78.01,
+      "frames": 4136,
+      "fps": 53.02,
+      "frameMs": 18.86,
+      "median": 16.8,
+      "p95": 28.8,
+      "p99": 56.5,
+      "raf95": 33.3,
+      "rafOver20Count": 337,
+      "rafMaxMs": 183.4,
+      "over20ms": 518,
+      "over50ms": 55,
+      "maxMs": 184.8,
+      "slowestWindow": 43.6,
+      "offTrackFrames": 0,
+      "programs": 33,
+      "slowestCompleteWindow": {
+        "lap": 1,
+        "endSecond": 61.11,
+        "endMetres": 2226.87,
+        "fps": 43.6,
+        "maxMs": 184.2
+      },
+      "calls": 322,
+      "triangles": 1043274,
+      "errors": 0,
+      "gpuSamples": {
+        "count": 826,
+        "meanMs": 12.22,
+        "p95Ms": 22.2,
+        "p99Ms": 44.8,
+        "maxMs": 149.49,
+        "overBudget": 114
+      },
+      "invalidGpuSamples": 0,
+      "plants": 74265,
+      "peakVisible": 14661,
+      "geometry": {
+        "prefetched": 56,
+        "predictedHits": 56,
+        "demand": 0,
+        "evicted": 0,
+        "geometryMB": 60,
+        "peakGeometryMB": 60
+      },
+      "heapMB": [
+        139,
+        165
+      ],
+      "meanHostBusyPct": 33.1,
+      "warnings": [
+        "[props] 1 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+      ],
+      "output": [
+        2268,
+        1350
+      ],
+      "scales": [
+        0.65,
+        0.97
+      ],
+      "lastInternal": [
+        1474,
+        878
+      ],
+      "bursts": 51
+    },
+    "marchbank-autodrome": {
+      "phase": "racing",
+      "lap": 1,
+      "time": 82.83,
+      "seconds": 78.01,
+      "frames": 4247,
+      "fps": 54.44,
+      "frameMs": 18.37,
+      "median": 16.8,
+      "p95": 25.9,
+      "p99": 43.5,
+      "raf95": 33.3,
+      "rafOver20Count": 246,
+      "rafMaxMs": 216.7,
+      "over20ms": 384,
+      "over50ms": 33,
+      "maxMs": 216.9,
+      "slowestWindow": 43.09,
+      "offTrackFrames": 0,
+      "programs": 33,
+      "slowestCompleteWindow": {
+        "lap": 1,
+        "endSecond": 81.32,
+        "endMetres": 3253.23,
+        "fps": 43.09,
+        "maxMs": 216.5
+      },
+      "calls": 407,
+      "triangles": 1123810,
+      "errors": 0,
+      "gpuSamples": {
+        "count": 849,
+        "meanMs": 11.88,
+        "p95Ms": 20.4,
+        "p99Ms": 33.2,
+        "maxMs": 186.25,
+        "overBudget": 102
+      },
+      "invalidGpuSamples": 0,
+      "plants": 78468,
+      "peakVisible": 12240,
+      "geometry": {
+        "prefetched": 87,
+        "predictedHits": 86,
+        "demand": 0,
+        "evicted": 0,
+        "geometryMB": 61,
+        "peakGeometryMB": 61
+      },
+      "heapMB": [
+        135,
+        142
+      ],
+      "meanHostBusyPct": 30.5,
+      "warnings": [
+        "[props] 1 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+      ],
+      "output": [
+        2268,
+        1350
+      ],
+      "scales": [
+        0.65,
+        0.97
+      ],
+      "lastInternal": [
+        1474,
+        878
+      ],
+      "bursts": 47
+    },
+    "monte-carlo": {
+      "phase": "racing",
+      "lap": 1,
+      "time": 83.63,
+      "seconds": 78.01,
+      "frames": 4217,
+      "fps": 54.06,
+      "frameMs": 18.5,
+      "median": 16.8,
+      "p95": 27.1,
+      "p99": 45.2,
+      "raf95": 33.3,
+      "rafOver20Count": 326,
+      "rafMaxMs": 166.7,
+      "over20ms": 541,
+      "over50ms": 32,
+      "maxMs": 161.8,
+      "slowestWindow": 40.16,
+      "offTrackFrames": 0,
+      "programs": 33,
+      "slowestCompleteWindow": {
+        "lap": 1,
+        "endSecond": 41.09,
+        "endMetres": 1339.22,
+        "fps": 40.16,
+        "maxMs": 153.8
+      },
+      "calls": 342,
+      "triangles": 1814800,
+      "errors": 0,
+      "gpuSamples": {
+        "count": 823,
+        "meanMs": 11.79,
+        "p95Ms": 20.4,
+        "p99Ms": 30.8,
+        "maxMs": 133.76,
+        "overBudget": 70
+      },
+      "invalidGpuSamples": 0,
+      "plants": 40261,
+      "peakVisible": 8015,
+      "geometry": {
+        "prefetched": 62,
+        "predictedHits": 62,
+        "demand": 0,
+        "evicted": 0,
+        "geometryMB": 129,
+        "peakGeometryMB": 129
+      },
+      "heapMB": [
+        203,
+        265
+      ],
+      "meanHostBusyPct": 32.9,
+      "warnings": [
+        "[props] 1 placement(s) pushed clear of the carriageway — designed setbacks are too small for the current road width"
+      ],
+      "output": [
+        2268,
+        1350
+      ],
+      "scales": [
+        0.65,
+        1
+      ],
+      "lastInternal": [
+        1474,
+        878
+      ],
+      "bursts": 53
+    }
+  },
+  "temporal": {
+    "tool": "tools/temporalcheck.mjs",
+    "views": [
+      {
+        "mode": 0,
+        "frames": 32,
+        "width": 640,
+        "height": 320,
+        "native": {
+          "scale": 1,
+          "count": 32,
+          "valid": 32,
+          "mean": 69.907,
+          "meanSigma": 0.308,
+          "highVariancePixels": 660,
+          "mae": null
+        },
+        "temporal": {
+          "scale": 0.75,
+          "count": 32,
+          "valid": 32,
+          "mean": 70.112,
+          "meanSigma": 0.39,
+          "highVariancePixels": 971,
+          "mae": 1.475
+        },
+        "empty": {
+          "scale": 0.75,
+          "count": 32,
+          "valid": 0,
+          "mean": 70.298,
+          "meanSigma": 3.691,
+          "highVariancePixels": 24954,
+          "mae": 3.324
+        },
+        "panning": {
+          "scale": 0.75,
+          "count": 16,
+          "valid": 16,
+          "mean": 70.512,
+          "meanSigma": 1.739,
+          "highVariancePixels": 10333,
+          "mae": 2.71
+        },
+        "panningEmpty": {
+          "scale": 0.75,
+          "count": 16,
+          "valid": 0,
+          "mean": 70.298,
+          "meanSigma": 3.642,
+          "highVariancePixels": 24893,
+          "mae": 3.323
+        }
+      },
+      {
+        "mode": 5,
+        "frames": 32,
+        "width": 640,
+        "height": 320,
+        "native": {
+          "scale": 1,
+          "count": 32,
+          "valid": 32,
+          "mean": 84.518,
+          "meanSigma": 0.256,
+          "highVariancePixels": 402,
+          "mae": null
+        },
+        "temporal": {
+          "scale": 0.75,
+          "count": 32,
+          "valid": 32,
+          "mean": 84.733,
+          "meanSigma": 0.337,
+          "highVariancePixels": 584,
+          "mae": 1.208
+        },
+        "empty": {
+          "scale": 0.75,
+          "count": 32,
+          "valid": 0,
+          "mean": 84.916,
+          "meanSigma": 2.978,
+          "highVariancePixels": 18757,
+          "mae": 2.683
+        },
+        "panning": {
+          "scale": 0.75,
+          "count": 16,
+          "valid": 16,
+          "mean": 85.073,
+          "meanSigma": 1.681,
+          "highVariancePixels": 7006,
+          "mae": 2.36
+        },
+        "panningEmpty": {
+          "scale": 0.75,
+          "count": 16,
+          "valid": 0,
+          "mean": 84.917,
+          "meanSigma": 2.932,
+          "highVariancePixels": 18668,
+          "mae": 2.683
+        }
+      }
+    ]
+  },
+  "compatibility": {
+    "tool": "tools/rendercheck.mjs",
+    "cases": [
+      {
+        "name": "menu",
+        "backend": "webgpu"
+      },
+      {
+        "name": "no-timestamps",
+        "backend": "webgpu"
+      },
+      {
+        "name": "loss",
+        "backend": "webgpu",
+        "afterLoss": "webgl",
+        "before": {
+          "frame": 313,
+          "phase": "racing",
+          "time": 2.1999000000000004,
+          "lap": 1,
+          "progress": 0
+        },
+        "after": {
+          "sameScene": true,
+          "frame": 321,
+          "phase": "racing",
+          "time": 2.316599999999999,
+          "lap": 1,
+          "progress": 0,
+          "speed": 13.51219065736028
+        }
+      },
+      {
+        "name": "webgl",
+        "backend": "webgl"
+      },
+      {
+        "name": "mobile",
+        "backend": "webgl"
+      },
+      {
+        "name": "absent",
+        "backend": "webgl"
+      },
+      {
+        "name": "denied",
+        "backend": "webgl"
+      },
+      {
+        "name": "software",
+        "backend": "webgl"
+      },
+      {
+        "name": "rejected",
+        "backend": "webgl"
+      },
+      {
+        "name": "pipeline",
+        "backend": "webgl"
+      },
+      {
+        "name": "timeout",
+        "backend": "webgl"
+      }
+    ]
+  }
+}

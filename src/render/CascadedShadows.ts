@@ -308,7 +308,7 @@ export class CascadedShadows {
   private readyWait = 0;
   private reported = false;
 
-  constructor(private ctx: GameContext) {
+  constructor(private ctx: GameContext, private renderer: THREE.WebGLRenderer) {
     this.cascades = clamp(Math.round(ctx.quality.shadowCascades) || 3, 1, 4);
     const n = this.cascades;
     const base = ctx.quality.shadowMapSize;
@@ -366,8 +366,8 @@ export class CascadedShadows {
     this.mapTexel = new Float32Array(n * 2);
 
     // Raw depth reads are only possible with a non-comparison sampler.
-    ctx.renderer.shadowMap.enabled = true;
-    ctx.renderer.shadowMap.type = THREE.BasicShadowMap;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.BasicShadowMap;
 
     const noise = textures.blueNoise(this.noiseSize);
 
@@ -620,7 +620,7 @@ export class CascadedShadows {
     // gives us a readable depth texture (compareFunction null, NearestFilter)
     // when the type is not PCFShadowMap, and a plain assignment of the same
     // value is a no-op inside three, so this costs a comparison.
-    const sm = this.ctx.renderer.shadowMap;
+    const sm = this.renderer.shadowMap;
     if (sm.type !== THREE.BasicShadowMap) sm.type = THREE.BasicShadowMap;
     if (!sm.enabled) sm.enabled = true;
 
@@ -861,7 +861,7 @@ export class CascadedShadows {
    * front of the depth at which the cascade starts being sampled.
    */
   private hookShadowPass() {
-    const sm = this.ctx.renderer.shadowMap;
+    const sm = this.renderer.shadowMap;
     if (this.origShadowRender || typeof sm.render !== 'function') return;
     this.shadowMapRef = sm;
     this.origShadowRender = sm.render;

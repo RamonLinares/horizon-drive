@@ -60,10 +60,10 @@ const _size = new THREE.Vector2();
 const MAX_DEVICE_PIXELS = 2.1e6;
 const MAX_SUPERSAMPLE = 1.5;
 
-function resolutionCap(q: QualitySettings): number {
+function resolutionCap(q: QualitySettings, maxPixels = MAX_DEVICE_PIXELS): number {
   const cssPixels = Math.max(1, window.innerWidth * window.innerHeight);
   return Math.min(q.maxPixelRatio, window.devicePixelRatio || 1, MAX_SUPERSAMPLE,
-    Math.sqrt(MAX_DEVICE_PIXELS / cssPixels));
+    Math.sqrt(maxPixels / cssPixels));
 }
 
 /** The governor needs to know when further reductions no longer change
@@ -173,11 +173,12 @@ export function createRenderer(host: HTMLElement, q: QualitySettings): THREE.Web
  * The ratio itself, and the budget that bounds it, are in `resolutionCap`.
  */
 export function applyResolution(
-  renderer: THREE.WebGLRenderer,
+  renderer: Pick<THREE.WebGLRenderer, 'getPixelRatio' | 'setPixelRatio' | 'getSize' | 'setSize' | 'domElement'>,
   q: QualitySettings,
   scale: number,
+  maxPixels = MAX_DEVICE_PIXELS,
 ): void {
-  const ratio = resolutionCap(q) * Math.max(minimumRenderScale(q), scale);
+  const ratio = resolutionCap(q,maxPixels) * Math.max(minimumRenderScale(q), scale);
   const changed = Math.abs(renderer.getPixelRatio() - ratio) > 1e-4;
   if (changed) renderer.setPixelRatio(ratio);
   // Assigning canvas.width/height reallocates and clears the drawing buffer even

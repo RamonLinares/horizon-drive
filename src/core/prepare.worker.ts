@@ -1,8 +1,14 @@
-import { generateTerrainFields, type TerrainFields } from '../world/Terrain';
+import { generateTerrainFields, shadeGround, TerrainSampler, type GroundJob, type TerrainFields } from '../world/Terrain';
+import { designCircuit } from '../world/RoadNetwork';
 import { setSessionCircuitId } from '../world/circuits';
-import { generateSurface, type SurfaceName, type SurfacePixels } from './Textures';
+import { generateAtlas, generateMask, generateSurface, type AtlasName, type AtlasPixels,
+  type MaskName, type MaskPixels, type SurfaceName, type SurfacePixels } from './Textures';
+import { generateZinc, type ZincPixels } from '../world/zinc';
 
+export type TerrainBatch = { fields: TerrainFields; design: ReturnType<typeof designCircuit> };
 export type TerrainJob = { id: string; detail: number; family: string };
+export type DetailJob = { atlases: AtlasName[]; masks: [MaskName, number][]; zinc: number };
+export type DetailBatch = { sprites: AtlasPixels[]; masks: MaskPixels[]; zinc: ZincPixels };
 export type SurfaceJob = { surfaces: SurfaceName[] };
 export type SurfaceBatch = [SurfaceName, SurfacePixels][];
 
@@ -51,9 +57,18 @@ async function landscape({ id, detail, family }: TerrainJob): Promise<TerrainFie
   return fields;
 }
 
-self.onmessage = async ({ data }: MessageEvent<TerrainJob | SurfaceJob>) => {
+self.onmessage = async ({ data }: MessageEvent<TerrainJob | SurfaceJob | DetailJob | GroundJob>) => {
   try {
-    if ('surfaces' in data) {
+    if ('heights' in data) {
+      const result = shadeGround(data);
+      self.postMessage(result, { transfer: [result.data.buffer] });
+    } else if ('atlases' in data) {
+      const sprites = data.atlases.map(name => generateAtlas(name));
+      const masks = data.masks.map(([name, size]) => generateMask(name, size));
+      const zinc = generateZinc(data.zinc);
+      const images = [...sprites.map(a => a.img), ...masks.map(m => m.img), ...Object.values(zinc)];
+      self.postMessage({ sprites, masks, zinc }, { transfer: images.map(img => img.data.buffer) });
+    } else if ('surfaces' in data) {
       const batch: SurfaceBatch = [];
       const buffers: Transferable[] = [];
       for (const name of data.surfaces) {
@@ -66,7 +81,9 @@ self.onmessage = async ({ data }: MessageEvent<TerrainJob | SurfaceJob>) => {
       self.postMessage(batch, { transfer: buffers });
     } else {
       const fields = await landscape(data);
-      self.postMessage(fields, { transfer: Object.values(fields).map(field => field.buffer) });
+      const base = new TerrainSampler(fields);
+      const design = designCircuit((x, z) => base.sampleHeight(x, z));
+      self.postMessage({ fields, design }, { transfer: Object.values(fields).map(field => field.buffer) });
     }
   } catch (error) {
     console.warn('Background preparation failed', error);

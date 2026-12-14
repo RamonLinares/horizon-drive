@@ -1924,6 +1924,34 @@ export class Scatter {
   private readonly batches: Batch[] = [];
   private readonly tiled: TiledBatch[] = [];
   private readonly far: FarBatch[] = [];
+  private gpuCulling = false;
+  private readonly planting = new WeakMap<THREE.Material, PatchOpts>();
+
+  /** The immutable CPU sources remain valid during WebGPU rendering.
+   * Rebuild visible batches at the live camera if the device is lost. */
+  useCPUVisibility() {
+    this.gpuCulling = false;
+    this.lastCam.setScalar(1e9);
+    this.farPrimed = false;
+    this.update(0, this.ctx);
+  }
+
+  /** Native shaders share the same per-species stock, wind, detail and
+   * cross-fade parameters as the WebGL material patches. */
+  renderSettings(material: THREE.Material) {
+    return this.planting.get(material);
+  }
+
+  /** On WebGPU each species shares one immutable transform stream across
+   * its LODs. Only the small, continuously re-seeded grass rings stay on CPU. */
+  takeRenderSources() {
+    this.gpuCulling = true;
+    const sources = [...this.tiled, ...this.far];
+    return sources.map(({ src, batch, range }) => ({
+      matrices: src.m, meshes: batch.meshes, range,
+      near: sources.reduce((r, b) => b.src === src && b.range < range ? Math.max(r, b.range) : r, 0),
+    }));
+  }
 
   // ── shared shader state ──────────────────────────────────────────────
   private readonly u = {
@@ -1959,6 +1987,7 @@ export class Scatter {
 
   // ── ground-cover rings ───────────────────────────────────────────────
   private gEnabled = false;
+  private coverPending = false;
   private readonly rings: CoverRing[] = [];
   private readonly ringRules: RingRule[] = [];
 
@@ -2611,6 +2640,7 @@ export class Scatter {
     name: string,
   ): MatPair {
     base.name = name;
+    this.planting.set(base, o);
     this.patch(base, o, true);
     let depth: THREE.MeshDepthMaterial | null = null;
     let depthU: ScProgramUniforms | null = null;
@@ -3937,6 +3967,9 @@ export class Scatter {
     if (!this.street) this.placeWindbreaks(treeB, a);
     if (this.street) this.placePalmAvenue(treeB, a);
     this.placeRocks(rockB, Math.round((this.street ? 2200 : 3600) * clamp(d, 0.4, 1.2)), a);
+    if (!this.street && 'device' in this.ctx.renderer && (q.tier === 'high' || q.tier === 'ultra')) {
+      this.placeRoadCuts(rockB, bushB, a);
+    }
     this.placeUndergrowth(
       bushB, fernB,
       // 6500 → 8000: low bush cover is the cheapest texture-breakup the
@@ -4712,6 +4745,84 @@ export class Scatter {
     }
   }
 
+  /** Broken beds exposed by cutting through a hillside. Reuse the existing
+   * rock meshes and visibility batches, with the same road, water and venue
+   * exclusions. Cluster the small fragments around a buried slab and only
+   * place them on steep surfaces facing the road. */
+  private placeRoadCuts(out: SourceBuilder[], scrub: SourceBuilder[], assets: BuiltAssets): void {
+    const n = this.rsX.length;
+    for (let i=0; i<n; i++) {
+      const prev = (i+n-1)%n, next = (i+1)%n;
+      const dx = this.rsX[next]-this.rsX[prev], dz = this.rsZ[next]-this.rsZ[prev];
+      const inverse = 1 / Math.max(.001,Math.hypot(dx,dz));
+      const tx = dx*inverse, tz = dz*inverse;
+      for (let side=-1; side<=1; side+=2) {
+        const edge = this.rsW[i] + this.roadExtra + 3.2;
+        const mass = this.splineNoise(i, 7, 235+side);
+        // Spreading banks of low scrub break up dry road cuts above the
+        // forest line. Use the same batches and clearance checks as the
+        // woodland shrubs, with a separate seed from the geological layers.
+        const patch = this.splineNoise(i, 17, 907+side);
+        for (let row=0; row<3; row++) {
+          const key = side*(row+1);
+          if (ih(i,key,239) > .09 + .65*patch*patch) continue;
+          const across = side*(edge + (row+ih(i,key,240))*(4.4+3.1*row));
+          const size = .51+.71*ih(i,key,241);
+          const count = 2+Math.floor(ih(i,key,242)*5);
+          for (let j=0; j<count; j++) {
+            const h = 243+j*8;
+            const a = (ih(i,key,h)-.5)*7.5;
+            const b = across+(ih(i,key,h+1)-.5)*4.;
+            const x = this.rsX[i]+tx*a+tz*b, z = this.rsZ[i]+tz*a-tx*b;
+            const kind = ih(i,key,h+2)<.56 ? 2 : 1;
+            const width = size*(.43+.75*ih(i,key,h+3));
+            const height = width*(.55+.53*ih(i,key,h+4));
+            const radius = width*assets.bushes[kind].radius;
+            if (this.roadClear(x,z) < 2.45+radius || !this.groundOk(x,z,.68,0,395)) continue;
+            if (_surf.normal.y > .976 && _surf.height < 130) continue;
+            _v.copy(_surf.normal).lerp(UP,.29).normalize();
+            _q.setFromUnitVectors(UP,_v);
+            _q2.setFromAxisAngle(UP,ih(i,key,h+5)*TAU);
+            _q.multiply(_q2);
+            scrub[kind].push(x,_surf.height-.081*height,z,_q,width,height,width,0,radius);
+          }
+        }
+        for (let layer=0; layer<6; layer++) {
+          const key = side*(layer+1);
+          if (ih(i,key,133) > .27+.56*mass) continue;
+          const across = side*(edge + (layer + ih(i,key,136))*(3.25 + .96*layer));
+          const along = (ih(i,key,137)-.5)*3.;
+          const px = this.rsX[i]+tz*across+tx*along;
+          const pz = this.rsZ[i]-tx*across+tz*along;
+          if (!this.groundOk(px,pz,.26,0,500) || _surf.normal.y > .89) continue;
+          if (side*(tz*_surf.normal.x-tx*_surf.normal.z) > -.19) continue;
+          const pitch = Math.atan2(-tz,tx)+(ih(i,key,138)-.5)*.51;
+          const scale = (.81+ih(i,key,139)*1.51)*(.86+.38*mass);
+          const pieces = 3+Math.floor(ih(i,key,132)*5);
+          for (let j=0; j<pieces; j++) {
+            const h = 143+8*j;
+            const a = j ? (ih(i,key,h)-.5)*scale*3.1 : 0;
+            const b = j ? (ih(i,key,h+1)-.5)*scale*1.72 : 0;
+            const x = px + tx*a+tz*b, z = pz+tz*a-tx*b;
+            const v = j === 0 || ih(i,key,h+2) < .57 ? 1 : 0;
+            const size = scale * (j ? .15+.62*ih(i,key,h+3)**2 : 1);
+            const sx = size*(.88+.77*ih(i,key,h+4));
+            const sy = size*(.55+.59*ih(i,key,h+5));
+            const sz = size*(.54+.5*ih(i,key,h+6));
+            const radius = assets.rocks[v].radius*Math.max(sx,sy,sz);
+            if (this.roadClear(x,z) < 2.3+radius) continue;
+            if (j && (!this.groundOk(x,z,.26,0,500) || _surf.normal.y > .94)) continue;
+            _v.copy(_surf.normal).lerp(UP,.18).normalize();
+            _q.setFromUnitVectors(UP,_v);
+            _q2.setFromAxisAngle(UP,pitch+(ih(i,key,h+7)-.5)*.48);
+            _q.multiply(_q2);
+            out[v].push(x,_surf.height-sy*(v ? .2 : .43),z,_q,sx,sy,sz,0,radius);
+          }
+        }
+      }
+    }
+  }
+
   private placeUndergrowth(
     bushOut: SourceBuilder[], fernOut: SourceBuilder,
     bushBudget: number, fernBudget: number, a: BuiltAssets,
@@ -5094,6 +5205,7 @@ export class Scatter {
   }
 
   private updateRings(): void {
+    this.coverPending = false;
     const cam = this.ctx.camera.position;
     for (let ri = 0; ri < this.rings.length; ri++) {
       const r = this.rings[ri];
@@ -5115,6 +5227,10 @@ export class Scatter {
         this.seedRingSlot(r, rule, slot, cx, cz);
         budget--;
       }
+      // After a reset or a camera cut the car may stop before all old
+      // slots have been replaced. Keep spending the same bounded budget
+      // while stationary until both rings have caught up.
+      if (budget === 0) this.coverPending = true;
       r.primed = true;
 
       const dst = b.data;
@@ -5216,12 +5332,13 @@ export class Scatter {
       this.lastCam.copy(cam.position);
       this.lastFwd.copy(_fwd);
       this.lastSunDir.copy(this.sunDir);
-      this.rebuildTiles(cam.position.x, cam.position.z);
+      if (!this.gpuCulling) this.rebuildTiles(cam.position.x, cam.position.z);
       if (this.gEnabled) this.updateRings();
-    } else if (this.gEnabled && !this.ringsPrimed()) {
+    } else if (this.gEnabled && (this.coverPending || !this.ringsPrimed())) {
       this.updateRings();
     }
 
+    if (this.gpuCulling) return;
     // The far LOD on its own, much lazier, schedule.
     const farMoved = _v.copy(cam.position).sub(this.farCam).lengthSq() > 16 * 16;
     const farTurned = _fwd.dot(this.farFwd) < 0.9987;   // ~2.9 degrees

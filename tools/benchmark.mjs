@@ -12,7 +12,7 @@ const urls = process.argv.slice(2);
 if (!urls.length) throw new Error('Provide at least one production preview URL');
 const retina = process.env.RETINA === '1';
 const viewport = retina ? {width: 1512, height: 900} : {width: 1920, height: 1080};
-const menuMs = 2500, warmupMs = retina ? 13000 : 5500;
+const menuMs = Number(process.env.MENU_MS ?? 2500), warmupMs = retina ? 13000 : 5500;
 const out = process.env.OUT || 'shots/benchmark';
 mkdirSync(out, { recursive: true });
 const browser = await chromium.launch({
@@ -24,7 +24,7 @@ const context = await browser.newContext({ viewport, deviceScaleFactor: retina ?
 async function measure(page) {
   return page.evaluate(() => new Promise(resolve => {
     const { renderer, physics, frame } = window.__game;
-    const gl = renderer.getContext();
+    const canvas = renderer.domElement;
     const samples = [];
     const start = performance.now();
     let previous = start;
@@ -38,7 +38,8 @@ async function measure(page) {
       const ms = (now - start) / frames;
       resolve({
         frames, ms, fps: 1000 / ms, p95: samples[Math.floor(samples.length * 0.95)],
-        buffer: [gl.drawingBufferWidth, gl.drawingBufferHeight],
+        buffer: [canvas.width, canvas.height],
+        ...window.__post?.metrics?.(),
         kmh: physics.telemetry.speedAbs * 3.6,
         calls: renderer.info.render.calls, triangles: renderer.info.render.triangles,
         ...renderer.info.memory, programs: renderer.info.programs.length,
@@ -64,12 +65,19 @@ try {
     const circuit = await button.getAttribute('aria-label');
     await page.waitForTimeout(menuMs);
     await page.evaluate(() => {
-      document.addEventListener('click', () => { window.clicked = performance.now(); }, { once: true });
+      window.stages = [];
+      document.addEventListener('click', () => { window.clicked = performance.now(); }, { capture: true, once: true });
+      const stage = document.getElementById('boot-status');
+      const progress = new MutationObserver(() => {
+        window.stages.push({ name: stage.textContent, ms: +(performance.now() - window.clicked).toFixed(1) });
+      });
+      progress.observe(stage, { childList: true, characterData: true, subtree: true });
       const boot = document.getElementById('boot');
       const watch = new MutationObserver(() => {
         if (boot.classList.contains('done')) {
           window.loadMs = performance.now() - window.clicked;
           watch.disconnect();
+          progress.disconnect();
         }
       });
       watch.observe(boot, { attributes: true });
@@ -78,13 +86,19 @@ try {
     await page.waitForFunction(() => window.__game && window.loadMs, null, { timeout: 120000 });
     const boot = await page.evaluate(pin => {
       const g = window.__game;
-      const gl = g.renderer.getContext();
-      const ext = gl.getExtension('WEBGL_debug_renderer_info');
-      if (pin) g.renderer.setPixelRatio = () => {};
+      const canvas = g.renderer.domElement;
+      const gl = g.renderer.getContext?.();
+      const ext = gl?.getExtension('WEBGL_debug_renderer_info');
+      if (pin) {
+        g.renderer.setPixelRatio = () => {};
+        window.__post?.setAdaptive?.(false);
+      }
       return {
-        loadMs: window.loadMs, tier: g.quality.tier,
-        gpu: ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL),
-        buffer: [gl.drawingBufferWidth, gl.drawingBufferHeight],
+        loadMs: window.loadMs, stages: window.stages, tier: g.quality.tier,
+        backend: window.__post?.backend || 'webgl',
+        gpu: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : window.__post?.gpuName,
+        buffer: [canvas.width, canvas.height],
+        ...window.__post?.metrics?.(),
       };
     }, !retina);
     console.log(url, circuit, boot);
@@ -95,24 +109,46 @@ try {
     const drive = await measure(page);
     await page.screenshot({path: `${out}/${i}-drive.png`, scale: 'css'});
     await page.keyboard.up('w');
-    const terrainHash = await page.evaluate(() => {
-      let h = 0x811c9dc5;
-      for (const b of new Uint8Array(window.__game.terrain.heights.buffer)) h = Math.imul(h ^ b, 16777619);
-      return (h >>> 0).toString(16);
+    // WebGPU normally exposes only a vendor/architecture, whereas ANGLE
+    // reports a model. Use the same WebGL probe on both pages, *after* timing.
+    const { terrainHash, fields, glAdapter } = await page.evaluate(() => {
+      const digest = array => {
+        if (!array) return null;
+        let h = 0x811c9dc5;
+        for (const b of new Uint8Array(array.buffer, array.byteOffset, array.byteLength))
+          h = Math.imul(h ^ b, 16777619);
+        return (h >>> 0).toString(16);
+      };
+      const { terrain, road } = window.__game;
+      const fields = {
+        ground: digest(terrain.data), biome: digest(terrain.biome), surface: digest(terrain.surf),
+        road: digest(road.design.y), far: digest(terrain.far),
+      };
+      const gl = document.createElement('canvas').getContext('webgl2', { powerPreference: 'high-performance' });
+      const ext = gl?.getExtension('WEBGL_debug_renderer_info');
+      const glAdapter = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : null;
+      gl?.getExtension('WEBGL_lose_context')?.loseContext();
+      return { terrainHash: digest(terrain.heights), fields, glAdapter };
     });
     const result = {
       url, circuit, viewport, retina, menuMs, warmupMs, browser: browser.version(),
-      boot, grid, drive, terrainHash, warnings: [...warnings], errors,
+      boot, grid, drive, terrainHash, fields, glAdapter, warnings: [...warnings], errors,
     };
     writeFileSync(`${out}/${i}.json`, JSON.stringify(result, null, 2));
     console.log({grid, drive, terrainHash, errors, warnings: [...warnings].slice(0, 3)});
-    const match = [circuit, boot.tier, boot.gpu, terrainHash].join('|');
+    const match = [circuit, boot.tier, glAdapter || boot.gpu, terrainHash, ...Object.values(fields)].join('|');
     reference ??= match;
     if (reference !== match) {
       console.error('Different circuit, GPU, quality tier or terrain. Results are not directly comparable.');
       process.exitCode = 1;
     }
-    if (!retina && [grid, drive].some(s => s.buffer[0] !== viewport.width || s.buffer[1] !== viewport.height)) {
+    const requested = new URL(url).searchParams.get('renderer');
+    if (requested && requested !== boot.backend) {
+      console.error('Requested backend', requested, 'but ran', boot.backend);
+      process.exitCode = 1;
+    }
+    if (!retina && [grid, drive].some(s => s.buffer[0] !== viewport.width || s.buffer[1] !== viewport.height
+        || (s.internal && String(s.internal) !== String(s.buffer)))) {
       console.error('Drawing buffer changed during the fixed-resolution test.');
       process.exitCode = 1;
     }

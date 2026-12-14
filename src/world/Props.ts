@@ -118,8 +118,8 @@ import type { GameContext, RoadSample } from '../core/types';
 import { clamp, lerp, smoothstep, TAU } from '../core/types';
 import {
   textures, makeCanvas, generate, toTexture,
-  fbm, worley, worleyEdge, valueNoise, heightToNormal,
 } from '../core/Textures';
+import { generateZinc, type ZincPixels } from './zinc';
 import type { SurfaceName } from '../core/Textures';
 import { getCircuitConditions, getCircuitInfo } from './circuits';
 import * as circuitModule from './circuits';
@@ -1377,69 +1377,7 @@ function buildDirectionBoards(w: number): THREE.Texture {
   return t;
 }
 
-/**
- * Hot-dip galvanised steel — the finish on every guardrail, post, column and
- * sign leg in the world, and previously the reason all of them read as "uniform
- * light grey with no galvanised mottling".
- *
- * Three things make zinc legible: the *spangle* (the crystal grains a hot-dip
- * coating freezes into, tens of millimetres across), fine longitudinal drag
- * marks from the rolling mill, and patchy white-rust oxide that goes dull and
- * dielectric where water sits. All three go in, and the oxide drives metalness
- * down as well as roughness up — dirt is not a metal, and letting it stay
- * metallic is what makes procedural steel look like grey plastic.
- */
-function buildGalvMaps(n: number, aniso: number): {
-  map: THREE.Texture; normalMap: THREE.Texture; ormMap: THREE.Texture;
-} {
-  const np = n * n;
-  const hgt = new Float32Array(np);
-  const cellF = new Float32Array(np);
-  const edgeF = new Float32Array(np);
-  const scrF = new Float32Array(np);
-  const oxF = new Float32Array(np);
-  for (let y = 0; y < n; y++) {
-    const v = (y + 0.5) / n;
-    for (let x = 0; x < n; x++) {
-      const u = (x + 0.5) / n;
-      const i = y * n + x;
-      const cell = worley(u, v, 7, 4211);          // spangle interiors
-      const edge = worleyEdge(u, v, 7, 4211);      // crystal boundaries
-      // Scratches run along U (the length of a swept beam) and are constant in
-      // U, which is both physically right for rolled stock and the only way to
-      // get an anisotropic feature out of a square-period lattice noise.
-      const sc = (valueNoise(0.5, v * 96, 96, 313) - 0.5) * 0.66
-        + (valueNoise(0.5, v * 32, 32, 907) - 0.5) * 0.34;
-      const mask = 0.35 + 0.85 * valueNoise(u * 6, v * 6, 6, 411);
-      const ox = fbm(u, v, { octaves: 4, frequency: 3, seed: 77 });
-      cellF[i] = cell; edgeF[i] = edge; scrF[i] = sc * mask; oxF[i] = ox;
-      hgt[i] = 0.52 * (1 - edge) + 0.26 * cell + 0.22 * (scrF[i] + 0.5);
-    }
-  }
-  const nrm = heightToNormal(hgt, n, 1.5, { heightScale: 0.0016, tileMetres: 1.2 });
-  const alb = new ImageData(n, n);
-  const orm = new ImageData(n, n);
-  const ad = alb.data, od = orm.data;
-  for (let i = 0, p = 0; i < np; i++, p += 4) {
-    const ox = smoothstep(0.38, 0.72, oxF[i]);                // white-rust patches
-    const sp = (cellF[i] - 0.5) * 0.34 + scrF[i] * 0.5 - edgeF[i] * 0.10;
-    // Weathered zinc → dull oxide, sRGB. Pass-09 measured the old base
-    // (0.815–0.85) rendering the whole barrier as a blown cream smear brighter
-    // than the concrete viaduct behind it: albedo that bright plus metalness 1
-    // leaves nowhere for a sky reflection to go but white. Real service-age
-    // galvanising is a MID-GREY — the brightness of a rail in sun must come
-    // from the anisotropic specular streak, not from the diffuse floor.
-    const r = (0.565 + sp * 0.15) * (1 - ox) + (0.415 + sp * 0.07) * ox;
-    const g = (0.578 + sp * 0.15) * (1 - ox) + (0.420 + sp * 0.07) * ox;
-    const b = (0.594 + sp * 0.15) * (1 - ox) + (0.408 + sp * 0.07) * ox;
-    ad[p] = r * 255; ad[p + 1] = g * 255; ad[p + 2] = b * 255; ad[p + 3] = 255;
-    od[p] = 255;                                              // AO (unused slot)
-    od[p + 1] = (0.40 + edgeF[i] * 0.10 + ox * 0.42 + scrF[i] * 0.12) * 255;
-    // Oxide is dielectric. This also keeps a diffuse floor over ~a third of the
-    // surface, so the barrier can never go black if the IBL is weak.
-    od[p + 2] = (1.0 - ox * 0.62) * 255;
-    od[p + 3] = 255;
-  }
+function buildGalvMaps({ alb, nrm, orm }: ZincPixels, aniso: number) {
   const map = toTexture(alb, { srgb: true, anisotropy: aniso });
   const normalMap = toTexture(nrm, { anisotropy: aniso });
   const ormMap = toTexture(orm, { anisotropy: aniso });
@@ -1487,6 +1425,7 @@ function wireMaterial(color: number, opacity: number, near: number, far: number,
          diffuseColor.a *= 1.0 - smoothstep( ${near.toFixed(1)}, ${far.toFixed(1)}, vWireZ );`,
       );
   };
+  shaders.set(mat, { fade: { mode: 'wire', start: near, end: far } });
   mat.customProgramCacheKey = () => `props-wire-${key}`;
   return mat;
 }
@@ -1538,6 +1477,20 @@ function wireMaterial(color: number, opacity: number, near: number, far: number,
  * past `cutoff`, i.e. once every fragment in it has already been discarded.
  */
 type FadeMode = 'shrink' | 'dither';
+
+// Native pipelines cannot execute Three's onBeforeCompile hooks. Describe
+// the same authoring data at construction so camera and shadow passes use
+// exactly the cutoffs selected by the quality tier. Keep the source for
+// live night lighting, since a material clone snapshots emissiveIntensity.
+interface PropShader {
+  source?: THREE.Material;
+  fade?: { mode: FadeMode | 'wire'; start: number; end: number };
+  retro?: { power: number; gain: { value: number } };
+}
+const shaders = new WeakMap<THREE.Material, PropShader>();
+const fadingChunks = new WeakMap<THREE.Object3D, THREE.Material>();
+export function propShader(material: THREE.Material) { return shaders.get(material); }
+export function propFade(mesh: THREE.Object3D) { return fadingChunks.get(mesh); }
 
 /** Fade completes this fraction of the way to the cull distance. */
 const FADE_END = 0.985;
@@ -2077,7 +2030,7 @@ class PropMaterials {
    */
   shadowDistance = 320;
 
-  constructor(private tier: QualityTier, private register?: (m: THREE.Material) => void) {
+  constructor(private tier: QualityTier, private register?: (m: THREE.Material) => void, zinc?: ZincPixels) {
     const big = tier === 'low' ? 256 : 512;
     const small = tier === 'low' ? 128 : 256;
 
@@ -2139,7 +2092,7 @@ class PropMaterials {
     // gives it the right high-frequency break-up, and per-frame vertex colour
     // does the species/season variation. Solid (no alpha) on purpose — an alpha
     // hedge costs a discard on 19 km of geometry and reads no better at 20 m.
-    std('hedge', 'grass', big, { color: gain(1.0), roughness: 0.97 }, 0.5);
+    std('hedge', 'grass', big, { color: gain(1.0), roughness: 0.97 }, 0.5).name = 'props.hedge';
 
     // ── galvanised steel ------------------------------------------------------
     // Own maps rather than `metalPainted`: barriers, posts, columns and sign
@@ -2148,7 +2101,8 @@ class PropMaterials {
     {
       // 256² over a 1.2 m tile is 4.7 mm/texel — well past what a barrier seen
       // from 2 m resolves, and the worley/fbm stack is not cheap at boot.
-      const gm = buildGalvMaps(tier === 'low' ? 128 : tier === 'ultra' ? 512 : 256, textures.anisotropy);
+      const size = tier === 'low' ? 128 : tier === 'ultra' ? 512 : 256;
+      const gm = buildGalvMaps(zinc ?? generateZinc(size), textures.anisotropy);
       this.disposables.push(gm.map, gm.normalMap, gm.ormMap);
       const mat = new THREE.MeshStandardMaterial({
         map: gm.map, normalMap: gm.normalMap,
@@ -2376,6 +2330,7 @@ class PropMaterials {
    */
   private hookRetro(mat: THREE.MeshStandardMaterial, power: number, key: string) {
     const uRetro = this.uRetro;
+    shaders.set(mat, { retro: { power, gain: uRetro } });
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uRetro = uRetro;
       shader.fragmentShader = shader.fragmentShader
@@ -2413,6 +2368,7 @@ class PropMaterials {
     const baseCompile = src.onBeforeCompile;
     const baseKey = src.customProgramCacheKey ? src.customProgramCacheKey() : '';
     m = src.clone();
+    shaders.set(m, { ...shaders.get(src), source: src, fade: { mode, start: d0, end: d1 } });
     const uCam = this.uCam;
     const band = new THREE.Vector2(d0, d1);
     m.onBeforeCompile = (sh, renderer) => {
@@ -2445,6 +2401,7 @@ class PropMaterials {
     let m = this.fades.get(key);
     if (m) return m;
     const d = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+    shaders.set(d, { source: src, fade: { mode, start: d0, end: d1 } });
     const uCam = this.uCam;
     const band = new THREE.Vector2(d0, d1);
     d.onBeforeCompile = (sh) => {
@@ -2567,7 +2524,9 @@ class Merger {
           if (drawCutoff < 1e5) {
             const d1 = drawCutoff * FADE_END;
             fadeStart = d1 - drawBand(drawCutoff);
-            swap = [{ m: mesh, plain: e.mat, fade: this.mats.fade(e.mat, 'dither', fadeStart, d1) }];
+            const fade = this.mats.fade(e.mat, 'dither', fadeStart, d1);
+            fadingChunks.set(mesh, fade);
+            swap = [{ m: mesh, plain: e.mat, fade }];
           }
           opts.lod.push({
             mesh, casters: [mesh], cx: c.x, cy: c.y, cz: c.z, radius: g.boundingSphere.radius,
@@ -3178,7 +3137,7 @@ export class Props {
   private animCentre = new THREE.Vector3();
   private lightSection = { s0: 0, s1: 0 };
 
-  constructor(private ctx: GameContext) {
+  constructor(private ctx: GameContext, zinc?: ZincPixels) {
     this.cfg = CFG[ctx.quality.tier];
     // `registerMaterial` is not on the frozen `IEnvironment`, so it is reached
     // structurally and degraded away if a build ever ships without it.
@@ -3188,6 +3147,7 @@ export class Props {
       envReg && typeof envReg.registerMaterial === 'function'
         ? (m) => envReg.registerMaterial!(m)
         : undefined,
+      zinc,
     );
     this.mats.shadowDistance = Math.max(80, ctx.quality.shadowDistance);
     // main.ts warms the shader cache with a render before the first update();
@@ -10106,28 +10066,40 @@ export class Props {
     const phase = rng.range(0, TAU);
     const sat = rng.range(0.88, 1.08);
     const autumn = rng.range(-0.02, 0.20);   // some runs have turned
+    // At the authored six-metre spacing a run becomes a smooth ribbon in
+    // silhouette. Sample the same path more finely on the native high tiers
+    // and break up the crown without advancing the scenery RNG.
+    const tier = this.ctx.quality.tier;
+    const steps = 'device' in this.ctx.renderer && (tier === 'high' || tier === 'ultra') ? 6 : 1;
+    const spans = (n-1)*steps;
     b.identity();
-    for (let i = 0; i < n; i++) {
-      const fr = f[i];
-      const edge = Math.min(i, n - 1 - i);
+    for (let i = 0; i <= spans; i++) {
+      const k = Math.floor(i/steps), t = i/steps - k;
+      const a = f[k], next = f[Math.min(k+1,n-1)];
+      const p = _v1.lerpVectors(a.p,next.p,t);
+      const r = _v2.lerpVectors(a.r,next.r,t);
+      const s = a.s + (next.s-a.s)*t;
+      const edge = Math.min(i, spans-i)/steps;
       const taper = edge >= 2 ? 1 : 0.06 + edge * 0.44;
-      const hs = (0.84 + 0.26 * Math.sin(fr.s * 0.052 + phase)
-        + 0.09 * Math.sin(fr.s * 0.23 + phase * 2)) * taper;
-      const ws = (0.88 + 0.20 * Math.sin(fr.s * 0.115 + 1.9)) * (0.4 + 0.6 * taper);
-      b.grime(fr.p.y, 0.38, 0.30);
-      const v = 0.90 + 0.15 * Math.sin(fr.s * 0.081 + phase * 0.5);
+      const sprig = steps === 1 ? 0 : .094*Math.sin(s*1.52+phase) +
+        .064*Math.sin(s*2.83+phase*3) + .073*Math.sin(s*.733);
+      const hs = (0.84 + 0.26 * Math.sin(s * 0.052 + phase)
+        + 0.09 * Math.sin(s * 0.23 + phase * 2) + sprig) * taper;
+      const ws = (0.88 + 0.20 * Math.sin(s * 0.115 + 1.9) + sprig) * (0.4 + 0.6 * taper);
+      b.grime(p.y, 0.38, 0.30);
+      const v = 0.90 + 0.15 * Math.sin(s * 0.081 + phase * 0.5);
       col.setRGB((0.66 + autumn) * v * sat, (0.92 - autumn * 0.5) * v, (0.48 - autumn * 0.5) * v * sat);
       for (let j = 0; j < np; j++) {
-        const dx = prof[j * 2] * ws + Math.sin(fr.s * 0.83 + j * 2.1) * 0.055;
+        const dx = prof[j * 2] * ws + Math.sin(s * 0.83 + j * 2.1) * 0.055;
         const dy = prof[j * 2 + 1] * hs - 0.14;
         b.vert(
-          fr.p.x + fr.r.x * dx, fr.p.y + dy, fr.p.z + fr.r.z * dx,
-          fr.r.x * norm[j * 2], norm[j * 2 + 1], fr.r.z * norm[j * 2],
-          arc[j], fr.s, col,
+          p.x + r.x * dx, p.y + dy, p.z + r.z * dx,
+          r.x * norm[j * 2], norm[j * 2 + 1], r.z * norm[j * 2],
+          arc[j], s, col,
         );
       }
     }
-    for (let i = 0; i < n - 1; i++) {
+    for (let i = 0; i < spans; i++) {
       for (let j = 0; j < np; j++) {
         const jn = (j + 1) % np;
         b.quadIdx(base + i * np + j, base + i * np + jn,
@@ -10416,7 +10388,9 @@ export class Props {
         const m = child as THREE.Mesh;
         if (!m.isMesh) continue;               // the LineSegments wire fades in its own shader
         const plain = m.material as THREE.Material;
-        swap.push({ m, plain, fade: this.mats.fade(plain, 'dither', fadeStart, d1) });
+        const fade = this.mats.fade(plain, 'dither', fadeStart, d1);
+        fadingChunks.set(m, fade);
+        swap.push({ m, plain, fade });
         if (shadowCutoff <= this.mats.shadowDistance) {
           m.customDepthMaterial = this.mats.fadeDepth(
             plain, 'dither', sd1 - shadowBand(shadowCutoff), sd1,

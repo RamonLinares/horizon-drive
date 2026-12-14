@@ -2248,6 +2248,7 @@ export class PostFX implements IPostFX {
 
   constructor(private readonly ctx: GameContext) {
     const q: QualitySettings = ctx.quality;
+    if (!('compile' in ctx.renderer)) throw Error('PostFX requires a WebGL renderer');
     this.renderer = ctx.renderer;
     this.activeCamera = ctx.camera;
     this.hdrChain = q.tier !== 'low';
@@ -2587,7 +2588,8 @@ export class PostFX implements IPostFX {
    * frame for shadow, upload and post passes. Binding the composer target
    * matters: compiling against the canvas creates unused sRGB variants. */
   async warmUp(): Promise<void> {
-    const { renderer, scene, camera } = this.ctx;
+    const { scene, camera } = this.ctx;
+    const renderer = this.renderer;
     const previous = renderer.getRenderTarget();
     try {
       renderer.setRenderTarget(this.composer.inputBuffer);

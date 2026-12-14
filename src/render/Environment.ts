@@ -908,16 +908,19 @@ export class Environment implements IEnvironment {
   moonAge = 12.5;
 
   // ── internals ─────────────────────────────────────────────────────────────
-  private sky: Sky;
-  private csm: CascadedShadows;
+  // The atmosphere, weather, illuminance and exposure solve is shared. Only
+  // WebGL uses material patches, a PMREM probe and three's shadow renderer.
+  private gl: THREE.WebGLRenderer | null;
+  private sky?: Sky;
+  private csm?: CascadedShadows;
   private model = new SkyModel();
   private hemi: THREE.HemisphereLight;
   private bounce: THREE.DirectionalLight;
   private fog: THREE.FogExp2;
 
-  private pmrem: THREE.PMREMGenerator;
-  private cubeRT: THREE.WebGLCubeRenderTarget;
-  private cubeCam: THREE.CubeCamera;
+  private pmrem?: THREE.PMREMGenerator;
+  private cubeRT?: THREE.WebGLCubeRenderTarget;
+  private cubeCam?: THREE.CubeCamera;
   private pmremRT: THREE.WebGLRenderTarget | null = null;
 
   private targetCover = 0.35;
@@ -1153,11 +1156,8 @@ export class Environment implements IEnvironment {
     this.model.viewSteps = Math.max(7, q.viewSteps - 2);
     this.model.sunSteps = q.sunSteps;
 
-    this.sky = new Sky(q);
-    this.object.add(this.sky.mesh);
-
-    this.csm = new CascadedShadows(ctx);
-    this.object.add(this.csm.group);
+    this.gl = 'compile' in ctx.renderer ? ctx.renderer : null;
+    if (this.gl) this.attachSky(this.gl);
 
     // A hemisphere light alone reads flat, but as a *floor* under the IBL it
     // keeps deep shadow from going to pure black without a second bounce pass.
@@ -1178,6 +1178,44 @@ export class Environment implements IEnvironment {
     this.fog = new THREE.FogExp2(0x9fb8d8, 0.0009);
     ctx.scene.fog = this.fog;
 
+    this.patchVisitor = (o: THREE.Object3D) => this.visit(o);
+    if (this.gl) this.initWebGL(this.gl);
+
+    // Solve the whole environment once so frame 0 is already correct.
+    const cam = ctx.camera;
+    cam.updateMatrixWorld();
+    this.updateCamera(cam);
+    this.evaluate(0);
+    this.updateLights(cam);
+    this.state.exposure = this.targetExposure();
+    ctx.renderer.toneMappingExposure = this.state.exposure;
+    if (this.gl) {
+      this.sky?.renderOffscreen(this.gl, cam);
+      this.regenerateEnv();
+    }
+  }
+
+  private attachSky(renderer: THREE.WebGLRenderer) {
+    this.sky = new Sky(skyQualityFor(this.ctx.quality.tier));
+    this.object.add(this.sky.mesh);
+    this.csm = new CascadedShadows(this.ctx, renderer);
+    this.object.add(this.csm.group);
+  }
+
+  /** Keep physical weather, clock, lamps and all track references intact
+   * when a lost native device needs a new canvas and the WebGL renderer. */
+  enableWebGL(renderer: THREE.WebGLRenderer) {
+    if (this.gl) return;
+    this.gl = renderer;
+    this.attachSky(renderer);
+    this.initWebGL(renderer);
+    this.update(0, this.ctx.camera);
+    if (!this.pmremRT) this.regenerateEnv();
+    this.sweepMaterials();
+  }
+
+  private initWebGL(renderer: THREE.WebGLRenderer) {
+    const ctx = this.ctx;
     // 128px is plenty for the *irradiance* end of the probe, but the top PMREM
     // mip is what a clearcoat or a chrome exhaust tip actually reflects, and at
     // 128px that is a blurred gradient — which is why metals in the review read
@@ -1193,32 +1231,21 @@ export class Environment implements IEnvironment {
       magFilter: THREE.LinearFilter,
     });
     this.cubeCam = new THREE.CubeCamera(0.05, 8, this.cubeRT);
-    this.pmrem = new THREE.PMREMGenerator(ctx.renderer);
+    this.pmrem = new THREE.PMREMGenerator(renderer);
 
-    this.patchVisitor = (o: THREE.Object3D) => this.visit(o);
     // Both patch gates go in now, before a single other subsystem exists — see
     // the WHEN THE PATCH LANDS block at the top of this file. Installing them
     // here is what makes "the key is final before anything compiles" a property
     // of the class rather than of main.ts's call order.
     this.installCompileGate();
     this.installSceneGate();
-
-    // Solve the whole environment once so frame 0 is already correct: main.ts
-    // warms the shader cache before the first update() call.
-    const cam = ctx.camera;
-    cam.updateMatrixWorld();
-    this.updateCamera(cam);
-    this.evaluate(0);
-    this.updateLights(cam);
-    this.state.exposure = this.targetExposure();
-    ctx.renderer.toneMappingExposure = this.state.exposure;
-    // Fill the offscreen sky before anything can sample it: main.ts warms the
-    // shader cache with a render before the first update() call.
-    this.sky.renderOffscreen(ctx.renderer, cam);
-    this.regenerateEnv();
   }
 
   // ────────────────────────────────────────────────────────────── public API
+
+  /** Read the same baked lamp field and live exposure-adjusted light as the
+   * WebGL material patch. The map is created after Props registers its masts. */
+  get floodLighting() { return floodUniforms; }
 
   setTimeOfDay(hours: number) {
     this.state.timeOfDay = ((hours % 24) + 24) % 24;
@@ -1278,7 +1305,7 @@ export class Environment implements IEnvironment {
    * is what lets the per-frame gate call this for every node in the scene.
    */
   registerMaterial(material: THREE.Material) {
-    if (this.seenMats.has(material)) return;
+    if (!this.csm || this.seenMats.has(material)) return;
     this.seenMats.add(material);
     const m = material as unknown as Record<string, boolean>;
     if (m.isMeshStandardMaterial || m.isMeshPhysicalMaterial || m.isMeshLambertMaterial ||
@@ -1735,6 +1762,9 @@ export class Environment implements IEnvironment {
   }
 
   update(dt: number, camera: THREE.Camera) {
+    // The WebGL path bakes the lamp field in its onBeforeRender hook. Native
+    // passes need it before material bindings are created, even at frame zero.
+    if (!this.gl && !this.floodBaked) this.ensureFloodlights();
     const s = this.state;
 
     if (this.timeSpeed !== 0) {
@@ -1763,7 +1793,7 @@ export class Environment implements IEnvironment {
     // Every atmosphere uniform is now solved, so bake the expensive sky. Runs
     // one subsystem before the camera rig moves; the offscreen frustum is
     // widened to cover that (see SKY_WIDEN in Sky.ts).
-    this.sky.renderOffscreen(this.ctx.renderer, cam);
+    if (this.gl) this.sky?.renderOffscreen(this.gl, cam);
 
     // Exposure: eye adaptation with a ~1.5 s time constant, snapped on an
     // explicit time/weather change so scripted shots are immediately correct.
@@ -1771,6 +1801,10 @@ export class Environment implements IEnvironment {
     s.exposure = this.dirty ? target : damp(s.exposure, target, 1 / 1.5, dt);
     this.ctx.renderer.toneMappingExposure = s.exposure;
 
+    if (!this.gl) {
+      this.dirty = false;
+      return;
+    }
     this.measureDrift();
     this.envTimer += dt;
     if (this.dirty || (this.envTimer > 0.3 && this.envDrift > 0.012)) this.regenerateEnv();
@@ -1788,8 +1822,8 @@ export class Environment implements IEnvironment {
   dispose() {
     // Only un-install our own hooks; restoring blindly would delete a later
     // wrapper and leave a dead one in the chain (same rule as CascadedShadows).
-    if (this.origCompile && this.ctx.renderer.compile === this.compileGate) {
-      this.ctx.renderer.compile = this.origCompile;
+    if (this.gl && this.origCompile && this.gl.compile === this.compileGate) {
+      this.gl.compile = this.origCompile;
     }
     this.compileGate = null;
     this.origCompile = null;
@@ -1806,10 +1840,10 @@ export class Environment implements IEnvironment {
       this.floodTex = null;
     }
     this.floodIrr = null;
-    this.sky.dispose();
-    this.csm.dispose();
-    this.cubeRT.dispose();
-    this.pmrem.dispose();
+    this.sky?.dispose();
+    this.csm?.dispose();
+    this.cubeRT?.dispose();
+    this.pmrem?.dispose();
     if (this.pmremRT) this.pmremRT.dispose();
     this.envMap = null;
     if (this.ctx.scene.environment === (this.pmremRT ? this.pmremRT.texture : null)) {
@@ -2379,13 +2413,13 @@ export class Environment implements IEnvironment {
       blackbody(3450, _col2);
       s.sunColor.lerp(_col2, 0.34 * this.goldenPunch);
     }
-    this.csm.setSun(s.sunColor, s.sunIntensity);
+    this.csm?.setSun(s.sunColor, s.sunIntensity);
     // Overcast light is ambient, not directional: fade the shadow term out. Much
     // gentler than it was (0.72 * cover^1.5), because `cloudCut` above already
     // collapses the direct term under cloud — doing it twice meant even a light
     // 0.35 deck knocked 15% off every shadow in the frame on top of an already
     // weakened key, and shadow strength is the single thing this pass is for.
-    this.csm.setIntensity(clamp(1 - 0.35 * cover * cover - 0.1 * rain, 0.35, 1));
+    this.csm?.setIntensity(clamp(1 - 0.35 * cover * cover - 0.1 * rain, 0.35, 1));
     // ── noon penumbra (street venue only) ────────────────────────────────
     // The round-3 noon finding: "car casts only a soft under-blob, armco and
     // the chain fence cast nothing" under a 54° sun. csmSoftness is an art
@@ -2397,7 +2431,7 @@ export class Environment implements IEnvironment {
     // exists and that file has another owner); presence-checked so a build
     // without the uniform degrades to the shipped constant. Venue-gated:
     // incumbents keep 1.35 at every hour, bit for bit.
-    if (this.streetVenue) {
+    if (this.streetVenue && this.csm) {
       const csmU = (this.csm as unknown as {
         uniforms?: Record<string, { value: number } | undefined>;
       }).uniforms;
@@ -2412,7 +2446,7 @@ export class Environment implements IEnvironment {
     // horizon it is ~0 and stale maps can never darken the ambient. Noon keeps
     // a moderate 0.29, which is what pins the under-car contact region toward
     // the 40-60% darkening the roadside-detail finding measured as missing.
-    this.csm.setAmbientOcclusion(
+    this.csm?.setAmbientOcclusion(
       (0.30 + 0.38 * smoothstep(0.50, 0.10, this.sinAlt)) *
         cloudCut * (1 - 0.55 * rain) * above,
     );
@@ -2423,7 +2457,7 @@ export class Environment implements IEnvironment {
     // receiver-plane gradient in CascadedShadows is spent out of. A full moon high
     // in a clear sky still clears the threshold (0.115 x 1.0 x cloudCut) and still
     // casts.
-    this.csm.update(camera, _lightDir, this.ctx.frame, s.sunIntensity > 0.075);
+    this.csm?.update(camera, _lightDir, this.ctx.frame, s.sunIntensity > 0.075);
 
     // ── sky ambient + ground bounce ──────────────────────────────────────
     const skyL = lum(_skyZen[0], _skyZen[1], _skyZen[2]);
@@ -2787,7 +2821,7 @@ export class Environment implements IEnvironment {
     // atmosphere's ground shell if the terrain dips under y = 0.
     atmosphereUniforms.uCamHeight.value = Math.max(0.01, p.y * 0.001);
     this.model.camHeight = atmosphereUniforms.uCamHeight.value as number;
-    this.sky.syncCamera(camera);
+    this.sky?.syncCamera(camera);
   }
 
   /** Mid-grey-target exposure from the estimated scene key luminance. */
@@ -2900,9 +2934,11 @@ export class Environment implements IEnvironment {
    * same reason and with the same verdict — see the note on it in Sky.ts.
    */
   private regenerateEnv() {
-    const renderer = this.ctx.renderer;
+    const renderer = this.gl;
+    if (!renderer) return;
     // The dome shares the sky's uniforms, so this captures exactly what the
     // player sees — including cloud cover, sun colour and the night sky.
+    if (!this.cubeCam || !this.sky || !this.pmrem || !this.cubeRT) return;
     this.cubeCam.update(renderer, this.sky.captureScene);
     this.pmremRT = this.pmrem.fromCubemap(this.cubeRT.texture, this.pmremRT);
     this.envMap = this.pmremRT.texture;
@@ -2964,7 +3000,8 @@ export class Environment implements IEnvironment {
    * `compileAsync` is implemented in terms of `this.compile`, so it is covered.
    */
   private installCompileGate() {
-    const renderer = this.ctx.renderer;
+    const renderer = this.gl;
+    if (!renderer) return;
     if (typeof renderer.compile !== 'function' || this.compileGate) return;
     const orig = renderer.compile;
     this.origCompile = orig;
@@ -3034,7 +3071,8 @@ export class Environment implements IEnvironment {
    */
   private reportPrograms() {
     this.censusDone = true;
-    const renderer = this.ctx.renderer;
+    const renderer = this.gl;
+    if (!renderer) return;
     const props = (
       renderer as unknown as {
         properties?: { get(m: THREE.Material): { programs?: Map<string, unknown> } | undefined };

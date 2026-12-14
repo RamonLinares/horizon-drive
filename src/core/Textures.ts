@@ -1242,16 +1242,24 @@ export class TextureLibrary {
     return this.memo(`surf:${name}:${n}`, () => uploadSurface(generateSurface(name, n), this.anisotropy));
   }
 
+  primeMask(mask: MaskPixels): void {
+    this.memo(`mask:${mask.name}:${mask.img.width}`, () => uploadMask(mask, this.anisotropy));
+  }
+
   /** Single-channel greyscale utility texture (masks, gradients, ramps). */
-  mask(name: 'smokePuff' | 'dustPuff' | 'sparkStreak' | 'lensDirt' | 'skidMark' | 'radialFade' | 'bokeh' | 'raindrop' | 'flare', size = 256): THREE.Texture {
+  mask(name: MaskName, size = 256): THREE.Texture {
     const n = p2(this.sizeFor(size));
-    return this.memo(`mask:${name}:${n}`, () => buildMask(name, n, this.anisotropy));
+    return this.memo(`mask:${name}:${n}`, () => uploadMask(generateMask(name, n), this.anisotropy));
+  }
+
+  primeAtlas({ name, img, cells }: AtlasPixels): void {
+    this.memo(`atlas:${name}:${img.width}`, () => uploadAtlas({ name, img, cells }, this.anisotropy));
   }
 
   /** RGBA sprite atlas; `cells` describes the grid. */
-  atlas(name: 'foliage' | 'billboardTree' | 'debris' | 'hudIcons', size = 1024): { texture: THREE.Texture; cells: number } {
+  atlas(name: AtlasName, size = 1024): { texture: THREE.Texture; cells: number } {
     const n = p2(this.sizeFor(size));
-    return this.memo(`atlas:${name}:${n}`, () => buildAtlas(name, n, this.anisotropy));
+    return this.memo(`atlas:${name}:${n}`, () => uploadAtlas(generateAtlas(name, n), this.anisotropy));
   }
 
   /**
@@ -1979,7 +1987,7 @@ function genGrass(n: number, P: BufPool): Build {
  * Band indexing is the subtle part: `floor(phase·m)` must land on the same value
  * on both sides of the tile seam. Crossing the tile in u adds kx·m to the index
  * and in v adds ky·m, so the band hash is taken modulo gcd(kx·m, ky·m) —
- * with k = (3,9) and m = 5 that is 15 distinct bands, all seam-exact.
+ * with k = (3,9) and m = 2 that is 6 distinct bands, all seam-exact.
  */
 function genRock(n: number, isCliff: boolean, P: BufPool): Build {
   const tile = isCliff ? 10 : 6;
@@ -2001,9 +2009,9 @@ function genRock(n: number, isCliff: boolean, P: BufPool): Build {
   // Cavity proxy: cheap large-scale concavity used to bias lichen before the
   // real AO exists (the finisher's AO comes after the colour pass).
   const col = b.col, h = b.h, rgh = b.rgh;
-  const kx = 3, ky = 9, mBands = 5, gcdBands = 15;
+  const kx = 3, ky = 9, mBands = 2, gcdBands = 6;
   const inv = 1 / n;
-  const bedStrength = isCliff ? 1.0 : 0.7;
+  const bedStrength = isCliff ? .56 : .17;
 
   for (let y = 0; y < n; y++) {
     const v = (y + 0.5) * inv;
@@ -2012,7 +2020,7 @@ function genRock(n: number, isCliff: boolean, P: BufPool): Build {
       const u = (x + 0.5) * inv;
 
       // ── bedding
-      const phase = kx * u + ky * v + warp[i] * 0.16 + warp2[i] * 0.05;
+      const phase = kx * u + ky * v + warp[i] * .38 + warp2[i] * .17;
       const bandF = phase * mBands;
       const bandI = Math.floor(bandF);
       const bandT = bandF - bandI;
@@ -2025,30 +2033,35 @@ function genRock(n: number, isCliff: boolean, P: BufPool): Build {
       const bedRelief = (hard - 0.5) * 0.5 + Math.cos(bandT * TAU_) * 0.06 * (0.4 + hard);
 
       // ── jointing / fractures
-      const joint = (1 - sstep(0.0, 0.045, jE[i])) * 0.9;
-      const jointFine = (1 - sstep(0.0, 0.035, jEb[i])) * 0.55;
+      // Rough fracture edges break up the much straighter deposits. The
+      // displacement fields repeat exactly across the tile boundary.
+      const px = u + warp[i]*.049 + (grain[i]-.5)*.021;
+      const py = v + warp2[i]*.035 + (micro[i]-.5)*.015;
+      const block = fieldSample(jId,n,px,py);
+      const gap = fieldSample(jE,n,px,py);
+      const fissure = fieldSample(jEb,n,px,py);
+      const joint = (1 - sstep(.006,.107,gap)) * (.68+.32*coarse[i]);
+      const jointFine = (1 - sstep(.003,.084,fissure)) * (.15+.55*coarse[i]);
       const fracture = clamp01(Math.max(joint, jointFine));
-      // Blocks between joints sit at slightly different heights — that offset is
-      // what makes a cliff read as broken rather than sculpted.
-      const blockLift = (jId[i] - 0.5) * 0.22;
+      const blockLift = (block - .5) * .28;
 
       // ── grain
       const gr = coarse[i] * 0.55 + grain[i] * 0.35 + micro[i] * 0.10;
 
       // ── height
-      let hh = 0.45 + bedRelief * 0.30 + gr * 0.26 - parting * 0.30
-        - fracture * 0.34 + blockLift * (isCliff ? 1 : 0.6);
+      const hh = .36 + bedRelief * .31 * bedStrength + gr * .46 - parting * .24
+        - fracture * .31 + blockLift * (isCliff ? 1 : .83);
       h[i] = hh;
 
       // ── colour: grey-brown sedimentary rock, per-bed hue shift, iron-stained
       // in some beds, bleached on exposed faces.
-      const base = mix(0.062, 0.155, bh) * (0.80 + gr * 0.42);
-      const iron = sstep(0.62, 0.95, bh2);
-      let r = base * (1 + iron * 0.55);
-      let g = base * (1 - iron * 0.08);
-      let bb = base * (0.90 - iron * 0.30);
-      // parting planes hold dust and shadow
-      const pk = 1 - parting * 0.35 - fracture * 0.40;
+      const shade = mix(block,bh,bedStrength*.48);
+      const base = mix(.067,.141,shade) * (.44 + gr*.83 + micro[i]*.23);
+      const iron = sstep(.49,.84,mix(lichenD[i],bh2,bedStrength*.52));
+      let r = base * (1.045 + iron*.35);
+      let g = base * (1 - iron*.065);
+      let bb = base * (.941 - iron*.26);
+      const pk = 1 - parting*.19 - fracture*.57;
       r *= pk; g *= pk; bb *= pk;
 
       // ── lichen. Concave, sheltered, non-exposed rock only. `1-hh` is a decent
@@ -2943,7 +2956,10 @@ function genTyre(n: number, P: BufPool): Build {
  * feature needs to be *brighter* than the body — a bokeh rim, a spark head — it
  * is encoded as higher alpha, which works for both additive and alpha blending.
  */
-function buildMask(name: string, size: number, aniso: number): THREE.Texture {
+export type MaskName = 'smokePuff' | 'dustPuff' | 'sparkStreak' | 'lensDirt' | 'skidMark' | 'radialFade' | 'bokeh' | 'raindrop' | 'flare';
+export type MaskPixels = ReturnType<typeof generateMask>;
+
+export function generateMask(name: MaskName, size: number) {
   const n = p2(size);
   const P = poolFor(n);
   const img = new ImageData(n, n);
@@ -3255,6 +3271,10 @@ function buildMask(name: string, size: number, aniso: number): THREE.Texture {
   }
 
   P.release();
+  return { name, img, repeatU };
+}
+
+function uploadMask({ img, repeatU }: MaskPixels, aniso: number) {
   const t = toTexture(img, { srgb: false, anisotropy: aniso });
   // Skid marks are laid along a trail strip, so they must repeat lengthwise;
   // everything else is a single sprite and must clamp or it will bleed.
@@ -3364,7 +3384,11 @@ function clusterAO(img: ImageData, strength = 0.55, level = 4): void {
 }
 
 /** Run `fn` in a unit-square coordinate system placed over atlas cell (cx,cy). */
-function inCell(g: CanvasRenderingContext2D, cellPx: number, cx: number, cy: number, fn: () => void): void {
+type AtlasContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+export type AtlasName = 'foliage' | 'billboardTree' | 'debris' | 'hudIcons';
+export type AtlasPixels = { name: AtlasName; img: ImageData; cells: number };
+
+function inCell(g: AtlasContext, cellPx: number, cx: number, cy: number, fn: () => void): void {
   g.save();
   g.translate(cx * cellPx, cy * cellPx);
   g.scale(cellPx, cellPx);
@@ -3379,7 +3403,7 @@ const rgbStr = (r: number, g: number, b: number) =>
   `rgb(${Math.round(clamp01(r) * 255)},${Math.round(clamp01(g) * 255)},${Math.round(clamp01(b) * 255)})`;
 
 /** Rounded-rect path without relying on `roundRect` being available. */
-function roundRectPath(g: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+function roundRectPath(g: AtlasContext, x: number, y: number, w: number, h: number, r: number): void {
   const rr = Math.min(r, w * 0.5, h * 0.5);
   g.beginPath();
   g.moveTo(x + rr, y);
@@ -3396,7 +3420,7 @@ function roundRectPath(g: CanvasRenderingContext2D, x: number, y: number, w: num
  * so the margin can be modulated per-sample — bezier leaves all look like the
  * same almond.
  */
-function leafPath(g: CanvasRenderingContext2D, width: number, lobes: number, serrate: number, seed: number): void {
+function leafPath(g: AtlasContext, width: number, lobes: number, serrate: number, seed: number): void {
   const STEPS = 26;
   g.beginPath();
   for (let side = 0; side < 2; side++) {
@@ -3416,7 +3440,7 @@ function leafPath(g: CanvasRenderingContext2D, width: number, lobes: number, ser
 
 /** One leaf, drawn with a base→tip gradient, a midrib and a lit edge. */
 function drawLeaf(
-  g: CanvasRenderingContext2D, len: number, width: number,
+  g: AtlasContext, len: number, width: number,
   lobes: number, serrate: number, seed: number,
   baseCol: [number, number, number], tipCol: [number, number, number],
 ): void {
@@ -3464,7 +3488,7 @@ function foliageColour(r: () => number, dry: number, shade: number): [number, nu
  * Each cell is independent, so a Scatter system can pick a cell per instance
  * and get genuine variety instead of sixteen rotations of one blob.
  */
-function drawFoliageCell(g: CanvasRenderingContext2D, index: number): void {
+function drawFoliageCell(g: AtlasContext, index: number): void {
   const r = rng(index * 977 + 13);
   const species = index & 3;
   const dry = index >= 12 ? 0.55 + r() * 0.35 : r() * 0.22;   // last row is autumn
@@ -3554,7 +3578,7 @@ function drawFoliageCell(g: CanvasRenderingContext2D, index: number): void {
  * translucent blobs with a vertical light gradient, which at billboard sizes is
  * indistinguishable from a rendered tree and costs nothing at runtime.
  */
-function drawTreeCell(g: CanvasRenderingContext2D, species: number): void {
+function drawTreeCell(g: AtlasContext, species: number): void {
   const r = rng(species * 5231 + 7);
   const groundY = 0.985;
 
@@ -3610,7 +3634,7 @@ function drawTreeCell(g: CanvasRenderingContext2D, species: number): void {
 }
 
 /** 4×4 = 16 small debris sprites for impact/scrape particles. */
-function drawDebrisCell(g: CanvasRenderingContext2D, index: number): void {
+function drawDebrisCell(g: AtlasContext, index: number): void {
   const r = rng(index * 3301 + 29);
   const blob = (cxp: number, cyp: number, rad: number, pts: number, rough: number, fill: string) => {
     g.beginPath();
@@ -3729,7 +3753,7 @@ export const HUD_ICON = {
 } as const;
 
 /** Crisp vector-style glyph in the unit square, white with transparent ground. */
-function drawIcon(g: CanvasRenderingContext2D, id: number): void {
+function drawIcon(g: AtlasContext, id: number): void {
   g.strokeStyle = '#fff';
   g.fillStyle = '#fff';
   g.lineWidth = 0.085;
@@ -3992,11 +4016,13 @@ function drawIcon(g: CanvasRenderingContext2D, id: number): void {
   }
 }
 
-function buildAtlas(name: string, size: number, aniso: number): { texture: THREE.Texture; cells: number } {
+export function generateAtlas(name: AtlasName, size = 1024): AtlasPixels {
   const n = p2(size);
   // `cells` is the grid dimension. Billboard trees are 4 species → a 2×2 grid.
   const cells = name === 'hudIcons' ? 8 : name === 'billboardTree' ? 2 : 4;
-  const { ctx } = makeCanvas(n);
+  const ctx = typeof document === 'undefined'
+    ? new OffscreenCanvas(n, n).getContext('2d', { willReadFrequently: true })!
+    : makeCanvas(n).ctx;
   ctx.clearRect(0, 0, n, n);
   const cp = n / cells;
 
@@ -4029,6 +4055,10 @@ function buildAtlas(name: string, size: number, aniso: number): { texture: THREE
     bleedEdges(img, 3, 1);
   }
 
+  return { name, img, cells };
+}
+
+function uploadAtlas({ img, cells }: AtlasPixels, aniso: number) {
   const t = toTexture(img, { srgb: true, anisotropy: aniso });
   t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
   return { texture: t, cells };

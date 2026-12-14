@@ -1765,6 +1765,8 @@ export class RoadNetwork implements IRoadNetwork {
   private mats: RoadMaterials;
   private geoms: THREE.BufferGeometry[] = [];
   private wet = 0;
+  /** Surface film follows the road's faster saturation and drainage curve. */
+  get surfaceWetness() { return this.wet; }
   private extras = createFrameExtras();
   private scratch: RoadSample = {
     position: new THREE.Vector3(), tangent: new THREE.Vector3(), right: new THREE.Vector3(),
@@ -1824,8 +1826,11 @@ export class RoadNetwork implements IRoadNetwork {
     return this.path.coveredS.map(r => ({ s0: r.s0, s1: r.s1 }));
   }
 
-  constructor(private ctx: GameContext) {
-    const design = designCircuit((x, z) => ctx.terrain.sampleHeight(x, z));
+  constructor(private ctx: GameContext, prepared?: Design) {
+    // Switching between valley layouts can reuse the ungraded fields, but
+    // the elevation profile belongs only to the exact selected layout.
+    const design = prepared?.circuitId === getCircuitId()
+      ? prepared : designCircuit((x, z) => ctx.terrain.sampleHeight(x, z));
     this.design = design;
     this.circuitId = design.circuitId;
     this.path = new RoadPath(design);

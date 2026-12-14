@@ -196,10 +196,10 @@ function scoreAttempt(problems, soft, at) {
  */
 function softGateShot(shot, before, at) {
   if ((shot.expect || null) !== 'drifting') return [];
-  const deg = Math.max(before.driftDeg || 0, at.driftDeg || 0);
+  const deg = Math.min(before.driftDeg || 0, at.driftDeg || 0);
   if (deg >= MIN_DRIFT_DEG) return [];
   return [
-    `no slide in the captured frame: ${deg}° of drift (wants >= ${MIN_DRIFT_DEG}°)` +
+    `unconfirmed slide at the shutter: ${before.driftDeg}° before and ${at.driftDeg}° after (wants >= ${MIN_DRIFT_DEG}°)` +
     (before.drift && before.drift.drifting
       ? ` — a sustained slide WAS produced during the entry, and then decayed before ` +
         `the shutter; the frame shows a car under power, not a drift`
@@ -504,14 +504,10 @@ const SHOTS = [
 
 /** Injected into the page: a tiny scripting API over the game context. */
 const HARNESS = `
-// The authored circuit conditions, for circuitFloodlit(). Fire-and-forget: it
-// resolves during boot, long before the first shot's setup evaluates.
-import('/src/world/circuits.ts')
-  .then((m) => {
-    window.__circuitConditions = m.getCircuitConditions();
-    window.__circuitVenue = m.getCircuitVenue();
-  })
-  .catch(() => {});
+// Use the venue the game actually built. A production preview doesn't serve
+// TypeScript source modules, and silently losing them skips every street shot.
+window.__circuitConditions = window.__game.env.venueConditions;
+window.__circuitVenue = window.__game.road.venue;
 window.__harness = (() => {
   const ctx = window.__game;
   if (!ctx) throw new Error('window.__game missing');
@@ -953,7 +949,11 @@ window.__harness = (() => {
     // pull released at 75+ km/h yields ~0.5 deg; released at 64 km/h it yields
     // a 15-30 deg slide. hbTime survives as the CAP so a downhill entry that
     // never slows still releases.
-    const relKmh = [68, 64, 60][level] || 60;
+    // Keep speed in reserve for the shutter. A stationary 120 Hz input
+    // sweep found that the tighter street approach benefits from slightly
+    // earlier release than the open-road corner.
+    const street = !!window.__circuitVenue?.street;
+    const relKmh = [street ? 70 : 66, 64, 60][level] || 60;
     const t0 = ctx.time;
     while (ctx.time - t0 < hbTime + 1.2) {
       if (ctx.physics.telemetry.speedAbs * 3.6 <= relKmh) break;
@@ -962,7 +962,7 @@ window.__harness = (() => {
     }
 
     st.v = dir * hbSteer;
-    let okSince = -1;
+    let okSince = -1, startFrame = 0, startClock = 0;
     const tHold = ctx.time;
     while (ctx.time - tHold < 5) {
       const s = slideControl(smp, fwd, aim, st, target);
@@ -976,8 +976,20 @@ window.__harness = (() => {
       // a twelve-times longer slide on the machine least able to produce one,
       // which is how the drift shot failed all three attempts and fell through
       // to its "at least it is moving" branch.
-      if (live) { if (okSince < 0) okSince = ctx.time; if (ctx.time - okSince >= 0.17) return true; }
-      else okSince = -1;
+      if (live) {
+        if (okSince < 0) {
+          okSince = ctx.time;
+          startFrame = ctx.frame;
+          startClock = performance.now();
+        }
+        if (ctx.time - okSince >= 0.17) {
+          // The verified slide itself is the settle interval. Another ten
+          // frames of driving after it let the slip angle decay from >17°
+          // to 9° before Chrome could even start taking the screenshot.
+          window.__shotFps = Math.round(1000 * (ctx.frame-startFrame) / (performance.now()-startClock));
+          return true;
+        }
+      } else okSince = -1;
       await waitFrames(1);
     }
     return false;
@@ -1058,7 +1070,8 @@ window.__harness = (() => {
     for (let attempt = 0; attempt < 3; attempt++) {
       result.attempts = attempt + 1;
       await spawn(((cornerS - 220) % L + L) % L);
-      await autopilot({ seconds: 20, kmh: entryKmh, untilS: ((cornerS - 35) % L + L) % L });
+      const pace = attempt === 0 && !window.__circuitVenue?.street ? Math.min(entryKmh,86) : entryKmh;
+      await autopilot({ seconds: 20, kmh: pace, untilS: ((cornerS - 35) % L + L) % L });
       if (await attemptDrift({ dir, level: attempt })) {
         result.drifting = true;
         const token = (window.__driftToken = (window.__driftToken || 0) + 1);
@@ -1170,6 +1183,7 @@ window.__harness = (() => {
     ctx.road.sampleAt(pr.s, smp);
     const hw = smp.halfWidth > 0.5 ? smp.halfWidth : 4;
     return {
+      frame: ctx.frame,
       lateral: Number(pr.lateral.toFixed(2)),
       // The half-width the lateral offset has to be judged against, and their
       // ratio. 'onRoad' alone told a critic the car was off the road but not by
@@ -1186,8 +1200,9 @@ window.__harness = (() => {
       // render. The whole of round 1 was scored on 1632x918 frames presented as
       // 1920x1080 and nothing in report.json said so.
       pixelRatio: Number(ctx.renderer.getPixelRatio().toFixed(3)),
-      drawingBuffer: ctx.renderer.getContext().drawingBufferWidth + 'x'
-        + ctx.renderer.getContext().drawingBufferHeight,
+      drawingBuffer: ctx.renderer.domElement.width + 'x' + ctx.renderer.domElement.height,
+      backend: window.__post?.backend || 'webgl',
+      renderMetrics: window.__post?.metrics?.(),
       kmh: Math.round(t.speedAbs * 3.6),
       // Measured over the shot, because the frame rate is what decides whether
       // the autopilot could hold the road at all.
@@ -1219,10 +1234,9 @@ window.__harness = (() => {
 async function run() {
   const browser = await chromium.launch({
     headless: true,
+    channel: process.env.CHROME_CHANNEL || undefined,
     args: [
       '--use-angle=metal',
-      '--enable-unsafe-webgpu',
-      '--ignore-gpu-blocklist',
       '--enable-gpu-rasterization',
       '--disable-features=CalculateNativeWinOcclusion',
       '--force-color-profile=srgb',
@@ -1236,6 +1250,10 @@ async function run() {
     viewport: { width: W, height: H },
     deviceScaleFactor: 1,
   });
+
+  // A drift can last less than the time Playwright spends preparing a
+  // full-page capture. Read Chrome's live surface directly for that shot.
+  const shutter = await page.context().newCDPSession(page);
 
   // ── which circuit to capture.
   //
@@ -1293,6 +1311,7 @@ async function run() {
         const r = g.renderer;
         if (r.__dprPinned) return true;
         r.__dprPinned = true;
+        window.__post?.setAdaptive?.(false);
         const orig = r.setPixelRatio.bind(r);
         r.setPixelRatio = () => orig(1);
         orig(1);
@@ -1400,15 +1419,18 @@ async function run() {
     );
 
     report.gl = await page.evaluate(() => {
-      const c = document.createElement('canvas');
-      const gl = c.getContext('webgl2');
-      const d = gl && gl.getExtension('WEBGL_debug_renderer_info');
       const r = window.__game.renderer;
+      const gl = r.getContext?.();
+      const d = gl?.getExtension('WEBGL_debug_renderer_info');
+      const post = window.__post;
       return {
-        renderer: d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : 'unknown',
-        vendor: d ? gl.getParameter(d.UNMASKED_VENDOR_WEBGL) : 'unknown',
+        backend: post?.backend || 'webgl',
+        renderer: d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : post?.gpuName || 'unknown',
+        vendor: d ? gl.getParameter(d.UNMASKED_VENDOR_WEBGL) : post?.gpuName || 'unknown',
         tier: window.__game.quality.tier,
         pixelRatio: r.getPixelRatio(),
+        output: [r.domElement.width, r.domElement.height],
+        internal: post?.metrics?.().internal,
         drawCalls: r.info.render.calls,
         triangles: r.info.render.triangles,
         programs: r.info.programs ? r.info.programs.length : -1,
@@ -1417,6 +1439,10 @@ async function run() {
       };
     });
 
+    const requestedBackend = new URL(URL_).searchParams.get('renderer');
+    if (requestedBackend && requestedBackend !== report.gl.backend) {
+      throw new Error('Requested ' + requestedBackend + ' but rendered using ' + report.gl.backend);
+    }
     await page.addScriptTag({ content: HARNESS });
     if (flag('trace')) await page.evaluate('window.__harnessTrace = true');
 
@@ -1443,6 +1469,10 @@ async function run() {
       () => !!(window.__circuitVenue && window.__circuitVenue.street));
     const shots = preselect.filter((s) => !s.street || isStreet);
 
+    if (!WANT.includes('all')) {
+      const missing = WANT.filter(w => !w || !shots.some(s => s.name.includes(w)));
+      if (missing.length) throw Error('Unavailable shot(s) for this circuit: ' + missing.join(', '));
+    }
     for (const shot of shots) {
       // Retry loop. A shot is attempted, its frame is written, the frame is
       // JUDGED, and only a frame that passes ends the loop.
@@ -1480,7 +1510,7 @@ async function run() {
                // wanted is now true" and the shutter — measured on the Club, that
                // let a verified drift decay from a live slide to 1 degree before
                // the frame was taken. Same settle as always, now instrumented.
-               await measureFps(${shot.settle ?? 14});
+               if (!window.__driftResult?.drifting) await measureFps(${shot.settle ?? 14});
                return { ...roadInfo(), drift: window.__driftResult,
                         trace: window.__trace.slice(), resets: window.__resetCount };
              })()`,
@@ -1488,7 +1518,11 @@ async function run() {
           const file = join(OUT, `${shot.name}.png`);
           // To a BUFFER, not to disk: an attempt only earns the filename by
           // beating every attempt before it (see scoreAttempt).
-          const png = await page.screenshot({ type: 'png' });
+          const png = shot.expect === 'drifting'
+            ? Buffer.from((await shutter.send('Page.captureScreenshot', {
+              format: 'png', fromSurface: true, optimizeForSpeed: true,
+            })).data, 'base64')
+            : await page.screenshot({ type: 'png' });
           // ── ASSERT AGAINST THE FRAME, NOT AGAINST A MOMENT BEFORE IT ────────
           // roadInfo() used to be sampled inside the evaluate above and the
           // screenshot taken afterwards, so the report described the car up to a
@@ -1504,8 +1538,9 @@ async function run() {
             name: shot.name, caption: shot.caption, expect: shot.expect || null, file,
             ms: Date.now() - t0, attempt, ...before,
             atCapture: {
-              kmh: after.kmh, lateral: after.lateral, latN: after.latN,
+              frame: after.frame, kmh: after.kmh, lateral: after.lateral, latN: after.latN,
               halfWidth: after.halfWidth, onRoad: after.onRoad, lapFrac: after.lapFrac,
+              driftDeg: after.driftDeg, slip: after.slip,
             },
             valid: problems.length === 0,
             problems,
@@ -1572,7 +1607,12 @@ async function run() {
     report.invalid = captured.filter((s) => !s.valid).map((s) => ({
       name: s.name, problems: s.problems || [s.error || 'no frame produced'],
     }));
-    report.ok = captured.length === shots.length && report.invalid.length === 0;
+    report.endMetrics = await page.evaluate(() => window.__post?.metrics?.());
+    if (PIN_DPR && report.endMetrics?.internal && String(report.endMetrics.internal) !== [W,H].join(',')) {
+      throw Error('Internal resolution changed during a pinned capture.');
+    }
+    report.ok = shots.length > 0 && captured.length === shots.length && report.invalid.length === 0
+      && !logs.some(l => l.type === 'error' || l.type === 'pageerror');
   } catch (e) {
     const msg = String(e && e.message || e);
     report.fatal = String(e && e.stack || e);

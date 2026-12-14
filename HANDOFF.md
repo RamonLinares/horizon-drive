@@ -149,10 +149,12 @@ registry, although its prose still describes the earlier four-circuit expansion.
 
 ## Performance and visual status
 
-No historical benchmark is presented as current here. The committed pass reports
-under `docs/evidence/` predate later circuit, venue, visual, and tunnel work. To
-claim current performance, run a fresh warmed measurement on the target commit and
-record:
+See [WebGPU rendering and verification](docs/webgpu.md) for renderer selection,
+device recovery and the commands for a full race on every circuit. WebGL probes
+that access the Three.js renderer directly need `?renderer=webgl`.
+
+Reports in `docs/evidence/` describe a specific build. For a current result, run
+a fresh warmed measurement on the target commit and record the following data.
 
 - hardware and browser/GPU renderer;
 - viewport and actual drawing-buffer dimensions;

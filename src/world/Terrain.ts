@@ -1640,32 +1640,221 @@ export function generateTerrainFields(detail: number) {
     return { far: F, farData: D };
   }
 
-  return { ...buildFarField(), ...buildHeightfield() };
+  const base = { ...buildFarField(), ...buildHeightfield() };
+  return { ...base, biome: new TerrainSampler(base).buildBiome() };
 }
 
-export class Terrain implements ITerrain {
+export interface GroundJob {
+  heights: Float32Array;
+  data: Uint8Array;
+  res: number;
+  cell: number;
+}
+
+/**
+ * Re-derive the normal/curvature channels + height range from `heights`.
+ *
+ * rg hold the *unit normal's* xz, not the raw gradient. A gradient has no
+ * bound, so any fixed-point encoding of it either saturates on a cliff or
+ * throws away resolution on a hillside; the rational compression it used to
+ * use spent 4 of its 8 bits before slope 1.0 and terraced every mid-slope
+ * into a dozen visible contour bands. Unit-normal components are bounded to
+ * ±1, so the step is a flat 0.45° everywhere, and the TPDF dither below
+ * scatters even that below anything a display can resolve.
+ */
+export function shadeGround({ heights: H, data: D, res: RES, cell }: GroundJob) {
+  const inv2 = 1 / (cell * cell);
+  let hmin = Infinity, hmax = -Infinity;
+  for (let j = 0; j < RES; j++) {
+    const jm = j > 0 ? j - 1 : 0;
+    const jp = j < RES - 1 ? j + 1 : RES - 1;
+    const row = j * RES, rowM = jm * RES, rowP = jp * RES;
+    const invZ = 1 / ((jp - jm) * cell);
+    for (let i = 0; i < RES; i++) {
+      const im = i > 0 ? i - 1 : 0;
+      const ip = i < RES - 1 ? i + 1 : RES - 1;
+      const k = row + i;
+      const h = H[k];
+      const hl = H[row + im], hr = H[row + ip], hd = H[rowM + i], hu = H[rowP + i];
+      const gx = (hr - hl) / ((ip - im) * cell);
+      const gz = (hu - hd) * invZ;
+      const lap = (hl + hr + hd + hu - 4 * h) * inv2;
+      const k4 = k * 4;
+      const inv = 1 / Math.sqrt(gx * gx + gz * gz + 1);
+      D[k4] = encU(-gx * inv, dith(i, j, 5171));
+      D[k4 + 1] = encU(-gz * inv, dith(i, j, 6217));
+      // Scaled by cell so the packed curvature reads the same at any
+      // resolution. ×20 was picked by histogramming the finished heightfield:
+      // it spreads real terrain across most of the byte instead of parking
+      // 95 % of it in the middle three buckets, which is what the puddle and
+      // hollow/crest blend terms need to be visible at all.
+      D[k4 + 2] = encS(lap * cell * 20, dith(i, j, 7433));
+      // D[k4 + 3] is the corridor mask — written by flattenCorridor only.
+      if (h < hmin) hmin = h;
+      if (h > hmax) hmax = h;
+    }
+  }
+  return { data: D, min: hmin, max: hmax };
+}
+
+export type GroundLighting = ReturnType<typeof shadeGround>;
+export type GroundBuilder = (job: GroundJob) => Promise<GroundLighting | undefined>;
+
+/** Shared by the background layout solver and the live terrain. The
+ * sampler has no scene, material, canvas or worker dependencies. */
+export class TerrainSampler {
+  // heightfield
+  protected readonly res: number;
+  protected readonly cell: number;
+  protected readonly invCell: number;
+  protected readonly heights: Float32Array;
+  protected readonly biomeCell: number;
+  /** Coarse scenery heightfield over the whole quadtree root. */
+  protected readonly far: Float32Array;
+  /** rg = far unit-normal xz, b = 0, a = 255. Mipmapped; shades the horizon. */
+  protected readonly farData: Uint8Array;
+  /** Normalised drainage accumulation, on the erosion grid. */
+  protected readonly flowField: Float32Array;
+  private flowRes = 0;
+  private flowCell = 1;
+
+  protected sgx = 0;
+  protected sgz = 0;
+
+  constructor(fields: { heights: Float32Array; far: Float32Array; farData: Uint8Array; flowField: Float32Array }) {
+    // 1.95 m working resolution on high/ultra, 3.9 m below that. The mesh
+    // interpolates this bicubically, so 1 m triangles are still smooth.
+    this.res = Math.sqrt(fields.heights.length);
+    this.cell = SPAN / (this.res - 1);
+    this.invCell = 1 / this.cell;
+    this.heights = fields.heights;
+    this.far = fields.far;
+    this.farData = fields.farData;
+    this.flowField = fields.flowField;
+    this.flowRes = this.res >> 1;
+    this.flowCell = SPAN / (this.flowRes - 1);
+    this.biomeCell = SPAN / (BIOME_RES - 1);
+  }
+
+  private fAt(i: number, j: number): number {
+    const m = FAR_RES - 1;
+    return this.far[(j < 0 ? 0 : j > m ? m : j) * FAR_RES + (i < 0 ? 0 : i > m ? m : i)];
+  }
+
+  /** Bicubic far-field height + its analytic gradient, left in sgx/sgz. */
+  protected farHeightGrad(x: number, z: number): number {
+    const gx = (x - FAR_ORIGIN) / FAR_CELL;
+    const gz = (z - FAR_ORIGIN) / FAR_CELL;
+    const ix = Math.floor(gx), iz = Math.floor(gz);
+    const fx = gx - ix, fz = gz - iz;
+    let r0 = 0, r1 = 0, r2 = 0, r3 = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    for (let n = 0; n < 4; n++) {
+      const jj = iz - 1 + n;
+      const a = this.fAt(ix - 1, jj), b = this.fAt(ix, jj), c = this.fAt(ix + 1, jj), d = this.fAt(ix + 2, jj);
+      const v = cr(a, b, c, d, fx), g = crd(a, b, c, d, fx);
+      if (n === 0) { r0 = v; d0 = g; }
+      else if (n === 1) { r1 = v; d1 = g; }
+      else if (n === 2) { r2 = v; d2 = g; }
+      else { r3 = v; d3 = g; }
+    }
+    this.sgx = cr(d0, d1, d2, d3, fz) / FAR_CELL;
+    this.sgz = crd(r0, r1, r2, r3, fz) / FAR_CELL;
+    return cr(r0, r1, r2, r3, fz);
+  }
+
+  /** Cross-fade weight into the far field, matching the vertex shader exactly. */
+  protected farWeight(x: number, z: number): number {
+    const ax = x < 0 ? -x : x, az = z < 0 ? -z : z;
+    return smoothstep(FAR_BLEND0, FAR_BLEND1, ax > az ? ax : az);
+  }
+
+  protected hAt(i: number, j: number): number {
+    const m = this.res - 1;
+    const ii = i < 0 ? 0 : i > m ? m : i;
+    const jj = j < 0 ? 0 : j > m ? m : j;
+    return this.heights[jj * this.res + ii];
+  }
+
+  /** Exact ground height. Same 16-tap Catmull-Rom the vertex shader runs. */
+  sampleHeight(x: number, z: number): number {
+    const gx = (x + EXTENT) * this.invCell;
+    const gz = (z + EXTENT) * this.invCell;
+    const ix = Math.floor(gx), iz = Math.floor(gz);
+    const fx = gx - ix, fz = gz - iz;
+    const r0 = cr(this.hAt(ix - 1, iz - 1), this.hAt(ix, iz - 1), this.hAt(ix + 1, iz - 1), this.hAt(ix + 2, iz - 1), fx);
+    const r1 = cr(this.hAt(ix - 1, iz), this.hAt(ix, iz), this.hAt(ix + 1, iz), this.hAt(ix + 2, iz), fx);
+    const r2 = cr(this.hAt(ix - 1, iz + 1), this.hAt(ix, iz + 1), this.hAt(ix + 1, iz + 1), this.hAt(ix + 2, iz + 1), fx);
+    const r3 = cr(this.hAt(ix - 1, iz + 2), this.hAt(ix, iz + 2), this.hAt(ix + 1, iz + 2), this.hAt(ix + 2, iz + 2), fx);
+    const h = cr(r0, r1, r2, r3, fz);
+    // Near the border the rendered surface is a blend into the far field; if we
+    // didn't do the same here, anything placed out there would float or sink.
+    const fw = this.farWeight(x, z);
+    return fw > 0 ? h + (this.farHeightGrad(x, z) - h) * fw : h;
+  }
+
+  /** Normalised drainage accumulation, 0 on a ridge → 1 in a trunk stream. */
+  sampleFlow(x: number, z: number): number {
+    if (this.flowRes === 0) return 0;
+    return bilinGrid(
+      this.flowField, this.flowRes,
+      (x + EXTENT) / this.flowCell, (z + EXTENT) / this.flowCell,
+    );
+  }
+
+  buildBiome(): Uint8Array<ArrayBuffer> {
+    const B = BIOME_RES, d = new Uint8Array(BIOME_RES * BIOME_RES * 4), c = this.biomeCell;
+    for (let j = 0; j < B; j++) {
+      const z = -EXTENT + j * c;
+      for (let i = 0; i < B; i++) {
+        const x = -EXTENT + i * c;
+        const k = (j * B + i) * 4;
+        const h = this.sampleHeight(x, z);
+        // aridity: ~1.4 km patches of dry/lush. Amplitude narrowed and warm-
+        // biased for pass 10: at ±0.68 one lap crossed what read as four
+        // different climates (pass-09: "golden farmland / alpine trench /
+        // desert plateau"). ±0.40 about 0.55 keeps the whole circuit inside one
+        // warm-dry regional identity while the 190 m field carries local
+        // variation.
+        const arid = clamp(fbm2(x * 0.00072 + 13.7, z * 0.00072 - 4.1, 3, 811) * 0.40 + 0.55, 0, 1);
+        // rockiness: ~590 m, gamma-shaped so rocky ground is still the exception
+        // — but a gamma of 1.7 left it so rare that the review found no rock
+        // anywhere in ten frames. 1.3 keeps the patchiness and roughly doubles
+        // the area that reads as bedrock rather than soil.
+        const rocky = clamp(fbm2(x * 0.0017, z * 0.0017, 3, 823) * 0.66 + 0.50, 0, 1) ** 1.3;
+        // colour variation: ~190 m — the term that stops 3 m tiles from tiling
+        const cvar = clamp(fbm2(x * 0.0052, z * 0.0052, 2, 829) * 0.62 + 0.5, 0, 1);
+        // sandiness: dry washes and low flats. On the street venue this band
+        // is keyed to the REAL sea level so the beaches sit at the shoreline
+        // instead of across the whole coastal shelf; incumbent circuits keep
+        // the shipped literals.
+        const sn = clamp(fbm2(x * 0.0011 + 7, z * 0.0011, 2, 839) * 0.7 + 0.5, 0, 1);
+        const sandy = HARBOUR !== null
+          ? clamp((1 - smoothstep(HARBOUR.seaLevel + 1, HARBOUR.seaLevel + 9, h)) * (0.45 + 0.9 * sn), 0, 1)
+          : clamp((1 - smoothstep(6, 42, h)) * (0.25 + 1.1 * sn), 0, 1);
+        // Drainage rewrites two of these outright: ground that water crosses is
+        // wetter than the aridity field says (so it greens up and darkens), and
+        // it is floored with the sand and gravel the water dropped there.
+        const fl = this.sampleFlow(x, z);
+        const wet = smoothstep(0.30, 0.80, fl);
+        const alluv = smoothstep(0.42, 0.88, fl);
+        d[k] = clamp(arid * (1 - 0.82 * wet), 0, 1) * 255;
+        d[k + 1] = clamp(rocky * (1 - 0.55 * alluv), 0, 1) * 255;
+        d[k + 2] = cvar * 255;
+        d[k + 3] = clamp(Math.max(sandy, alluv * 0.92), 0, 1) * 255;
+      }
+    }
+    return d;
+  }
+}
+
+export class Terrain extends TerrainSampler implements ITerrain {
   readonly object = new THREE.Group();
   readonly extent = EXTENT;
 
-  // heightfield
-  private readonly res: number;
-  private readonly cell: number;
-  private readonly invCell: number;
-  private readonly heights: Float32Array;
   /** rg = unit-normal xz, b = packed curvature, a = road corridor mask. */
   private readonly data: Uint8Array;
   /** r = moisture-corrected aridity, g = rockiness, b = colour var, a = alluvium/sand. */
   private readonly biome: Uint8Array;
-  private readonly biomeCell: number;
-  /** Coarse scenery heightfield over the whole quadtree root. */
-  private readonly far: Float32Array;
-  /** rg = far unit-normal xz, b = 0, a = 255. Mipmapped; shades the horizon. */
-  private readonly farData: Uint8Array;
-  /** Normalised drainage accumulation, on the erosion grid. */
-  private readonly flowField: Float32Array;
-  private flowRes = 0;
-  private flowCell = 1;
-
   private readonly heightTex: THREE.DataTexture;
   private readonly dataTex: THREE.DataTexture;
   /** Venue surface overlay for the splat. 1x1 zero until something paints. */
@@ -1726,11 +1915,9 @@ export class Terrain implements ITerrain {
   private readonly stack = new Int32Array(3 * 512);
   private nMin = 0;
   private nMax = 0;
-  private sgx = 0;
-  private sgz = 0;
   private wet = 0;
 
-  constructor(private ctx: GameContext, fields?: TerrainFields) {
+  constructor(private ctx: GameContext, fields?: TerrainFields, private gradingNext = false) {
     // ── VENUE, read once, before any build pass. The harbour street program
     // is armed only when the profile declares `street: true` (monte-carlo);
     // on every incumbent circuit HARBOUR stays null and every branch keyed to
@@ -1740,26 +1927,18 @@ export class Terrain implements ITerrain {
     // for sampling, water and quays even when the height buffers were cached.
     if (fields) HARBOUR = getCircuitVenue().street === true ? buildHarbourProgram() : null;
     else fields = generateTerrainFields(detail);
+    super(fields);
     if (HARBOUR) this.seaLevelY = HARBOUR.seaLevel;
 
-    // 1.95 m working resolution on high/ultra, 3.9 m below that. The mesh
-    // interpolates this bicubically, so 1 m triangles are still smooth.
-    this.res = detail >= 0.7 ? 2048 : 1024;
-    this.cell = SPAN / (this.res - 1);
-    this.invCell = 1 / this.cell;
-    this.heights = fields.heights;
-    this.far = fields.far;
-    this.farData = fields.farData;
-    this.flowField = fields.flowField;
-    this.flowRes = this.res >> 1;
-    this.flowCell = SPAN / (this.flowRes - 1);
     this.data = new Uint8Array(this.res * this.res * 4);
-    this.biome = new Uint8Array(BIOME_RES * BIOME_RES * 4);
-    this.biomeCell = SPAN / (BIOME_RES - 1);
-
-    this.rebuildDerived();
-    this.buildBiome();
-    this.buildMinMax();
+    // The circuit builder samples heights only. Its flattenCorridor() must
+    // regenerate the entire normal/curvature field and culling pyramid, so
+    // skip the identical work on the ungraded ground for that caller.
+    this.biome = fields.biome;
+    if (!gradingNext) {
+      this.applyGround(shadeGround(this.groundJob()));
+      this.buildMinMax();
+    }
 
     this.heightTex = new THREE.DataTexture(
       this.heights, this.res, this.res, THREE.RedFormat, THREE.FloatType,
@@ -1883,6 +2062,18 @@ export class Terrain implements ITerrain {
    */
   seaLevelY: number | undefined = undefined;
 
+  /** Borrow the graded, final fields once, after road and venue construction.
+   * Each renderer owns its GPU copy. The simulation owns the source arrays. */
+  renderFields() {
+    return {
+      height: this.heightTex, far: this.farTex, data: this.dataTex, farData: this.farDataTex,
+      biome: this.biomeTex, surface: this.surfTex, lid: this.lidTex, lidOrigin: this.lidOrigin, cell: this.cell,
+      extent: EXTENT, root: ROOT, farStart: FAR_BLEND0, farEnd: FAR_BLEND1,
+      skirtMin: this.skirtMin, skirtFrac: this.skirtFrac,
+      divisions: this.ctx.quality.terrainDetail >= 0.6 ? 32 : 24,
+    };
+  }
+
   /**
    * Contract seam 3: true where the water surface (basin + open sea) exists at
    * (x, z). Always false off the street venue. Props uses this to moor yachts
@@ -1981,128 +2172,25 @@ export class Terrain implements ITerrain {
     this.uploadSurf();
   }
 
-  private fAt(i: number, j: number): number {
-    const m = FAR_RES - 1;
-    return this.far[(j < 0 ? 0 : j > m ? m : j) * FAR_RES + (i < 0 ? 0 : i > m ? m : i)];
+  private groundJob(): GroundJob {
+    return { heights: this.heights, data: this.data, res: this.res, cell: this.cell };
   }
 
-  /** Bicubic far-field height + its analytic gradient, left in sgx/sgz. */
-  private farHeightGrad(x: number, z: number): number {
-    const gx = (x - FAR_ORIGIN) / FAR_CELL;
-    const gz = (z - FAR_ORIGIN) / FAR_CELL;
-    const ix = Math.floor(gx), iz = Math.floor(gz);
-    const fx = gx - ix, fz = gz - iz;
-    let r0 = 0, r1 = 0, r2 = 0, r3 = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-    for (let n = 0; n < 4; n++) {
-      const jj = iz - 1 + n;
-      const a = this.fAt(ix - 1, jj), b = this.fAt(ix, jj), c = this.fAt(ix + 1, jj), d = this.fAt(ix + 2, jj);
-      const v = cr(a, b, c, d, fx), g = crd(a, b, c, d, fx);
-      if (n === 0) { r0 = v; d0 = g; }
-      else if (n === 1) { r1 = v; d1 = g; }
-      else if (n === 2) { r2 = v; d2 = g; }
-      else { r3 = v; d3 = g; }
-    }
-    this.sgx = cr(d0, d1, d2, d3, fz) / FAR_CELL;
-    this.sgz = crd(r0, r1, r2, r3, fz) / FAR_CELL;
-    return cr(r0, r1, r2, r3, fz);
+  private applyGround(result: GroundLighting) {
+    if (result.data !== this.data) this.data.set(result.data);
+    this.heightRange.min = result.min;
+    this.heightRange.max = result.max;
   }
 
-  /** Cross-fade weight into the far field, matching the vertex shader exactly. */
-  private farWeight(x: number, z: number): number {
-    const ax = x < 0 ? -x : x, az = z < 0 ? -z : z;
-    return smoothstep(FAR_BLEND0, FAR_BLEND1, ax > az ? ax : az);
-  }
-
-  /**
-   * Re-derive the normal/curvature channels + height range from `heights`.
-   *
-   * rg hold the *unit normal's* xz, not the raw gradient. A gradient has no
-   * bound, so any fixed-point encoding of it either saturates on a cliff or
-   * throws away resolution on a hillside; the rational compression it used to
-   * use spent 4 of its 8 bits before slope 1.0 and terraced every mid-slope
-   * into a dozen visible contour bands. Unit-normal components are bounded to
-   * ±1, so the step is a flat 0.45° everywhere, and the TPDF dither below
-   * scatters even that below anything a display can resolve.
-   */
-  private rebuildDerived() {
-    const RES = this.res, H = this.heights, D = this.data, cell = this.cell;
-    const inv2 = 1 / (cell * cell);
-    let hmin = Infinity, hmax = -Infinity;
-    for (let j = 0; j < RES; j++) {
-      const jm = j > 0 ? j - 1 : 0;
-      const jp = j < RES - 1 ? j + 1 : RES - 1;
-      const row = j * RES, rowM = jm * RES, rowP = jp * RES;
-      const invZ = 1 / ((jp - jm) * cell);
-      for (let i = 0; i < RES; i++) {
-        const im = i > 0 ? i - 1 : 0;
-        const ip = i < RES - 1 ? i + 1 : RES - 1;
-        const k = row + i;
-        const h = H[k];
-        const hl = H[row + im], hr = H[row + ip], hd = H[rowM + i], hu = H[rowP + i];
-        const gx = (hr - hl) / ((ip - im) * cell);
-        const gz = (hu - hd) * invZ;
-        const lap = (hl + hr + hd + hu - 4 * h) * inv2;
-        const k4 = k * 4;
-        const inv = 1 / Math.sqrt(gx * gx + gz * gz + 1);
-        D[k4] = encU(-gx * inv, dith(i, j, 5171));
-        D[k4 + 1] = encU(-gz * inv, dith(i, j, 6217));
-        // Scaled by cell so the packed curvature reads the same at any
-        // resolution. ×20 was picked by histogramming the finished heightfield:
-        // it spreads real terrain across most of the byte instead of parking
-        // 95 % of it in the middle three buckets, which is what the puddle and
-        // hollow/crest blend terms need to be visible at all.
-        D[k4 + 2] = encS(lap * cell * 20, dith(i, j, 7433));
-        // D[k4 + 3] is the corridor mask — written by flattenCorridor only.
-        if (h < hmin) hmin = h;
-        if (h > hmax) hmax = h;
-      }
-    }
-    this.heightRange.min = hmin;
-    this.heightRange.max = hmax;
-  }
-
-  private buildBiome() {
-    const B = BIOME_RES, d = this.biome, c = this.biomeCell;
-    for (let j = 0; j < B; j++) {
-      const z = -EXTENT + j * c;
-      for (let i = 0; i < B; i++) {
-        const x = -EXTENT + i * c;
-        const k = (j * B + i) * 4;
-        const h = this.sampleHeight(x, z);
-        // aridity: ~1.4 km patches of dry/lush. Amplitude narrowed and warm-
-        // biased for pass 10: at ±0.68 one lap crossed what read as four
-        // different climates (pass-09: "golden farmland / alpine trench /
-        // desert plateau"). ±0.40 about 0.55 keeps the whole circuit inside one
-        // warm-dry regional identity while the 190 m field carries local
-        // variation.
-        const arid = clamp(fbm2(x * 0.00072 + 13.7, z * 0.00072 - 4.1, 3, 811) * 0.40 + 0.55, 0, 1);
-        // rockiness: ~590 m, gamma-shaped so rocky ground is still the exception
-        // — but a gamma of 1.7 left it so rare that the review found no rock
-        // anywhere in ten frames. 1.3 keeps the patchiness and roughly doubles
-        // the area that reads as bedrock rather than soil.
-        const rocky = clamp(fbm2(x * 0.0017, z * 0.0017, 3, 823) * 0.66 + 0.50, 0, 1) ** 1.3;
-        // colour variation: ~190 m — the term that stops 3 m tiles from tiling
-        const cvar = clamp(fbm2(x * 0.0052, z * 0.0052, 2, 829) * 0.62 + 0.5, 0, 1);
-        // sandiness: dry washes and low flats. On the street venue this band
-        // is keyed to the REAL sea level so the beaches sit at the shoreline
-        // instead of across the whole coastal shelf; incumbent circuits keep
-        // the shipped literals.
-        const sn = clamp(fbm2(x * 0.0011 + 7, z * 0.0011, 2, 839) * 0.7 + 0.5, 0, 1);
-        const sandy = HARBOUR !== null
-          ? clamp((1 - smoothstep(HARBOUR.seaLevel + 1, HARBOUR.seaLevel + 9, h)) * (0.45 + 0.9 * sn), 0, 1)
-          : clamp((1 - smoothstep(6, 42, h)) * (0.25 + 1.1 * sn), 0, 1);
-        // Drainage rewrites two of these outright: ground that water crosses is
-        // wetter than the aridity field says (so it greens up and darkens), and
-        // it is floored with the sand and gravel the water dropped there.
-        const fl = this.sampleFlow(x, z);
-        const wet = smoothstep(0.30, 0.80, fl);
-        const alluv = smoothstep(0.42, 0.88, fl);
-        d[k] = clamp(arid * (1 - 0.82 * wet), 0, 1) * 255;
-        d[k + 1] = clamp(rocky * (1 - 0.55 * alluv), 0, 1) * 255;
-        d[k + 2] = cvar * 255;
-        d[k + 3] = clamp(Math.max(sandy, alluv * 0.92), 0, 1) * 255;
-      }
-    }
+  /** After grading, only the GPU needs the normal and curvature channels.
+   * Placement and grip use the analytic height gradient and the already
+   * complete corridor mask in alpha. Join the worker before the first upload. */
+  async finishGrading(build: GroundBuilder) {
+    if (!this.gradingNext) return;
+    this.gradingNext = false;
+    const job = this.groundJob();
+    this.applyGround(await build(job) ?? shadeGround(job));
+    this.dataTex.needsUpdate = true;
   }
 
   /**
@@ -2180,39 +2268,6 @@ export class Terrain implements ITerrain {
   }
 
   // ───────────────────────────────────────────────────────────── sampling
-
-  private hAt(i: number, j: number): number {
-    const m = this.res - 1;
-    const ii = i < 0 ? 0 : i > m ? m : i;
-    const jj = j < 0 ? 0 : j > m ? m : j;
-    return this.heights[jj * this.res + ii];
-  }
-
-  /** Exact ground height. Same 16-tap Catmull-Rom the vertex shader runs. */
-  sampleHeight(x: number, z: number): number {
-    const gx = (x + EXTENT) * this.invCell;
-    const gz = (z + EXTENT) * this.invCell;
-    const ix = Math.floor(gx), iz = Math.floor(gz);
-    const fx = gx - ix, fz = gz - iz;
-    const r0 = cr(this.hAt(ix - 1, iz - 1), this.hAt(ix, iz - 1), this.hAt(ix + 1, iz - 1), this.hAt(ix + 2, iz - 1), fx);
-    const r1 = cr(this.hAt(ix - 1, iz), this.hAt(ix, iz), this.hAt(ix + 1, iz), this.hAt(ix + 2, iz), fx);
-    const r2 = cr(this.hAt(ix - 1, iz + 1), this.hAt(ix, iz + 1), this.hAt(ix + 1, iz + 1), this.hAt(ix + 2, iz + 1), fx);
-    const r3 = cr(this.hAt(ix - 1, iz + 2), this.hAt(ix, iz + 2), this.hAt(ix + 1, iz + 2), this.hAt(ix + 2, iz + 2), fx);
-    const h = cr(r0, r1, r2, r3, fz);
-    // Near the border the rendered surface is a blend into the far field; if we
-    // didn't do the same here, anything placed out there would float or sink.
-    const fw = this.farWeight(x, z);
-    return fw > 0 ? h + (this.farHeightGrad(x, z) - h) * fw : h;
-  }
-
-  /** Normalised drainage accumulation, 0 on a ridge → 1 in a trunk stream. */
-  sampleFlow(x: number, z: number): number {
-    if (this.flowRes === 0) return 0;
-    return bilinGrid(
-      this.flowField, this.flowRes,
-      (x + EXTENT) / this.flowCell, (z + EXTENT) / this.flowCell,
-    );
-  }
 
   /**
    * Height plus the analytic partial derivatives of the *same* bicubic surface,
@@ -2481,6 +2536,7 @@ export class Terrain implements ITerrain {
   private lidMat: TerrainMaterial | null = null;
   private lidMesh: THREE.Mesh | null = null;
   private readonly lidTex: THREE.Texture[] = [];
+  private lidOrigin = 0;
 
   /**
    * THE OVERBURDEN — the hill a cut-and-cover tunnel is buried in.
@@ -2664,6 +2720,7 @@ export class Terrain implements ITerrain {
       new Uint8Array([0, 0, 0, 0]), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType,
     );
     sTex.needsUpdate = true;
+    this.lidOrigin = org;
     this.lidTex.push(hTex, dTex, sTex);
 
     this.lidMat = new TerrainMaterial({
@@ -3158,7 +3215,7 @@ export class Terrain implements ITerrain {
       this.uploadSurf();
     }
 
-    this.rebuildDerived();
+    if (!this.gradingNext) this.applyGround(shadeGround(this.groundJob()));
     this.buildMinMax();
     this.heightTex.needsUpdate = true;
     this.dataTex.needsUpdate = true;

@@ -1329,8 +1329,7 @@ type UniformMap = Record<string, THREE.IUniform>;
 
 export class TerrainMaterial extends THREE.MeshStandardMaterial {
   private readonly u: UniformMap;
-  private readonly albedoArray: THREE.DataArrayTexture;
-  private readonly normArray: THREE.DataArrayTexture;
+  private packed?: LayerArrays;
   /** Depth variant used when the terrain is allowed to cast shadows. */
   readonly depth: THREE.MeshDepthMaterial;
   readonly distant: THREE.MeshStandardMaterial;
@@ -1342,9 +1341,7 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
 
     const tier = p.quality.tier;
     const layerSize = tier === 'ultra' || tier === 'high' ? 512 : 256;
-    const packed = buildLayerArrays(layerSize, p.quality.anisotropy);
-    this.albedoArray = packed.albedo;
-    this.normArray = packed.norm;
+    const anisotropy = p.quality.anisotropy;
 
     const detailOn = tier === 'low' ? 0 : 1;
     const triOn = tier === 'low' ? 0 : 1;
@@ -1364,13 +1361,13 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
       tTerrainBiome: { value: p.biomeTex },
       tTerrainFar: { value: p.farTex },
       tTerrainFarData: { value: p.farDataTex },
-      tTerrainAlbedo: { value: packed.albedo },
-      tTerrainNorm: { value: packed.norm },
+      tTerrainAlbedo: { value: null },
+      tTerrainNorm: { value: null },
       uTerrainGrid: { value: new THREE.Vector4(p.origin, 1 / p.cell, p.res, p.cell) },
       uTerrainFarGrid: { value: new THREE.Vector4(p.farOrigin, 1 / p.farCell, p.farRes, p.farCell) },
       uTerrainFarBlend: { value: new THREE.Vector2(p.farBlend0, p.farBlend1) },
       uTerrainWorld: { value: new THREE.Vector2(p.extent, 1 / (2 * p.extent)) },
-      uTerrainLayerMean: { value: packed.means },
+      uTerrainLayerMean: { value: null },
       uTerrainSkirt: { value: new THREE.Vector2(0.6, 0.05) },
       // Caster-depth bias, metres of vertical drop in the shadow pass. This is
       // subtracted from every terrain caster, so it DELAYS the onset of any
@@ -1383,7 +1380,7 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
       uTerrainShadowBias: { value: 0.35 },
       // Placeholder until Terrain calls setLod with its real origin / grid.
       uTerrainLod: { value: new THREE.Vector3(-4096, 0, 32) },
-      uLayerTile: { value: packed.tiles.slice() },
+      uLayerTile: { value: null },
       uTerrainWet: { value: new THREE.Vector4(0, 0, 0.1, 0) },
       uTerrainFeat: { value: new THREE.Vector4(triOn, detailOn, detailFar * 0.35, detailFar) },
       // x = detail tile metres, y = detail normal gain, z = grain gain, w = height-blend depth
@@ -1461,6 +1458,15 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
     const u = this.u;
 
     this.onBeforeCompile = (shader: THREE.WebGLProgramParametersWithUniforms) => {
+      // Only a WebGL shader uses these packed layers. Share the lazy
+      // allocation with its distant variant, including during device recovery.
+      if (!this.packed) {
+        const packed = this.packed = buildLayerArrays(layerSize, anisotropy);
+        u.tTerrainAlbedo.value = packed.albedo;
+        u.tTerrainNorm.value = packed.norm;
+        u.uTerrainLayerMean.value = packed.means;
+        u.uLayerTile.value = packed.tiles;
+      }
       for (const k in u) shader.uniforms[k] = u[k];
 
       shader.vertexShader = shader.vertexShader
@@ -1575,8 +1581,8 @@ export class TerrainMaterial extends THREE.MeshStandardMaterial {
   }
 
   override dispose() {
-    this.albedoArray.dispose();
-    this.normArray.dispose();
+    this.packed?.albedo.dispose();
+    this.packed?.norm.dispose();
     this.distant.dispose();
     this.depth.dispose();
     super.dispose();

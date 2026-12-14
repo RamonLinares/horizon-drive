@@ -45,11 +45,18 @@ src/core/Engine.ts             fixed-step loop, event bus, quality/perf governor
 src/core/Textures.ts           shared procedural texture library
 src/core/Input.ts              keyboard and gamepad input
 
-src/render/Renderer.ts         renderer, tone mapping, colour management
-src/render/Environment.ts      sun, weather, IBL, exposure, material patching
-src/render/Sky.ts              sky, clouds, stars, aerial perspective
-src/render/CascadedShadows.ts  cascaded shadow maps and filtering
-src/render/PostFX.ts           post-processing chain
+src/render/Renderer.ts         display sizing, WebGL construction and defaults
+src/render/Environment.ts      shared sun, weather, lamps, exposure and WebGL IBL
+src/render/Sky.ts              WebGL sky, clouds, stars and aerial perspective
+src/render/CascadedShadows.ts  WebGL cascaded shadows and filtering
+src/render/PostFX.ts           WebGL post-processing chain
+src/render/gpu/Native.ts       WebGPU setup, render orchestration and diagnostics
+src/render/gpu/World.ts        scene traversal, shadows, reflections and draws
+src/render/gpu/Geometry.ts     mesh packing, prediction and GPU residency
+src/render/gpu/Scenery.ts      compute culling and indexed indirect draws
+src/render/gpu/Resolve.ts      temporal upscaling, screen effects and presentation
+src/render/gpu/Budget.ts       GPU timestamp samples and internal resolution
+src/render/gpu/*.wgsl          native vertex, fragment and compute shaders
 
 src/world/circuits.ts          circuit catalogue, authored elements, venue profiles
 src/world/Terrain.ts           heightfield, LOD, grading, harbour and overburden
@@ -122,6 +129,11 @@ Run:
 npm run typecheck
 npm run build
 ```
+
+See [WebGPU rendering and verification](docs/webgpu.md) for backend selection,
+hardware checks, comparative benchmarks and full-race tests. Use
+`?renderer=webgl` to exercise the fallback explicitly. The existing WebGL-only
+probes that modify Three.js internals require this switch.
 
 The main capture harness is `tools/capture.mjs`. It produces the standard ten
 review frames on ordinary venues and three additional venue-specific frames on

@@ -147,6 +147,7 @@ export interface RoadSample {
 
 export interface IRoadNetwork {
   readonly object: THREE.Object3D;
+  readonly surfaceWetness?: number;
   /** Total centreline length, metres. */
   readonly length: number;
   /** Sample at arc-length `s` (metres, wraps). Allocation-free into `out`. */
@@ -452,7 +453,7 @@ export interface EventBus {
 /** Everything a subsystem may reach. Populated progressively during boot. */
 export interface GameContext {
   scene: THREE.Scene;
-  renderer: THREE.WebGLRenderer;
+  renderer: THREE.WebGLRenderer | import('../render/gpu/Display').WebGPUDisplay;
   camera: THREE.PerspectiveCamera;
   /** Seconds since start. */
   time: number;
